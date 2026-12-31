@@ -1776,7 +1776,12 @@ fn write_state_with(
     };
     let mem = memory_counts(home, cfg);
     let github = read_github_cache(home);
-    let live = live_worker_agents(home, cfg.max_concurrent_workers);
+    let mut live = live_worker_agents(home, cfg.max_concurrent_workers);
+    if let Some(coord) = live_coordinator(home) {
+        if !live.contains(&coord) {
+            live.push(coord);
+        }
+    }
     let text = render_state(cfg, tasks, inbox, mem.as_ref(), &github, now_unix(), &live);
     atomic_write(&home.join("state.json"), &text)?;
     Ok(text)
@@ -1973,6 +1978,96 @@ fn combined_worker_count_excluding(
         })
         .count();
     in_progress.len() + extra_live
+}
+
+/// Kehadiran coordinator yang sedang launch: coordinator cap-exempt
+/// dan tidak memegang worker slot, jadi dulu state.json tidak pernah
+/// menunjukkan coordinator "working". File presence terpisah di-flock
+/// selama launch (kernel melepas saat mati, sama seperti slot);
+/// launch coordinator kedua saat satu berjalan tetap boleh (presence
+/// sudah menunjukkan working dari holder pertama).
+struct CoordinatorPresence {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+    #[cfg(not(unix))]
+    token: String,
+}
+#[cfg(not(unix))]
+impl Drop for CoordinatorPresence {
+    fn drop(&mut self) {
+        release_slot_file(&self.path, &self.token);
+    }
+}
+
+fn coordinator_presence_path(home: &Path) -> PathBuf {
+    home.join(".coordinator.lock")
+}
+
+/// Coba pegang presence; None bila launch coordinator lain sudah
+/// memegangnya (bukan error).
+fn acquire_coordinator_presence(home: &Path, agent_id: &str) -> Option<CoordinatorPresence> {
+    ensure_home(home).ok()?;
+    let path = coordinator_presence_path(home);
+    #[cfg(unix)]
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true).write(true).create(true).truncate(false)
+            .open(&path).ok()?;
+        match try_flock(&file) {
+            Ok(true) => {
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = writeln!(file, "{agent_id}");
+                Some(CoordinatorPresence { _file: file })
+            }
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let token = new_lock_token();
+                let _ = writeln!(f, "{agent_id}");
+                let _ = writeln!(f, "{SLOT_TOKEN_PREFIX}{token}");
+                Some(CoordinatorPresence { path, token })
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+/// Id coordinator bila presence sedang dipegang launch hidup.
+fn live_coordinator(home: &Path) -> Option<String> {
+    let path = coordinator_presence_path(home);
+    #[cfg(unix)]
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).ok()?;
+        match try_flock(&file) {
+            Ok(false) => {
+                let (agent, _) = parse_slot_content(
+                    &std::fs::read_to_string(&path).unwrap_or_default(),
+                );
+                if agent == "?" { None } else { Some(agent) }
+            }
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if path.exists() {
+            let (agent, _) = parse_slot_content(
+                &std::fs::read_to_string(&path).unwrap_or_default(),
+            );
+            if agent == "?" { None } else { Some(agent) }
+        } else {
+            None
+        }
+    }
 }
 
 fn acquire_worker_slot(
@@ -2925,13 +3020,13 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
     match sub {
         "" | "--help" | "-h" | "help" => {
-            println!("usage:\n  locus memory add --namespace NS --title T --body B [--pinned --yes]\n  locus memory search <query> (--agent ID | --all-namespaces) [--limit N]\n  locus memory export-core <agent>\n  locus memory backup <path> [--recipient age1...]\n  locus memory restore <path> --yes [--identity AGE-KEY-FILE]\n  locus memory delete <id> --yes\n  locus memory consolidate --namespace NS\n\nNamespaces: shared | global | agent:<id> | workspace:<name>;\na bare name means agent:<name>. CLI entries: source=\"cli\", trust=user.\nSearch never reads every namespace implicitly: pass --agent for\none agent (+shared/global) or --all-namespaces explicitly.\n--pinned promotes into core memory and needs --yes. Restore\noverwrites memory.db, needs --yes, and first writes an automatic\nsafety backup (memory-pre-restore-*.db) next to it.");
+            println!("usage:\n  locus memory add --namespace NS --title T --body B [--trust agent|external|user] [--pinned --yes]\n  locus memory search <query> (--agent ID | --all-namespaces) [--limit N]\n  locus memory export-core <agent>\n  locus memory backup <path> [--recipient age1...]\n  locus memory restore <path> --yes [--identity AGE-KEY-FILE]\n  locus memory delete <id> --yes\n  locus memory consolidate --namespace NS\n\nNamespaces: shared | global | agent:<id> | workspace:<name>;\na bare name means agent:<name>. CLI entries default trust=agent\n(the CLI cannot prove a human typed it; a worker shelling out to\n`memory add` must not mint user-trust core memory). --trust user\nrequires --yes and is recorded as self-asserted in provenance;\n--trust external for imported/untrusted content.\nSearch never reads every namespace implicitly: pass --agent for\none agent (+shared/global) or --all-namespaces explicitly.\n--pinned promotes into core memory and needs --yes. Restore\noverwrites memory.db, needs --yes, and first writes an automatic\nsafety backup (memory-pre-restore-*.db) next to it.");
             Ok(())
         }
         "add" => {
-            let args = parse_args(&rest[1..], &["namespace", "title", "body"], &["pinned", "yes"])?;
+            let args = parse_args(&rest[1..], &["namespace", "title", "body", "trust"], &["pinned", "yes"])?;
             if args.help() {
-                println!("usage: locus memory add --namespace NS --title T --body B [--pinned --yes]");
+                println!("usage: locus memory add --namespace NS --title T --body B [--trust agent|external|user] [--pinned --yes]\n\nDefault trust=agent. --trust user needs --yes (self-asserted,\nrecorded in provenance); --trust external for untrusted content.");
                 return Ok(());
             }
             if !args.positionals.is_empty() {
@@ -2953,8 +3048,24 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                     "memory add --pinned into {ns} promotes the entry to core memory;                      nothing was written. Re-run with --yes to confirm"
                 )));
             }
+            let trust = match args.flag("trust") {
+                None => Trust::Agent,
+                Some(v) => Trust::parse(v).ok_or_else(|| {
+                    CliError::usage(format!("invalid --trust {v:?} (agent|external|user)"))
+                })?,
+            };
+            if trust == Trust::User && !args.has("yes") {
+                return Err(CliError::runtime(
+                    "memory add --trust user asserts human authorship the CLI cannot prove;                      nothing was written. Re-run with --yes if you are the user, or use                      --trust agent/external",
+                ));
+            }
+            let provenance = match trust {
+                Trust::User => "locus-cli memory add --trust user --yes (self-asserted)",
+                Trust::Agent => "locus-cli memory add (default trust=agent)",
+                Trust::External => "locus-cli memory add --trust external",
+            };
             let store = open_memory(home)?;
-            let mut entry = NewEntry::new(&ns, title, body, "cli", "locus-cli memory add", Trust::User)
+            let mut entry = NewEntry::new(&ns, title, body, "cli", provenance, trust)
                 .pinned(args.has("pinned"));
             if let Some(agent) = ns.strip_prefix("agent:") {
                 entry = entry.agent_id(agent.to_string());
@@ -2964,10 +3075,11 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             let (cfg, _) = load_config(home)?;
             write_state_best_effort(home, &cfg, None, None);
             println!(
-                "memory #{} {} in {} (pinned={}, flagged_instruction_like={})",
+                "memory #{} {} in {} (trust={}, pinned={}, flagged_instruction_like={})",
                 outcome.id,
                 if outcome.created { "created" } else { "updated" },
                 ns,
+                trust.as_str(),
                 outcome.pinned,
                 outcome.flagged_instruction_like
             );
@@ -4510,6 +4622,14 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         }
         Some(slot)
     };
+    let _coordinator_presence = if agent.is_coordinator() {
+        acquire_coordinator_presence(home, &agent.id)
+    } else {
+        None
+    };
+    // state.json harus menunjukkan working selama run, bukan hanya
+    // sesudah mutasi berikutnya.
+    write_state_best_effort(home, &cfg, None, None);
     grant
         .consume(ActionKind::PrivilegedCommand, &agent.id, &grant_target, now_unix())
         .map_err(|e| CliError::runtime(format!("approval grant rejected: {e:?}")))?;
@@ -4699,7 +4819,7 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 },
             }
         });
-        match outcome {
+        let result = match outcome {
             FallbackOutcome::Success { engine, value, attempts, checkpoint } => {
                 print!("{}", value.stdout_lossy());
                 let err = value.stderr_lossy();
@@ -4730,7 +4850,11 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 )),
             ),
             FallbackOutcome::EmptyChain { .. } => Err(CliError::runtime("empty engine chain")),
-        }
+        };
+        drop(_coordinator_presence);
+        drop(_worker_slot);
+        write_state_best_effort(home, &cfg, None, None);
+        result
     } else {
         let mut last_error = String::new();
         for kind in &kinds {
@@ -4768,6 +4892,9 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             match run_command_spec_interactive(&spec) {
                 Ok(status) => {
                     println!("[{} exited: {status}]", kind.as_str());
+                    drop(_coordinator_presence);
+                    drop(_worker_slot);
+                    write_state_best_effort(home, &cfg, None, None);
                     return if status.success() {
                         Ok(())
                     } else {
@@ -5314,6 +5441,20 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(dir.join("target"), &path).unwrap();
         assert!(!lock_inode_matches(&file, &path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_presence_terlihat_selama_launch() {
+        let dir = temp_home("coord-presence");
+        assert_eq!(live_coordinator(&dir), None);
+        let presence = acquire_coordinator_presence(&dir, "coordinator");
+        assert!(presence.is_some());
+        assert_eq!(live_coordinator(&dir).as_deref(), Some("coordinator"));
+        // Launch kedua tidak error, presence tetap satu holder.
+        assert!(acquire_coordinator_presence(&dir, "coordinator").is_none());
+        drop(presence);
+        assert_eq!(live_coordinator(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
