@@ -257,14 +257,25 @@ fn locate_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Option<Path
         };
     }
     if let Some(path_var) = std::env::var_os("PATH") {
+        // Windows executables carry an extension (codex.exe, agy.cmd);
+        // a bare name never matches there. cfg! keeps this type-checked
+        // on unix, where only the bare name is tried.
+        let exts: &[&str] = if cfg!(windows) {
+            &["", ".exe", ".bat", ".cmd"]
+        } else {
+            &[""]
+        };
         for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(name);
-            if is_executable_file(&cand) {
-                return Some(cand);
+            for ext in exts {
+                let cand = dir.join(format!("{name}{ext}"));
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
             }
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    // HOME on unix/Git-Bash; USERPROFILE for a native Windows process.
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let home = PathBuf::from(home);
         let fallbacks: &[PathBuf] = match kind {
             EngineKind::Agy => &[home.join(".local/bin/agy")],

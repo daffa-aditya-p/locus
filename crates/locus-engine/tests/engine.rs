@@ -1,6 +1,7 @@
-//! Tests use FAKE binaries (shell scripts in a temp dir) acting as
-//! agy/codex/opencode. These are MOCKS for adapter/probe/process logic —
-//! NOT real-integration evidence against the actual CLIs.
+//! Tests use FAKE binaries (shell scripts on unix, .bat files on
+//! Windows, in a temp dir) acting as agy/codex/opencode. These are
+//! MOCKS for adapter/probe/process logic — NOT real-integration
+//! evidence against the actual CLIs.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,16 +29,26 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// Write a MOCK executable shell script (not a real engine CLI).
-fn fake_binary(dir: &Path, name: &str, script: &str) -> PathBuf {
-    let path = dir.join(name);
-    fs::write(&path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+/// Write a MOCK executable (not a real engine CLI): a `#!/bin/sh`
+/// script on unix, an equivalent `.bat` file on Windows (which cannot
+/// execute extensionless shell scripts). `cfg!(windows)` rather than
+/// `#[cfg]` so both branches type-check on every platform; std spawns
+/// `.bat`/`.cmd` files through cmd.exe itself.
+fn fake_binary(dir: &Path, name: &str, sh_script: &str, bat_script: &str) -> PathBuf {
+    if cfg!(windows) {
+        let path = dir.join(format!("{name}.bat"));
+        fs::write(&path, bat_script).unwrap();
+        path
+    } else {
+        let path = dir.join(name);
+        fs::write(&path, sh_script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
     }
-    path
 }
 
 fn mock_agy(dir: &Path) -> PathBuf {
@@ -51,6 +62,11 @@ fn mock_agy(dir: &Path) -> PathBuf {
            -p) echo '{\"status\":\"SUCCESS\",\"response\":\"ok\"}' ;;\n\
            *) echo \"mock agy: $@\" ;;\n\
          esac\n",
+        "@echo off\r\n\
+         if \"%~1\"==\"--version\" (echo agy 1.6.0& exit /b 0)\r\n\
+         if \"%~1\"==\"--help\" (echo usage: agy -p --print --output-format --continue --conversation --sandbox --mode mcp& exit /b 0)\r\n\
+         if \"%~1\"==\"-p\" (echo {\"status\":\"SUCCESS\",\"response\":\"ok\"}& exit /b 0)\r\n\
+         echo mock agy: %*\r\n",
     )
 }
 
@@ -65,6 +81,11 @@ fn mock_codex(dir: &Path) -> PathBuf {
            exec) echo '{\"type\":\"thread.started\"}' ;;\n\
            *) echo \"mock codex: $@\" ;;\n\
          esac\n",
+        "@echo off\r\n\
+         if \"%~1\"==\"--version\" (echo codex-cli 0.164.0-alpha.9& exit /b 0)\r\n\
+         if \"%~1\"==\"--help\" (echo usage: codex exec resume fork mcp --json -s --sandbox& exit /b 0)\r\n\
+         if \"%~1\"==\"exec\" (echo {\"type\":\"thread.started\"}& exit /b 0)\r\n\
+         echo mock codex: %*\r\n",
     )
 }
 
@@ -79,6 +100,11 @@ fn mock_opencode(dir: &Path) -> PathBuf {
            run) echo '{\"type\":\"text\",\"part\":\"ok\"}' ;;\n\
            *) echo \"mock opencode: $@\" ;;\n\
          esac\n",
+        "@echo off\r\n\
+         if \"%~1\"==\"--version\" (echo opencode 2.7.0& exit /b 0)\r\n\
+         if \"%~1\"==\"--help\" (echo usage: opencode run --format --continue --session --auto mcp& exit /b 0)\r\n\
+         if \"%~1\"==\"run\" (echo {\"type\":\"text\",\"part\":\"ok\"}& exit /b 0)\r\n\
+         echo mock opencode: %*\r\n",
     )
 }
 
@@ -380,7 +406,12 @@ fn mock_headless_run_captures_json_stdout() {
 #[test]
 fn mock_failing_binary_reports_exit_code() {
     let dir = temp_dir("run-fail");
-    let bin = fake_binary(&dir, "failer", "#!/bin/sh\necho oops >&2\nexit 3\n");
+    let bin = fake_binary(
+        &dir,
+        "failer",
+        "#!/bin/sh\necho oops >&2\nexit 3\n",
+        "@echo off\r\necho oops 1>&2\r\nexit /b 3\r\n",
+    );
     let spec = CommandSpec {
         program: bin.to_string_lossy().into_owned(),
         args: vec![],
@@ -398,7 +429,13 @@ fn mock_failing_binary_reports_exit_code() {
 fn mock_sleeping_binary_timeout_kills_group_and_reaps_child() {
     let dir = temp_dir("run-timeout");
     // Mock that also spawns a grandchild in the same group.
-    let bin = fake_binary(&dir, "sleeper", "#!/bin/sh\nsleep 30 &\nwait\n");
+    let bin = fake_binary(
+        &dir,
+        "sleeper",
+        "#!/bin/sh\nsleep 30 &\nwait\n",
+        // ping is the portable batch sleep; the timeout kill ends cmd.exe.
+        "@echo off\r\nping -n 31 127.0.0.1 >nul\r\n",
+    );
     let spec = CommandSpec {
         program: bin.to_string_lossy().into_owned(),
         args: vec![],
@@ -426,6 +463,7 @@ fn mock_output_capture_is_bounded_with_truncation_flag() {
         &dir,
         "chatty",
         "#!/bin/sh\ni=0; while [ $i -lt 500 ]; do echo 0123456789; i=$((i+1)); done\n",
+        "@echo off\r\nfor /L %%i in (1,1,500) do echo 0123456789\r\n",
     );
     let spec = CommandSpec {
         program: bin.to_string_lossy().into_owned(),

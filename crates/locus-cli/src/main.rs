@@ -391,7 +391,8 @@ fn resolve_home(explicit: Option<&str>) -> CliResult<PathBuf> {
             return Ok(PathBuf::from(h));
         }
     }
-    match std::env::var("HOME") {
+    // HOME on unix/Git-Bash; USERPROFILE for a native Windows process.
+    match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         Ok(h) if !h.is_empty() => Ok(PathBuf::from(h).join(".locus")),
         _ => Err(CliError::runtime(
             "cannot determine LOCUS home: set LOCUS_HOME or HOME (or pass --home to init)",
@@ -451,10 +452,19 @@ fn is_executable(p: &Path) -> bool {
 
 fn which(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
+    // Windows executables carry an extension (.exe/.bat/.cmd); a bare
+    // name never matches there.
+    let exts: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".bat", ".cmd"]
+    } else {
+        &[""]
+    };
     for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(name);
-        if is_executable(&cand) {
-            return Some(cand);
+        for ext in exts {
+            let cand = dir.join(format!("{name}{ext}"));
+            if is_executable(&cand) {
+                return Some(cand);
+            }
         }
     }
     None

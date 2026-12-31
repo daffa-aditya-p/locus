@@ -1183,10 +1183,18 @@ pub fn age_available() -> bool {
 
 fn find_age() -> Result<PathBuf> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
+    // age.exe on Windows; a bare name never matches there.
+    let names: &[&str] = if cfg!(windows) {
+        &["age", "age.exe", "age.bat", "age.cmd"]
+    } else {
+        &["age"]
+    };
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("age");
-        if is_executable(&candidate) {
-            return Ok(candidate);
+        for name in names {
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return Ok(candidate);
+            }
         }
     }
     Err(MemoryError::EncryptedBackupUnavailable(
