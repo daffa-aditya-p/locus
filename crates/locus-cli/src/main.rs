@@ -885,10 +885,53 @@ fn toml_quote(s: &str) -> String {
     out
 }
 
-fn table_str(t: &BTreeMap<String, TomlValue>, key: &str) -> Option<String> {
+fn toml_type_name(v: &TomlValue) -> &'static str {
+    match v {
+        TomlValue::String(_) => "string",
+        TomlValue::Integer(_) => "integer",
+        TomlValue::Bool(_) => "bool",
+        TomlValue::Array(_) => "array",
+        TomlValue::Table(_) => "table",
+        TomlValue::ArrayOfTables(_) => "array of tables",
+    }
+}
+
+/// String field yang, bila hadir, WAJIB string (QA-REV-05). Dulu tipe
+/// salah (mis. `status = 42`) diam-diam jadi default/kosong, lalu save
+/// berikutnya menimpa file dan data hilang tanpa error.
+fn table_str(
+    t: &BTreeMap<String, TomlValue>,
+    key: &str,
+    path: &Path,
+    ctx: &str,
+) -> CliResult<Option<String>> {
     match t.get(key) {
-        Some(TomlValue::String(s)) => Some(s.clone()),
-        _ => None,
+        None => Ok(None),
+        Some(TomlValue::String(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(CliError::runtime(format!(
+            "{}: corrupt: {ctx} field {key:?} must be a string, got {} — file left untouched; fix or move it aside",
+            path.display(),
+            toml_type_name(other)
+        ))),
+    }
+}
+
+/// Root `tasks`/`inbox` WAJIB array of tables bila hadir (QA-REV-05):
+/// `tasks = "corrupt"` / `inbox = 42` dulu dianggap kosong, doctor ok,
+/// dan `task add` menimpa file (data loss senyap).
+fn root_tables<'a>(
+    root: &'a BTreeMap<String, TomlValue>,
+    key: &str,
+    path: &Path,
+) -> CliResult<Option<&'a Vec<BTreeMap<String, TomlValue>>>> {
+    match root.get(key) {
+        None => Ok(None),
+        Some(TomlValue::ArrayOfTables(tables)) => Ok(Some(tables)),
+        Some(other) => Err(CliError::runtime(format!(
+            "{}: corrupt: {key:?} must be an array of tables ([[{key}]]), got {} — file left untouched; fix or move it aside",
+            path.display(),
+            toml_type_name(other)
+        ))),
     }
 }
 
@@ -928,12 +971,13 @@ fn load_tasks(home: &Path, _cfg: &Config) -> CliResult<Vec<TaskRecord>> {
     let root =
         parse_toml(&text).map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))?;
     let mut records = Vec::new();
-    if let Some(TomlValue::ArrayOfTables(tables)) = root.get("tasks") {
+    if let Some(tables) = root_tables(&root, "tasks", &path)? {
         let mut seen_ids: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(tables.len());
         for t in tables {
-            let id = table_str(t, "id").unwrap_or_default();
-            let title = table_str(t, "title").unwrap_or_default();
+            let id = table_str(t, "id", &path, "task")?.unwrap_or_default();
+            let ctx = format!("task {id:?}");
+            let title = table_str(t, "title", &path, &ctx)?.unwrap_or_default();
             if id.trim().is_empty() {
                 return Err(CliError::runtime(format!(
                     "{}: task with empty id",
@@ -952,7 +996,7 @@ fn load_tasks(home: &Path, _cfg: &Config) -> CliResult<Vec<TaskRecord>> {
                     path.display()
                 )));
             }
-            let status = table_str(t, "status").unwrap_or_else(|| "todo".into());
+            let status = table_str(t, "status", &path, &ctx)?.unwrap_or_else(|| "todo".into());
             let state = lifecycle_for_status(&status).ok_or_else(|| {
                 CliError::runtime(format!(
                     "{}: task {id:?} has unknown status {status:?}",
@@ -960,8 +1004,8 @@ fn load_tasks(home: &Path, _cfg: &Config) -> CliResult<Vec<TaskRecord>> {
                 ))
             })?;
             let mut task = Task::new(id, title);
-            task.assignee = table_str(t, "assignee").filter(|s| !s.is_empty());
-            if let Some(p) = table_str(t, "priority") {
+            task.assignee = table_str(t, "assignee", &path, &ctx)?.filter(|s| !s.is_empty());
+            if let Some(p) = table_str(t, "priority", &path, &ctx)? {
                 task.priority = Priority::parse(&p).ok_or_else(|| {
                     CliError::runtime(format!(
                         "{}: task {:?} has unknown priority {p:?}",
@@ -971,8 +1015,16 @@ fn load_tasks(home: &Path, _cfg: &Config) -> CliResult<Vec<TaskRecord>> {
                 })?;
             }
             task.state = state;
-            if let Some(TomlValue::Integer(n)) = t.get("created_seq") {
-                task.created_seq = (*n).max(0) as u64;
+            match t.get("created_seq") {
+                None => {}
+                Some(TomlValue::Integer(n)) => task.created_seq = (*n).max(0) as u64,
+                Some(other) => {
+                    return Err(CliError::runtime(format!(
+                        "{}: corrupt: {ctx} field \"created_seq\" must be an integer, got {} — file left untouched",
+                        path.display(),
+                        toml_type_name(other)
+                    )))
+                }
             }
             // depends_on = ["t-1", "t-2"] (a bare string is tolerated
             // for hand-edited files); anything else is corrupt.
@@ -1014,7 +1066,7 @@ fn load_tasks(home: &Path, _cfg: &Config) -> CliResult<Vec<TaskRecord>> {
                     )))
                 }
             }
-            let summary = table_str(t, "summary").unwrap_or_default();
+            let summary = table_str(t, "summary", &path, &ctx)?.unwrap_or_default();
             if status == "done" {
                 task.checkpoint = Some(Checkpoint::new(summary.clone(), "cli"));
                 task.completed = true;
@@ -1023,7 +1075,7 @@ fn load_tasks(home: &Path, _cfg: &Config) -> CliResult<Vec<TaskRecord>> {
                 task,
                 status,
                 summary,
-                updated_at: table_str(t, "updated_at").unwrap_or_default(),
+                updated_at: table_str(t, "updated_at", &path, &ctx)?.unwrap_or_default(),
             });
         }
     }
@@ -1068,16 +1120,40 @@ fn load_inbox(home: &Path) -> CliResult<Vec<InboxRecord>> {
     let root =
         parse_toml(&text).map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))?;
     let mut records = Vec::new();
-    if let Some(TomlValue::ArrayOfTables(tables)) = root.get("inbox") {
+    if let Some(tables) = root_tables(&root, "inbox", &path)? {
+        let mut seen_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(tables.len());
         for t in tables {
+            let id = table_str(t, "id", &path, "inbox entry")?.unwrap_or_default();
+            let ctx = format!("inbox entry {id:?}");
+            let title = table_str(t, "title", &path, &ctx)?.unwrap_or_default();
+            if id.trim().is_empty() {
+                return Err(CliError::runtime(format!(
+                    "{}: inbox entry with empty id",
+                    path.display()
+                )));
+            }
+            if title.trim().is_empty() {
+                return Err(CliError::runtime(format!(
+                    "{}: inbox entry {id:?} has empty title",
+                    path.display()
+                )));
+            }
+            if !seen_ids.insert(id.clone()) {
+                return Err(CliError::runtime(format!(
+                    "{}: duplicate inbox id {id:?}",
+                    path.display()
+                )));
+            }
             records.push(InboxRecord {
-                id: table_str(t, "id").unwrap_or_default(),
-                title: table_str(t, "title").unwrap_or_default(),
-                kind: table_str(t, "kind").unwrap_or_else(|| "decision".into()),
-                status: table_str(t, "status").unwrap_or_else(|| "pending".into()),
-                agent_id: table_str(t, "agent_id").filter(|s| !s.is_empty()),
-                summary: table_str(t, "summary").unwrap_or_default(),
-                created_at: table_str(t, "created_at").unwrap_or_default(),
+                id,
+                title,
+                kind: table_str(t, "kind", &path, &ctx)?.unwrap_or_else(|| "decision".into()),
+                status: table_str(t, "status", &path, &ctx)?
+                    .unwrap_or_else(|| "pending".into()),
+                agent_id: table_str(t, "agent_id", &path, &ctx)?.filter(|s| !s.is_empty()),
+                summary: table_str(t, "summary", &path, &ctx)?.unwrap_or_default(),
+                created_at: table_str(t, "created_at", &path, &ctx)?.unwrap_or_default(),
             });
         }
     }

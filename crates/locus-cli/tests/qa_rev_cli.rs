@@ -152,3 +152,52 @@ fn rev06_huge_timeout_is_usage_error_before_spawn() {
     assert!(out.status.success(), "timeout 86400 ditolak: {}", combined(&out));
     assert_eq!(record_lines(&record).len(), 1);
 }
+
+/// QA-REV-05: `tasks = "corrupt"` / `inbox = 42` (tipe salah) harus
+/// error corrupt eksplisit di load + doctor BROKEN, dan file TIDAK
+/// ditimpa oleh task/inbox add (dulu: dianggap kosong -> data loss).
+#[test]
+fn rev05_wrong_type_tasks_inbox_is_corrupt_and_not_overwritten() {
+    let h = TempHome::new("rev05");
+    init(&h.0);
+    std::fs::write(h.0.join("tasks.toml"), "tasks = \"corrupt\"\n").unwrap();
+    std::fs::write(h.0.join("inbox.toml"), "inbox = 42\n").unwrap();
+
+    for args in [
+        vec!["task", "list"],
+        vec!["task", "add", "tugas baru"],
+        vec!["inbox", "list"],
+        vec!["inbox", "add", "keputusan baru"],
+    ] {
+        let out = run(&h.0, &args);
+        assert_ne!(out.status.code(), Some(0), "{args:?} diterima: {}", combined(&out));
+        assert!(
+            combined(&out).contains("corrupt"),
+            "{args:?} tanpa pesan corrupt: {}",
+            combined(&out)
+        );
+    }
+    // File utuh, tidak ditimpa.
+    assert_eq!(
+        std::fs::read_to_string(h.0.join("tasks.toml")).unwrap(),
+        "tasks = \"corrupt\"\n"
+    );
+    assert_eq!(std::fs::read_to_string(h.0.join("inbox.toml")).unwrap(), "inbox = 42\n");
+
+    // Doctor melaporkan BROKEN untuk keduanya dan exit nonzero.
+    let out = run(&h.0, &["doctor"]);
+    assert_ne!(out.status.code(), Some(0), "doctor ok padahal corrupt: {}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("tasks.toml") && text.contains("BROKEN"), "{text}");
+    assert!(text.contains("inbox.toml") && text.contains("BROKEN"), "{text}");
+
+    // Tipe salah di field dalam tabel juga corrupt, bukan default senyap.
+    std::fs::write(
+        h.0.join("tasks.toml"),
+        "[[tasks]]\nid = \"t-1\"\ntitle = \"x\"\nstatus = 42\n",
+    )
+    .unwrap();
+    let out = run(&h.0, &["task", "list"]);
+    assert_ne!(out.status.code(), Some(0), "status=42 diterima: {}", combined(&out));
+    assert!(combined(&out).contains("corrupt"), "{}", combined(&out));
+}
