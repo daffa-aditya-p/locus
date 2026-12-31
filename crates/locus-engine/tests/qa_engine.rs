@@ -171,3 +171,53 @@ mod unix_process {
         }
     }
 }
+
+mod fallback_qa {
+    use locus_engine::fallback::{AttemptOutcome, FallbackOutcome};
+    use locus_engine::{Checkpoint, EngineKind, FallbackChain};
+
+    /// QA-ENG-04: config sirkular A->B->A / fallback ke engine sama
+    /// tidak menjalankan engine dua kali.
+    #[test]
+    fn circular_and_same_engine_fallback_runs_each_engine_once() {
+        for engines in [
+            vec![EngineKind::Codex, EngineKind::Agy, EngineKind::Codex],
+            vec![EngineKind::Codex, EngineKind::Codex],
+        ] {
+            let chain = FallbackChain::new(engines);
+            let mut calls = Vec::new();
+            let out: FallbackOutcome<()> =
+                chain.run_with_fallback(Checkpoint::new("cp"), |engine, _| {
+                    calls.push(engine);
+                    AttemptOutcome::FailedBeforeSideEffects {
+                        error: "gagal".into(),
+                    }
+                });
+            let mut deduped = calls.clone();
+            deduped.dedup();
+            assert_eq!(calls, deduped, "engine dijalankan dua kali: {calls:?}");
+            match out {
+                FallbackOutcome::Exhausted { attempts, errors, .. } => {
+                    assert_eq!(attempts, calls.len());
+                    assert_eq!(errors.len(), calls.len());
+                }
+                other => panic!("expected Exhausted, got {other:?}"),
+            }
+        }
+    }
+
+    /// QA-ENG-05: EmptyChain mempertahankan checkpoint pemanggil.
+    #[test]
+    fn empty_chain_keeps_caller_checkpoint() {
+        let out: FallbackOutcome<()> = FallbackChain::new(vec![])
+            .run_with_fallback(Checkpoint::new("penting"), |_, _| {
+                AttemptOutcome::Success(())
+            });
+        match out {
+            FallbackOutcome::EmptyChain { checkpoint } => {
+                assert_eq!(checkpoint.id, "penting");
+            }
+            other => panic!("expected EmptyChain, got {other:?}"),
+        }
+    }
+}

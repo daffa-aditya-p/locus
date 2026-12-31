@@ -94,8 +94,9 @@ impl FallbackChain {
         checkpoint: Checkpoint,
         executor: impl FnMut(EngineKind, &Checkpoint) -> AttemptOutcome<T>,
     ) -> FallbackOutcome<T> {
-        let mut cp = checkpoint;
-        self.run_with_fallback_checkpointed(
+        let mut cp = checkpoint.clone();
+        self.run_inner(
+            checkpoint,
             |engine| {
                 cp.engine = Some(engine);
                 cp.clone()
@@ -110,17 +111,36 @@ impl FallbackChain {
     /// a clean pre-side-effect failure.
     pub fn run_with_fallback_checkpointed<T>(
         &self,
+        make_checkpoint: impl FnMut(EngineKind) -> Checkpoint,
+        executor: impl FnMut(EngineKind, &Checkpoint) -> AttemptOutcome<T>,
+    ) -> FallbackOutcome<T> {
+        self.run_inner(Checkpoint::new(""), make_checkpoint, executor)
+    }
+
+    fn run_inner<T>(
+        &self,
+        empty_checkpoint: Checkpoint,
         mut make_checkpoint: impl FnMut(EngineKind) -> Checkpoint,
         mut executor: impl FnMut(EngineKind, &Checkpoint) -> AttemptOutcome<T>,
     ) -> FallbackOutcome<T> {
-        if self.engines.is_empty() {
+        // Config sirkular/duplikat (A->B->A, A->A) tidak boleh
+        // menjalankan engine yang sama dua kali dalam satu chain:
+        // itu duplikasi eksekusi yang dilarang invariant modul ini.
+        // Urutan kemunculan pertama dipertahankan.
+        let mut engines: Vec<EngineKind> = Vec::new();
+        for &engine in &self.engines {
+            if !engines.contains(&engine) {
+                engines.push(engine);
+            }
+        }
+        if engines.is_empty() {
             return FallbackOutcome::EmptyChain {
-                checkpoint: Checkpoint::new(""),
+                checkpoint: empty_checkpoint,
             };
         }
         let mut errors: Vec<(EngineKind, String)> = Vec::new();
         let mut last_checkpoint: Option<Checkpoint> = None;
-        for (i, &engine) in self.engines.iter().enumerate() {
+        for (i, &engine) in engines.iter().enumerate() {
             let mut checkpoint = make_checkpoint(engine);
             checkpoint.engine = Some(engine);
             let attempts = i + 1;
@@ -150,7 +170,7 @@ impl FallbackChain {
         }
         FallbackOutcome::Exhausted {
             errors,
-            attempts: self.engines.len(),
+            attempts: engines.len(),
             checkpoint: last_checkpoint.unwrap_or_else(|| Checkpoint::new("")),
         }
     }
