@@ -249,7 +249,8 @@ fn rev01_interactive_engine_dies_with_locus() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     };
-    let alive = |pid: u32| std::path::Path::new(&format!("/proc/{pid}")).exists();
+    // kill(pid, 0) via process_exists: /proc tidak ada di macOS.
+    let alive = locus_engine::process_exists;
     assert!(alive(engine_pid), "engine harus hidup sebelum kill");
     let killed = Command::new("kill")
         .args(["-9", &locus_child.id().to_string()])
