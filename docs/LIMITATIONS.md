@@ -7,27 +7,32 @@ list only with recorded evidence (see
 
 ## Not verified on real installs
 
-- **No real Herdr install has been tested.** The audit VM had no
-  `herdr`, `hc`, or `herdr-app` binary. Every Herdr capability in these
-  docs is **observed in documentation**, not run. Layout rendering, mod
-  behaviour, `herdr-app do` without a window, helper report-back
-  timing, draft-wait interaction, reboot/crash restore, and
-  multi-machine SSH behaviour are all untested.
-- **Herdr mod API is unverified.** The complete API lives in generated
-  `herdr.d.ts` / `gpui-kit.d.ts` files beside a real install; they were
-  not fetched. Beyond guide examples, the mod surface — including how a
-  mod reliably reads/watches LOCUS's `state.json` — is **unknown**.
-  Default `keys.json` and the full `settings.json` schema are likewise
-  unknown. Windows location of the Herdr app home is unknown; exact
-  socket/endpoint paths for core/TUI are unknown.
+- **Herdr verified headless only (wave 2, 2026-12-31).** Real installs
+  ran in the VM (herdr-app 0.1.21, hc/herdr-core 0.1.23, herdr TUI
+  0.9.5; Apache-2.0 verified from source): all 8 LOCUS mods pass
+  `herdr-app check`, the layout applies (`errors: []`), center-stack
+  select and mod.open dialog work, TUI plugin links clean. Evidence:
+  [`research/herdr-wave2.md`](research/herdr-wave2.md). Still
+  **unverified**: visual rendering/appearance and click feel (headless
+  VM, `herdr-app shot` unimplemented on this platform), `herdr-app do`
+  without a window in real use, helper report-back timing, draft-wait,
+  reboot/crash restore, multi-machine SSH. No named-terminal layout
+  binding exists upstream (center is `{"tab":"active"}`), so "Michie
+  always in center" is not enforceable by layout alone. Windows app
+  home location remains unknown.
 - **Herdr-core API is preview (protocol generation 1, version 0.x).**
   It may change; app/TUI API stability policy is unknown. LOCUS must
   re-probe after Herdr updates and may break until adapted.
 - **`agy` and `opencode` are not locally verified.** Neither binary was
   present during the audit; all claims about them are documentation-only.
-  `codex` was present only as `codex-cli 0.164.0-alpha.9`, and only
-  `--version`/`--help` were run — older than current public docs, so
-  documented behaviour may differ from any given install.
+  `codex` (`codex-cli 0.164.0-alpha.9`, unauthenticated in VM) was run
+  headless in wave 2: real `exec --json` JSONL captured for
+  `thread.started`/`turn.started`/error shapes, and it reconnect-loops
+  instead of failing fast on auth (LOCUS process timeout is
+  load-bearing; stdin must be closed). `agent_message` text and
+  `turn.completed.usage` token fields are **documented-schema only,
+  unverified** until an authenticated run — parser labels them so.
+  Evidence: [`research/codex-wave2.md`](research/codex-wave2.md).
 - **Engine unknowns that block confident adapters** (engine audit §5.6):
   `agy` shared-server attach/isolate behaviour, headless exit codes for
   auth/quota/timeout, project-level settings path, ACP surface;
@@ -45,8 +50,9 @@ list only with recorded evidence (see
 ## Metrics and resource claims
 
 - **Token/cost/status metrics are unavailable until engines report
-  them.** LOCUS shows "unavailable" rather than estimating. Which
-  engines report what, in which mode, is itself partly unverified.
+  them.** LOCUS shows "unavailable" rather than estimating. Codex
+  usage parsing exists but is unverified against an authenticated run
+  (above); cost is never derived from tokens by LOCUS.
 - **Resource figures are targets, not measurements:** idle supplementary
   RAM 30–100 MB, idle CPU < 1%, zero dormant processes. No LOCUS build
   has been measured on the user's laptop (i5-13420H; RAM/GPU/OS not yet
@@ -61,7 +67,9 @@ list only with recorded evidence (see
 
 ## Platform and scope limits
 
-- **Windows is untested** — LOCUS itself, the Herdr app home path,
+- **Windows is CI-tested only** (ubuntu/windows/macos green at wave-1
+  head; wave-2 changes await their CI run) — no real Windows machine,
+  the Herdr app home path,
   `sh`-on-PATH requirements for herdr-core, and engine install locations
   (e.g. `agy`'s Windows path is unconfirmed) are all open.
 - **Linux app stack needs a desktop session + working Vulkan driver**
@@ -83,8 +91,14 @@ list only with recorded evidence (see
   unavailable. Engine safety postures are not equivalent and LOCUS does
   not pretend otherwise.
 - **Backup encryption depends on `age`** being installed with a key set
-  up; not implemented/verified yet. Assume unencrypted until a restore
-  drill proves otherwise.
+  up. Wave 2: plain backup/restore tested; `age` absent in VM (no apt
+  candidate), so the encrypted round-trip test exists but is
+  **unexecuted** here — it runs where age+age-keygen exist. Assume
+  unencrypted until a restore drill on the laptop proves otherwise.
+- **GitHub PR/issue data needs the user's `gh auth login`.** `locus
+  github` uses real `gh --json` data and caches it for state.json
+  mods, but unauthenticated gh fails even for public repos (verified,
+  exit 4); the authenticated success path is fixture-tested only.
 - **Herdr mods/plugins are unsandboxed.** LOCUS cannot make third-party
   mods safe; it can only refuse to auto-install them and keep
   enforcement out of mod-rendered UI.

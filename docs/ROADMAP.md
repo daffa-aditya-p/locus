@@ -2,9 +2,12 @@
 
 Sequence, not dates. A stage is done when its evidence exists — tests,
 a recorded validation run, a measured number — not when the code merely
-exists. Status as of 2026-12-31: **early; nothing verified on a real
-Herdr install or real engine CLIs yet** (see
-[`LIMITATIONS.md`](LIMITATIONS.md)).
+exists. Status as of 2026-12-31 wave 2: **Herdr verified headless
+(mods check + layout apply), codex JSONL partially captured
+(unauthenticated), GitHub data via gh implemented (auth pending),
+hardening tests + clippy/audit CI added; visual/laptop/authenticated
+verification still open** (see [`LIMITATIONS.md`](LIMITATIONS.md),
+`docs/research/*-wave2.md`).
 
 ## 1. Research / audit
 
@@ -53,8 +56,9 @@ Herdr install or real engine CLIs yet** (see
 
 - [ ] End-to-end on a dev machine: `locus init` → `doctor` → `launch`
       → Michie delegates → worker runs → checkpoint/verify → DONE
-- [ ] `state.json` flow proven against the real Herdr mod API
-      (`herdr.d.ts` from an actual install)
+- [x] `state.json` flow proven against the real Herdr mod API headless
+      (real `herdr.d.ts`; 8/8 mods `herdr-app check`, layout applies;
+      visual rendering still laptop-only — herdr-wave2.md)
 - [ ] Approval gates proven against real engines, incl. the `agy`
       soft-deny-exit-0 case
 - [ ] Fallback proven: forced engine failure retries without duplicating
@@ -91,7 +95,9 @@ Herdr install or real engine CLIs yet** (see
 
 ## Later / explicitly not now
 
-- [ ] Inbox integrations (GitHub issues/PRs first; Slack/Teams/Jira only
+- [x] GitHub issues/PRs via `gh --json` + cached state.json section
+      (authenticated run pending user `gh auth login`)
+- [ ] Other inbox integrations (Slack/Teams/Jira only
       if a real need survives contact with daily use)
 - [ ] Board/Kanban view beyond roster + queue, if status list proves
       insufficient
