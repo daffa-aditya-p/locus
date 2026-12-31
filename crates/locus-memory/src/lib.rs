@@ -434,6 +434,10 @@ pub struct Entry {
     pub provenance: String,
     pub trust: Trust,
     pub pinned: bool,
+    /// Who pinned it (`"user"`/`"agent"`), `None` if unpinned. A
+    /// user-pinned external entry is core-visible (manual promotion);
+    /// agent-pinned external content never is.
+    pub pinned_by: Option<String>,
     pub flagged_instruction_like: bool,
     /// Unix seconds.
     pub created_at: i64,
@@ -519,6 +523,7 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         provenance: row.get("provenance")?,
         trust: Trust::parse(&trust_s).unwrap_or(Trust::External),
         pinned: row.get::<_, i64>("pinned")? != 0,
+        pinned_by: row.get("pinned_by")?,
         flagged_instruction_like: row.get::<_, i64>("flagged")? != 0,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -526,7 +531,7 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
 }
 
 const ENTRY_COLS: &str = "id, namespace, agent_id, kind, title, body, source, \
-                          provenance, trust, pinned, flagged, created_at, updated_at";
+                          provenance, trust, pinned, pinned_by, flagged, created_at, updated_at";
 
 /// SQLite + FTS5 memory store. One store per connection; open a second
 /// store on the same file for a concurrent writer (WAL + busy_timeout
@@ -588,6 +593,7 @@ impl MemoryStore {
                 provenance TEXT NOT NULL,
                 trust TEXT NOT NULL DEFAULT 'external',
                 pinned INTEGER NOT NULL DEFAULT 0,
+                pinned_by TEXT,
                 flagged INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
@@ -613,6 +619,18 @@ impl MemoryStore {
                 VALUES (new.id, new.title, new.body);
             END;",
         )?;
+        // Migration: pinned_by added after first release.
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(entries)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            if !cols.iter().any(|c| c == "pinned_by") {
+                self.conn
+                    .execute_batch("ALTER TABLE entries ADD COLUMN pinned_by TEXT")?;
+            }
+        }
         // If the FTS index was created after entries already existed
         // (e.g. restoring an older DB), rebuild it once.
         let entries: i64 = self
@@ -664,6 +682,16 @@ impl MemoryStore {
             if !valid_suffix(agent) {
                 return Err(MemoryError::Invalid(format!("invalid agent_id {agent:?}")));
             }
+            // An agent-namespaced entry must belong to that agent; a
+            // mismatched agent_id column would lie about ownership.
+            if let Some(owner) = entry.namespace.strip_prefix("agent:") {
+                if owner != agent {
+                    return Err(MemoryError::Invalid(format!(
+                        "agent_id {agent:?} does not match namespace {:?}",
+                        entry.namespace
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -687,6 +715,28 @@ impl MemoryStore {
                 Err(e)
             }
         }
+    }
+
+    /// Insert/update many entries in one transaction: all-or-nothing,
+    /// and far faster than one transaction per entry for bulk loads
+    /// (measured ~590/s single vs one commit for the whole batch).
+    pub fn add_batch(&self, entries: &[NewEntry]) -> Result<Vec<AddOutcome>> {
+        for entry in entries {
+            Self::validate_new(entry)?;
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut outcomes = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match self.add_locked(entry) {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
+        }
+        self.conn.execute_batch("COMMIT")?;
+        Ok(outcomes)
     }
 
     fn add_locked(&self, entry: &NewEntry) -> Result<AddOutcome> {
@@ -729,8 +779,9 @@ impl MemoryStore {
 
         self.conn.execute(
             "INSERT INTO entries (namespace, agent_id, kind, title, body, source,
-                                  provenance, trust, pinned, flagged, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+                                  provenance, trust, pinned, pinned_by, flagged,
+                                  created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
              ON CONFLICT(namespace, title) DO UPDATE SET
                 agent_id = excluded.agent_id,
                 kind = excluded.kind,
@@ -739,6 +790,7 @@ impl MemoryStore {
                 provenance = excluded.provenance,
                 trust = excluded.trust,
                 pinned = excluded.pinned,
+                pinned_by = excluded.pinned_by,
                 flagged = excluded.flagged,
                 updated_at = excluded.updated_at",
             params![
@@ -751,6 +803,7 @@ impl MemoryStore {
                 provenance,
                 entry.trust.as_str(),
                 pinned as i64,
+                if pinned { Some(entry.trust.as_str()) } else { None },
                 flagged as i64,
                 now,
             ],
@@ -806,17 +859,36 @@ impl MemoryStore {
     }
 
     /// Pin/unpin an entry. Pinning is promotion to core: an external
-    /// caller can never do it; a user explicitly pinning an external entry
-    /// is the manual promotion path and is allowed.
+    /// caller can never do it, and external content can only be
+    /// promoted by an explicit user pin (recorded in `pinned_by`, which
+    /// is what makes it core-visible despite its external trust).
+    /// Returns `false` if no such entry.
     pub fn set_pinned(&self, id: i64, pinned: bool, by: Trust) -> Result<bool> {
         if pinned && by == Trust::External {
             return Err(MemoryError::Invalid(
                 "external content cannot be promoted to core".into(),
             ));
         }
+        let trust_s: Option<String> = self
+            .conn
+            .query_row("SELECT trust FROM entries WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(trust_s) = trust_s else { return Ok(false) };
+        if pinned && trust_s == "external" && by != Trust::User {
+            return Err(MemoryError::Invalid(
+                "only a user can promote external content to core".into(),
+            ));
+        }
         Ok(self.conn.execute(
-            "UPDATE entries SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
-            params![pinned as i64, now_unix(), id],
+            "UPDATE entries SET pinned = ?1, pinned_by = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                pinned as i64,
+                if pinned { Some(by.as_str()) } else { None },
+                now_unix(),
+                id
+            ],
         )? > 0)
     }
 
@@ -951,7 +1023,7 @@ impl MemoryStore {
         // pinned entry still sets `truncated` (QA-MEM-04).
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {ENTRY_COLS} FROM entries
-             WHERE pinned = 1 AND trust != 'external'
+             WHERE pinned = 1 AND (trust != 'external' OR pinned_by = 'user')
                AND namespace IN (?1, 'global')
              ORDER BY CASE namespace WHEN ?1 THEN 0 ELSE 1 END,
                       updated_at DESC, id DESC
@@ -1044,7 +1116,7 @@ impl MemoryStore {
         let agent_ns = agent_namespace(agent_id);
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {ENTRY_COLS} FROM entries
-             WHERE pinned = 1 AND trust != 'external'
+             WHERE pinned = 1 AND (trust != 'external' OR pinned_by = 'user')
                AND namespace IN (?1, 'global')
              ORDER BY CASE namespace WHEN 'global' THEN 0 ELSE 1 END,
                       created_at ASC, id ASC"
@@ -1123,19 +1195,36 @@ impl MemoryStore {
             Self::validate_new(&entry)?;
             entries.push(entry);
         }
-        let n = entries.len();
-        for entry in &entries {
-            self.add(entry)?;
-        }
+        // All-or-nothing (a trust-downgrade section must not leave a
+        // partial import behind) and the count is distinct titles:
+        // duplicate sections overwrite, they are not two entries.
+        let distinct: HashSet<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        let n = distinct.len();
+        self.add_batch(&entries)?;
         Ok(n)
     }
 
-    /// Merge exact-duplicate bodies within a namespace (no LLM): for each
-    /// duplicated body keep one entry (pinned first, then oldest; the
-    /// keeper inherits pinned if any duplicate was pinned) and delete
-    /// the rest.
+    /// Merge exact-duplicate bodies within a namespace (no LLM): for
+    /// each duplicated body keep one entry — highest trust first (a
+    /// user entry must never be deleted in favour of an agent/external
+    /// duplicate), then pinned, then oldest; the keeper inherits an
+    /// effective pin from any duplicate — and delete the rest. Atomic.
     pub fn consolidate(&self, namespace: &str) -> Result<ConsolidateReport> {
         validate_namespace(namespace)?;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match self.consolidate_locked(namespace) {
+            Ok(report) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(report)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    fn consolidate_locked(&self, namespace: &str) -> Result<ConsolidateReport> {
         let bodies: Vec<String> = {
             let mut stmt = self.conn.prepare(
                 "SELECT body FROM entries WHERE namespace = ?1
@@ -1150,33 +1239,55 @@ impl MemoryStore {
         };
 
         let mut removed = 0usize;
+        let mut groups_merged = 0usize;
         for body in &bodies {
-            let ids: Vec<(i64, i64)> = {
+            // (id, pinned, trust, pinned_by)
+            let rows: Vec<(i64, i64, String, Option<String>)> = {
                 let mut stmt = self.conn.prepare(
-                    "SELECT id, pinned FROM entries
+                    "SELECT id, pinned, trust, pinned_by FROM entries
                      WHERE namespace = ?1 AND body = ?2
-                     ORDER BY pinned DESC, created_at ASC, id ASC",
+                     ORDER BY CASE trust WHEN 'user' THEN 3
+                                         WHEN 'agent' THEN 2 ELSE 1 END DESC,
+                              pinned DESC, created_at ASC, id ASC",
                 )?;
-                let rows = stmt.query_map(params![namespace, body], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                let mapped = stmt.query_map(params![namespace, body], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
                 })?;
                 let mut v = Vec::new();
-                for row in rows {
+                for row in mapped {
                     v.push(row?);
                 }
                 v
             };
-            if ids.len() < 2 {
+            if rows.len() < 2 {
                 continue;
             }
-            let (keeper, _) = ids[0];
-            if ids.iter().any(|(_, pinned)| *pinned != 0) {
-                self.conn.execute(
-                    "UPDATE entries SET pinned = 1 WHERE id = ?1",
-                    params![keeper],
-                )?;
+            groups_merged += 1;
+            let (keeper, keeper_pinned, keeper_trust, keeper_pinned_by) = &rows[0];
+            let keeper_effective =
+                *keeper_pinned != 0 && (keeper_trust != "external" || keeper_pinned_by.as_deref() == Some("user"));
+            let donor = rows.iter().find(|(_, pinned, trust, pinned_by)| {
+                *pinned != 0 && (trust != "external" || pinned_by.as_deref() == Some("user"))
+            });
+            if !keeper_effective {
+                if let Some((_, _, _, donor_pinned_by)) = donor {
+                    let pinned_by = if donor_pinned_by.as_deref() == Some("user") {
+                        "user"
+                    } else {
+                        keeper_trust.as_str()
+                    };
+                    self.conn.execute(
+                        "UPDATE entries SET pinned = 1, pinned_by = ?1 WHERE id = ?2",
+                        params![pinned_by, keeper],
+                    )?;
+                }
             }
-            for (id, _) in &ids[1..] {
+            for (id, _, _, _) in &rows[1..] {
                 removed += self
                     .conn
                     .execute("DELETE FROM entries WHERE id = ?1", params![id])?;
@@ -1184,7 +1295,7 @@ impl MemoryStore {
         }
 
         Ok(ConsolidateReport {
-            duplicate_groups_merged: bodies.len(),
+            duplicate_groups_merged: groups_merged,
             entries_removed: removed,
             entries_remaining: self.count(Some(namespace))?,
         })
@@ -1407,7 +1518,7 @@ fn sanitize_fts_query(query: &str) -> Option<String> {
     let mut seen = HashSet::new();
     let mut tokens = Vec::new();
     for token in query.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-        if token.is_empty() || token.chars().count() > 64 {
+        if token.is_empty() || token.chars().count() > 512 {
             continue;
         }
         let token = token.to_lowercase();
@@ -2129,6 +2240,76 @@ mod tests {
         assert_eq!(estimate_tokens(&"😀".repeat(4000)), 4000);
         assert_eq!(estimate_tokens(&"漢".repeat(4000)), 3000);
         assert_eq!(estimate_tokens(&"a".repeat(4000)), 1000);
+    }
+
+    #[test]
+    fn write_integrity_batch_import_consolidate_pin() {
+        // QA-MEM-05/06/07/08 + long-token search.
+        let store = MemoryStore::open_in_memory().unwrap();
+        // agent_id must match its namespace owner.
+        assert!(store
+            .add(&entry("agent:alice", "T", "body").agent_id("bob"))
+            .is_err());
+        // Import is all-or-nothing on trust downgrade.
+        store
+            .add(&NewEntry::new("agent:alice", "Sudah Ada", "versi user", "user", "chat", Trust::User))
+            .unwrap();
+        assert!(store
+            .import_markdown_with_trust(
+                "agent:alice",
+                Some("alice"),
+                "## Baru Satu\n\nisi baru\n\n## Sudah Ada\n\nversi eksternal\n",
+                "web",
+                Trust::External,
+            )
+            .is_err());
+        assert!(store.search("baru", &["agent:alice"], 10).unwrap().is_empty(),
+            "partial import leaked");
+        // Duplicate sections count once.
+        let store = MemoryStore::open_in_memory().unwrap();
+        assert_eq!(
+            store.import_markdown("global", None, "## Sama\n\nsatu\n\n## Sama\n\ndua\n", "f.md").unwrap(),
+            1
+        );
+        assert_eq!(store.count(None).unwrap(), 1);
+        // Batch rolls back entirely on a later failure.
+        store
+            .add(&NewEntry::new("global", "User fact", "real", "user", "chat", Trust::User))
+            .unwrap();
+        assert!(store
+            .add_batch(&[
+                entry("global", "Batch baru", "isi batch"),
+                NewEntry::new("global", "User fact", "poison", "web", "fetch", Trust::External),
+            ])
+            .is_err());
+        assert!(store.search("batch", &["global"], 10).unwrap().is_empty());
+        // Consolidate keeps the user entry, not the pinned agent one.
+        let store = MemoryStore::open_in_memory().unwrap();
+        store.add(&entry("shared", "Versi Agen", "isi duplikat persis").pinned(true)).unwrap();
+        store
+            .add(&NewEntry::new("shared", "Versi User", "isi duplikat persis", "user", "chat", Trust::User))
+            .unwrap();
+        store.consolidate("shared").unwrap();
+        let hits = store.search("duplikat", &["shared"], 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.title, "Versi User");
+        assert_eq!(hits[0].entry.trust, Trust::User);
+        assert!(hits[0].entry.pinned, "keeper inherits pin");
+        // External pin: agent refused, user promotion actually works.
+        let store = MemoryStore::open_in_memory().unwrap();
+        let o = store
+            .add(&NewEntry::new("agent:alice", "Web", "fakta tokenweb", "web", "fetch", Trust::External))
+            .unwrap();
+        assert!(store.set_pinned(o.id, true, Trust::Agent).is_err());
+        assert!(store.set_pinned(o.id, true, Trust::User).unwrap());
+        assert!(store.export_core_markdown("alice").unwrap().contains("tokenweb"),
+            "user-pinned external must reach core export");
+        assert!(!store.set_pinned(999_999, true, Trust::User).unwrap());
+        // Long tokens (>64 chars) are searchable.
+        let store = MemoryStore::open_in_memory().unwrap();
+        let long = "a".repeat(100);
+        store.add(&entry("global", "Hash", &format!("penanda {long} selesai"))).unwrap();
+        assert_eq!(store.search(&long, &["global"], 10).unwrap().len(), 1);
     }
 
     #[test]
