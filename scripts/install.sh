@@ -318,7 +318,7 @@ copy_if_absent() {
         return 0
     fi
     mkdir -p "$(dirname -- "$dest")"
-    cp -r "$src" "$dest"
+    cp -R "$src" "$dest"
     note "copied: ${dest}"
 }
 
@@ -344,7 +344,7 @@ elif [ -n "$SRC_ROOT" ] && [ -d "${SRC_ROOT}/herdr/app" ]; then
         note "  home, then re-run this script (it will not overwrite"
         note "  anything) or copy by hand:"
         note "    cp herdr/app/layouts/locus.json ${HERDR_APP_HOME}/layouts/"
-        note "    cp -r herdr/app/mods/locus-* ${HERDR_APP_HOME}/mods/"
+        note "    cp -R herdr/app/mods/locus-* ${HERDR_APP_HOME}/mods/"
     else
         copy_if_absent "${SRC_ROOT}/herdr/app/layouts/locus.json" \
             "${HERDR_APP_HOME}/layouts/locus.json"
