@@ -408,23 +408,45 @@ fn one_positional(args: &Args, what: &str) -> CliResult<String> {
 // ---------------------------------------------------------------- home / config
 
 fn resolve_home(explicit: Option<&str>) -> CliResult<PathBuf> {
-    if let Some(h) = explicit {
-        if !h.trim().is_empty() {
-            return Ok(PathBuf::from(h));
+    let home = if let Some(h) = explicit.filter(|h| !h.trim().is_empty()) {
+        PathBuf::from(h)
+    } else if let Ok(h) = std::env::var("LOCUS_HOME") {
+        if h.trim().is_empty() {
+            // Empty LOCUS_HOME means unset, not "current directory".
+            return resolve_home_default();
         }
-    }
-    if let Ok(h) = std::env::var("LOCUS_HOME") {
-        if !h.trim().is_empty() {
-            return Ok(PathBuf::from(h));
-        }
-    }
+        PathBuf::from(h)
+    } else {
+        return resolve_home_default();
+    };
+    check_home_dir(&home)?;
+    Ok(home)
+}
+
+fn resolve_home_default() -> CliResult<PathBuf> {
     // HOME on unix/Git-Bash; USERPROFILE for a native Windows process.
     match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        Ok(h) if !h.is_empty() => Ok(PathBuf::from(h).join(".locus")),
+        Ok(h) if !h.is_empty() => {
+            let home = PathBuf::from(h).join(".locus");
+            check_home_dir(&home)?;
+            Ok(home)
+        }
         _ => Err(CliError::runtime(
             "cannot determine LOCUS home: set LOCUS_HOME or HOME (or pass --home to init)",
         )),
     }
+}
+
+/// A home path that exists as a regular file is a hard error, not an
+/// empty workspace (QA-AG-06: `status` used to report 0 tasks, exit 0).
+fn check_home_dir(home: &Path) -> CliResult<()> {
+    if home.exists() && !home.is_dir() {
+        return Err(CliError::runtime(format!(
+            "LOCUS home {} exists and is not a directory",
+            home.display()
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_home(home: &Path) -> CliResult<()> {
@@ -3054,15 +3076,30 @@ fn run(argv: &[String]) -> CliResult<()> {
     let mut rest: Vec<String> = argv.to_vec();
     // Global --home before the command.
     let mut explicit_home: Option<String> = None;
-    while rest.len() >= 2 && rest[0] == "--home" {
-        explicit_home = Some(rest[1].clone());
+    if rest.first().map(|s| s.as_str()) == Some("--home") {
+        let value = rest.get(1).cloned().ok_or_else(|| {
+            CliError::usage("--home requires a value (DIR), e.g. locus --home ~/.locus status")
+        })?;
+        if value.trim().is_empty() {
+            return Err(CliError::usage("--home requires a non-empty DIR"));
+        }
+        explicit_home = Some(value);
         rest.drain(0..2);
     }
     if let Some(first) = rest.first().cloned() {
         if let Some(v) = first.strip_prefix("--home=") {
+            if explicit_home.is_some() {
+                return Err(CliError::usage("--home given more than once"));
+            }
+            if v.trim().is_empty() {
+                return Err(CliError::usage("--home requires a non-empty DIR"));
+            }
             explicit_home = Some(v.to_string());
             rest.drain(0..1);
         }
+    }
+    if rest.first().map(|s| s.as_str()) == Some("--home") {
+        return Err(CliError::usage("--home given more than once"));
     }
     let cmd = rest.first().map(|s| s.as_str()).unwrap_or("");
     let tail: Vec<String> = rest.iter().skip(1).cloned().collect();
@@ -3106,6 +3143,14 @@ fn run(argv: &[String]) -> CliResult<()> {
         }
         "init" => {
             let args = parse_args(&tail, &["home"], &[])?;
+            if let Some(h) = args.flag("home") {
+                if h.trim().is_empty() {
+                    return Err(CliError::usage("--home requires a non-empty DIR"));
+                }
+                if explicit_home.is_some() {
+                    return Err(CliError::usage("--home given more than once"));
+                }
+            }
             let home = resolve_home(args.flag("home").or(explicit_home.as_deref()))?;
             cmd_init(&home, &args)
         }
