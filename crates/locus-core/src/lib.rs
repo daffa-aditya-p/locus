@@ -40,7 +40,9 @@ pub mod tokens;
 pub mod toml;
 
 pub use agent::{AgentProfile, Role};
-pub use approval::{ActionKind, ApprovalPolicy, ApprovalSettings, Decision};
+pub use approval::{
+    ActionKind, ApprovalGrant, ApprovalPolicy, ApprovalSettings, Decision, GrantError,
+};
 pub use config::{
     Config, MemoryBudgets, DEFAULT_CORE_TOKENS, DEFAULT_MAX_CONCURRENT_WORKERS,
     DEFAULT_MAX_MESSAGES_PER_TASK, DEFAULT_RETRIEVED_TOKENS,

@@ -21,11 +21,13 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use locus_core::{
-    parse_toml, Checkpoint, Config, LifecycleState, Priority, Task, TaskQueue, TomlValue,
+    parse_toml, ActionKind, ApprovalGrant, ApprovalPolicy, Checkpoint, Config,
+    Decision, LifecycleState, Priority, Task, TaskQueue, TomlValue,
 };
 use locus_engine::{
     adapter_for, run_command_spec, run_program, AttemptOutcome, Checkpoint as EngineCheckpoint,
     EngineKind, FallbackChain, FallbackOutcome, HeadlessOpts, LaunchParams, RunOptions,
+    SandboxPreference,
 };
 use locus_memory::{MemoryStore, NewEntry, Trust};
 
@@ -47,6 +49,46 @@ impl CliError {
 type CliResult<T> = Result<T, CliError>;
 fn io_err(context: &str, e: std::io::Error) -> CliError {
     CliError::runtime(format!("{context}: {e}"))
+}
+
+/// Strip ANSI escape sequences and control characters from text
+/// printed to the terminal (QA-SEC-12): task/inbox/memory titles
+/// and agent names are data, possibly written by an agent or pasted
+/// from outside, and must not move the cursor, recolour, or set the
+/// window title (OSC) of the user's terminal. CSI (`ESC [ ... x`),
+/// OSC (`ESC ] ... BEL|ESC \\`), and other ESC sequences are
+/// dropped whole; remaining C0/C1 controls become spaces.
+fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                Some('[') => {
+                    // CSI: parameter/intermediate bytes, then final @..=~
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC: until BEL or ESC \
+                    let mut prev = '\0';
+                    for n in chars.by_ref() {
+                        if n == '\u{7}' || (prev == '\u{1b}' && n == '\\') {
+                            break;
+                        }
+                        prev = n;
+                    }
+                }
+                Some(_) | None => {}
+            },
+            c if (c as u32) < 0x20 || (0x7f..0xa0).contains(&(c as u32)) => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- time
@@ -1053,14 +1095,59 @@ fn render_state(
 }
 
 fn write_state(home: &Path, cfg: &Config) -> CliResult<String> {
+    write_state_with(home, cfg, None, None)
+}
+
+/// Like write_state, but reuses records the caller already loaded
+/// and mutated instead of re-reading tasks.toml/inbox.toml from
+/// disk (QA-PERF-01: a mutation used to load tasks ~3 times).
+fn write_state_with(
+    home: &Path,
+    cfg: &Config,
+    tasks: Option<&[TaskRecord]>,
+    inbox: Option<&[InboxRecord]>,
+) -> CliResult<String> {
     ensure_home(home)?;
-    let tasks = load_tasks(home, cfg)?;
-    let inbox = load_inbox(home)?;
+    let owned_tasks;
+    let tasks = match tasks {
+        Some(t) => t,
+        None => {
+            owned_tasks = load_tasks(home, cfg)?;
+            &owned_tasks
+        }
+    };
+    let owned_inbox;
+    let inbox = match inbox {
+        Some(i) => i,
+        None => {
+            owned_inbox = load_inbox(home)?;
+            &owned_inbox
+        }
+    };
     let mem = memory_counts(home, cfg);
     let github = read_github_cache(home);
-    let text = render_state(cfg, &tasks, &inbox, mem.as_ref(), &github, now_unix());
+    let text = render_state(cfg, tasks, inbox, mem.as_ref(), &github, now_unix());
     atomic_write(&home.join("state.json"), &text)?;
     Ok(text)
+}
+
+/// Refresh state.json after a mutation that already succeeded.
+/// A state.json failure (e.g. it is a directory, QA-REL-09) must
+/// not report the whole mutation as failed when the real data was
+/// already persisted; warn loudly instead. `locus state` itself
+/// still fails hard, since writing state is its only job.
+fn write_state_best_effort(
+    home: &Path,
+    cfg: &Config,
+    tasks: Option<&[TaskRecord]>,
+    inbox: Option<&[InboxRecord]>,
+) {
+    if let Err(e) = write_state_with(home, cfg, tasks, inbox) {
+        eprintln!(
+            "locus: warning: mutation saved, but state.json was not refreshed: {}",
+            e.message
+        );
+    }
 }
 
 /// (parsed state.json, age in seconds) if present and parseable.
@@ -2803,9 +2890,175 @@ fn cmd_github(home: &Path, args: &Args) -> CliResult<()> {
     }
 }
 
+/// Dependency ids of `rec` that are not done (missing counts as unmet).
+fn unmet_dep_ids(records: &[TaskRecord], rec: &TaskRecord) -> Vec<String> {
+    rec.task
+        .depends_on
+        .iter()
+        .filter(|dep| {
+            !records
+                .iter()
+                .any(|r| &r.task.id == *dep && r.status == "done")
+        })
+        .cloned()
+        .collect()
+}
+
+/// Shared gate for `task start` and `launch --task`: status must be
+/// startable, dependencies done, and the persisted in_progress count
+/// (coordinator-assigned exempt) must stay within the cap. When the
+/// file already holds more in_progress tasks than the cap (hand
+/// edit / older bug), starting another is refused with a repair
+/// hint, but list/done/cancel keep working (see load_tasks).
+fn check_task_startable(
+    cfg: &Config,
+    records: &[TaskRecord],
+    rec: &TaskRecord,
+    effective_assignee: Option<&str>,
+) -> CliResult<()> {
+    match rec.status.as_str() {
+        "todo" | "blocked" | "in_progress" => {}
+        "done" => {
+            return Err(CliError::runtime(format!(
+                "{} is done; cannot start it",
+                rec.task.id
+            )))
+        }
+        "cancelled" => {
+            return Err(CliError::runtime(format!(
+                "{} is cancelled; cannot start it",
+                rec.task.id
+            )))
+        }
+        other => {
+            return Err(CliError::runtime(format!(
+                "{} has unknown status {other:?}",
+                rec.task.id
+            )))
+        }
+    }
+    let unmet = unmet_dep_ids(records, rec);
+    if !unmet.is_empty() {
+        return Err(CliError::runtime(format!(
+            "{} cannot start: dependencies not done: {}",
+            rec.task.id,
+            unmet.join(", ")
+        )));
+    }
+    if rec.status != "in_progress" {
+        let coord = cfg.coordinator().map(|c| c.id.as_str());
+        if effective_assignee != coord {
+            let active = records
+                .iter()
+                .filter(|r| {
+                    r.status == "in_progress"
+                        && r.task.assignee.as_deref() != coord
+                        && r.task.id != rec.task.id
+                })
+                .count();
+            if active >= cfg.max_concurrent_workers {
+                return Err(CliError::runtime(format!(
+                    "worker cap reached: {active}/{} tasks already in_progress; \
+                     finish or cancel one (`locus task list`, `locus task done <id> --summary S`, \
+                     `locus task cancel <id>`) before starting {}",
+                    cfg.max_concurrent_workers, rec.task.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_task_launchable(
+    cfg: &Config,
+    records: &[TaskRecord],
+    rec: &TaskRecord,
+    agent_id: &str,
+) -> CliResult<()> {
+    if let Some(a) = &rec.task.assignee {
+        if a != agent_id {
+            return Err(CliError::runtime(format!(
+                "--task {} is assigned to {a}, not {agent_id}; launch the assignee or reassign the task first",
+                rec.task.id
+            )));
+        }
+    }
+    check_task_startable(cfg, records, rec, Some(agent_id))
+}
+
+/// Mark the bound task in_progress just before spawn, under the home
+/// lock, re-validating against fresh state (the pre-approval check
+/// may be stale). Unassigned tasks adopt the launching agent.
+fn mark_task_in_progress_for_launch(
+    home: &Path,
+    cfg: &Config,
+    task_id: &str,
+    agent: &locus_core::AgentProfile,
+) -> CliResult<()> {
+    let _lock = acquire_home_lock(home)?;
+    let mut records = load_tasks(home, cfg)?;
+    let pos = records
+        .iter()
+        .position(|r| r.task.id == task_id)
+        .ok_or_else(|| CliError::runtime(format!("--task: no such task: {task_id}")))?;
+    check_task_launchable(cfg, &records, &records[pos].clone(), &agent.id)?;
+    if records[pos].status != "in_progress" {
+        records[pos].status = "in_progress".into();
+        records[pos].task.state = LifecycleState::Working;
+    }
+    if records[pos].task.assignee.is_none() {
+        records[pos].task.assignee = Some(agent.id.clone());
+    }
+    records[pos].updated_at = iso8601_utc(now_unix());
+    save_tasks(home, &records)?;
+    write_state_best_effort(home, cfg, Some(&records), None);
+    println!("task {task_id} marked in_progress for {}", agent.id);
+    Ok(())
+}
+
+/// Sandbox level chosen at the CLI (`--sandbox`). Default
+/// workspace-write: a worker that cannot edit its workspace is
+/// useless, but writes stay inside the approved cwd for engines
+/// that have a real sandbox. There is deliberately no
+/// danger-full-access / no-sandbox override here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliSandbox {
+    ReadOnly,
+    WorkspaceWrite,
+}
+impl CliSandbox {
+    fn as_str(&self) -> &'static str {
+        match self {
+            CliSandbox::ReadOnly => "read-only",
+            CliSandbox::WorkspaceWrite => "workspace-write",
+        }
+    }
+    fn preference(&self, kind: EngineKind) -> SandboxPreference {
+        match kind {
+            EngineKind::Agy => SandboxPreference::Enabled,
+            EngineKind::Codex | EngineKind::OpenCode | EngineKind::ExternalApi => match self {
+                CliSandbox::ReadOnly => SandboxPreference::ReadOnly,
+                CliSandbox::WorkspaceWrite => SandboxPreference::WorkspaceWrite,
+            },
+        }
+    }
+    fn describe(&self, kind: EngineKind) -> String {
+        match kind {
+            EngineKind::Codex => format!("codex -s {}", self.as_str()),
+            EngineKind::Agy => {
+                "agy --sandbox (terminal sandbox; no read-only/workspace-write level)".into()
+            }
+            EngineKind::OpenCode => {
+                "opencode: NO OS sandbox (permissive defaults; cwd is not a boundary)".into()
+            }
+            EngineKind::ExternalApi => "api: stub, never spawned".into(),
+        }
+    }
+}
+
 fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
     if args.help() {
-        println!("usage: locus launch [--agent ID] [--headless --prompt P] [--timeout SECS]\n\nLaunch an agent (default: coordinator) on its engine chain,\ntrying fallbacks when a binary is missing. Interactive inherits\nstdio; headless runs with a timeout via the fallback chain.\nDangerously-skip-permissions flags are never added.");
+        println!("usage: locus launch [--agent ID] [--approve] [--cwd DIR] [--sandbox read-only|workspace-write] [--task ID] [--headless --prompt P] [--timeout SECS]\n\nLaunch an agent (default: coordinator) on its engine chain,\ntrying fallbacks when a binary is missing. Interactive inherits\nstdio; headless runs with a timeout via the fallback chain.\nDangerously-skip-permissions flags are never added.\n\nApproval (QA-SEC-07): spawning an autonomous agent process is a\nsensitive action, so EVERY launch (worker and coordinator alike;\nApprovalPolicy has no coordinator exemption, only the worker cap\ndoes) needs explicit `--approve`. Without it, locus prints the\nexact agent/engine-chain/cwd/sandbox that would run and exits 1\nwithout spawning anything. With it, a single-use ApprovalGrant\nbound to agent + engine chain + cwd + sandbox is minted via\nApprovalPolicy and consumed immediately before spawn. A policy or\nper-agent deny of privileged_command blocks launch even with\n--approve (config can add gates, never remove the hard floor).\n\n--cwd defaults to the current directory and must exist.\n--sandbox defaults to workspace-write (codex `-s workspace-write`,\nagy `--sandbox`); opencode has no OS sandbox and says so.\n--task ID binds the launch to an existing task: dependencies must\nbe done, assignee (if set) must match the agent, and the task is\nmarked in_progress (cap-2 enforced) just before spawn; it stays\nin_progress until `task done`/`task cancel`, even if every engine\nturns out unavailable.");
         return Ok(());
     }
     if !args.positionals.is_empty() {
@@ -2823,6 +3076,29 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
     if timeout_secs == 0 {
         return Err(CliError::usage("--timeout must be at least 1"));
     }
+    let sandbox = match args.flag("sandbox") {
+        None | Some("workspace-write") => CliSandbox::WorkspaceWrite,
+        Some("read-only") => CliSandbox::ReadOnly,
+        Some(other) => {
+            return Err(CliError::usage(format!(
+                "invalid --sandbox {other:?} (read-only|workspace-write)"
+            )))
+        }
+    };
+    let cwd_raw = match args.flag("cwd") {
+        Some(d) => PathBuf::from(d),
+        None => std::env::current_dir()
+            .map_err(|e| io_err("determine current directory for --cwd default", e))?,
+    };
+    if !cwd_raw.is_dir() {
+        return Err(CliError::runtime(format!(
+            "--cwd {} does not exist or is not a directory",
+            cwd_raw.display()
+        )));
+    }
+    let cwd = cwd_raw
+        .canonicalize()
+        .map_err(|e| io_err(&format!("resolve --cwd {}", cwd_raw.display()), e))?;
     let (cfg, _) = load_config(home)?;
     let agent = match args.flag("agent") {
         Some(id) => cfg.agent(id).ok_or_else(|| {
@@ -2837,7 +3113,6 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             .ok_or_else(|| CliError::runtime("no agents configured"))?,
     }
     .clone();
-    // Resolve the engine chain; unknown names are reported, not guessed.
     let mut kinds: Vec<EngineKind> = Vec::new();
     for name in agent.engine_chain() {
         match engine_kind(name) {
@@ -2856,27 +3131,96 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             agent.engine_chain()
         )));
     }
-    // Cap: workers hold a slot for the whole launch; coordinator exempt.
+    let task_id = args.flag("task").map(|s| s.to_string());
+    let task_title = match &task_id {
+        Some(id) => {
+            let records = load_tasks(home, &cfg)?;
+            let rec = records
+                .iter()
+                .find(|r| &r.task.id == id)
+                .ok_or_else(|| CliError::runtime(format!("--task: no such task: {id}")))?;
+            check_task_launchable(&cfg, &records, rec, &agent.id)?;
+            Some(rec.task.title.clone())
+        }
+        None => None,
+    };
+    // Approval gate (QA-SEC-07): launch gated as PrivilegedCommand.
+    // ApprovalPolicy::decide has no coordinator exemption (only the
+    // worker cap does), so the coordinator needs --approve too;
+    // otherwise a worker could spawn the coordinator (cap-exempt)
+    // to bypass both gates.
+    let policy = ApprovalPolicy::from_config(&cfg);
+    let decision = policy.decide(ActionKind::PrivilegedCommand, &agent);
+    let chain_label = kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(" -> ");
+    let sandbox_label = kinds
+        .iter()
+        .map(|k| sandbox.describe(*k))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let print_summary = |verdict: &str| {
+        println!("launch approval summary:");
+        println!("  agent:   {} ({}, role={})", clean(&agent.name), agent.id, agent.role.as_str());
+        println!("  engines: {chain_label}");
+        println!("  cwd:     {}", cwd.display());
+        println!("  sandbox: {sandbox_label}");
+        println!("  mode:    {}", if headless { "headless" } else { "interactive" });
+        if let (Some(id), Some(title)) = (&task_id, &task_title) {
+            println!("  task:    {id} {}", clean(title));
+        }
+        println!("  policy:  privileged_command for {} = {verdict}", agent.id);
+    };
+    if decision == Decision::Deny {
+        print_summary("deny");
+        return Err(CliError::runtime(format!(
+            "launch denied by approval policy for agent {} (privileged_command denied); --approve cannot override a deny",
+            agent.id
+        )));
+    }
+    if decision == Decision::RequireApproval && !args.has("approve") {
+        print_summary("require_approval");
+        return Err(CliError::runtime(
+            "launch not approved: nothing was spawned. Re-run with --approve to approve exactly the agent/engine/cwd/sandbox above",
+        ));
+    }
+    let grant_target = format!(
+        "launch:{}:{}:{}:{}",
+        agent.id,
+        chain_label,
+        cwd.display(),
+        sandbox.as_str()
+    );
+    let mut grant = ApprovalGrant::new(
+        ActionKind::PrivilegedCommand,
+        agent.id.clone(),
+        grant_target.clone(),
+        now_unix() + 300,
+    );
     let _worker_slot = if agent.is_coordinator() {
         None
     } else {
         Some(acquire_worker_slot(home, cfg.max_concurrent_workers, &agent.id)?)
     };
+    if let Some(id) = &task_id {
+        mark_task_in_progress_for_launch(home, &cfg, id, &agent)?;
+    }
+    grant
+        .consume(ActionKind::PrivilegedCommand, &agent.id, &grant_target, now_unix())
+        .map_err(|e| CliError::runtime(format!("approval grant rejected: {e:?}")))?;
     println!(
-        "launching {} ({}) via chain: {}",
-        agent.name,
+        "launching {} ({}) via chain: {} (cwd {}, sandbox {})",
+        clean(&agent.name),
         agent.id,
-        kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(" -> ")
+        chain_label,
+        cwd.display(),
+        sandbox.as_str()
     );
     if headless {
         let prompt = prompt.unwrap();
         let checkpoint = EngineCheckpoint::new(format!("locus-launch-{}-{}", agent.id, now_unix()))
             .with_note("pre-launch checkpoint marker (no snapshot taken by CLI)");
-        println!(
-            "checkpoint: {} ({})",
-            checkpoint.id, checkpoint.note
-        );
+        println!("checkpoint: {} ({})", checkpoint.id, checkpoint.note);
         let model = agent.model.clone();
+        let launch_cwd = cwd.clone();
         let outcome = FallbackChain::new(kinds).run_with_fallback(checkpoint, |kind, _cp| {
             let adapter = adapter_for(kind);
             if kind == EngineKind::ExternalApi {
@@ -2891,7 +3235,9 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 };
             }
             let opts = HeadlessOpts {
+                cwd: Some(launch_cwd.clone()),
                 model: model.clone(),
+                sandbox: sandbox.preference(kind),
                 dangerously_skip_permissions: false,
                 ..HeadlessOpts::default()
             };
@@ -2958,12 +3304,9 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                     checkpoint.id
                 )),
             ),
-            FallbackOutcome::EmptyChain { .. } => {
-                Err(CliError::runtime("empty engine chain"))
-            }
+            FallbackOutcome::EmptyChain { .. } => Err(CliError::runtime("empty engine chain")),
         }
     } else {
-        // Interactive: probe in chain order, spawn inheriting stdio.
         let mut last_error = String::new();
         for kind in &kinds {
             if *kind == EngineKind::ExternalApi {
@@ -2979,8 +3322,10 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 continue;
             }
             let params = LaunchParams {
+                cwd: Some(cwd.clone()),
                 model: agent.model.clone(),
                 initial_prompt: prompt.clone(),
+                sandbox: sandbox.preference(*kind),
                 dangerously_skip_permissions: false,
                 ..LaunchParams::default()
             };
@@ -3000,10 +3345,7 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                     return if status.success() {
                         Ok(())
                     } else {
-                        Err(CliError::runtime(format!(
-                            "{} exited with {status}",
-                            kind.as_str()
-                        )))
+                        Err(CliError::runtime(format!("{} exited with {status}", kind.as_str())))
                     };
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -3058,7 +3400,7 @@ commands:
   board | kanban        task views grouped by state
   summary               real counts; tokens unavailable
   github [--repo o/n] [--limit N]  open PRs/issues via gh (refreshes cache)
-  launch [--agent ID] [--headless --prompt P]
+  launch [--agent ID] --approve [--cwd DIR] [--sandbox S] [--task ID] [--headless --prompt P]
   state                 rewrite state.json snapshot
   version
 
@@ -3161,7 +3503,7 @@ fn run(argv: &[String]) -> CliResult<()> {
         "github" => cmd_github(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &["repo", "limit"], &[])?),
         "launch" => cmd_launch(
             &resolve_home(explicit_home.as_deref())?,
-            &parse_args(&tail, &["agent", "prompt", "timeout"], &["headless"])?,
+            &parse_args(&tail, &["agent", "prompt", "timeout", "cwd", "sandbox", "task"], &["headless", "approve"])?,
         ),
         "state" => cmd_state(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &[], &[])?),
         other => Err(CliError::usage(format!(
