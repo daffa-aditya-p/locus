@@ -440,3 +440,97 @@ mod flag_injection_qa {
         );
     }
 }
+
+mod parser_qa {
+    use locus_engine::{codex_run_succeeded, parse_codex_jsonl, ProcessOutput};
+
+    fn output(status: Option<i32>, timed_out: bool) -> ProcessOutput {
+        ProcessOutput {
+            pid: 0,
+            status_code: status,
+            stdout: vec![],
+            stderr: vec![],
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out,
+            output_incomplete: false,
+        }
+    }
+
+    /// Fuzz ringkas: tidak panic, hitungan malformed masuk akal.
+    #[test]
+    fn parser_fuzz_cases_do_not_panic() {
+        let big = format!(
+            "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{}\"}}}}",
+            "a".repeat(1024 * 1024)
+        );
+        let cases: Vec<String> = vec![
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_mess".into(), // truncated
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"halo \u{1F600} \u{65e5}\u{672c}\"}}".into(),
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"\u{1b}[31mmerah\"}}".into(), // ANSI mentah
+            "{\"type\":\"error\",\"message\":\"a\u{0}b\"}".into(), // NUL mentah
+            "{\"type\":\"error\",\"message\":\"x\"}\n{\"type\":\"error\",\"message\":\"x\"}".into(),
+            "{\"type\":\"turn.completed\"}".into(), // tanpa usage
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":-5,\"output_tokens\":99999999999999999999999999}}".into(),
+            "{\"type\":\"turn.started\",\"field_baru\":{\"dalam\":[1,2,3]}}".into(),
+            "\n\n   \n".into(),
+            "bukan json sama sekali".into(),
+            "{\"type\":123,\"usage\":[]}".into(),
+            big,
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1e3}}".into(),
+            format!("{{\"type\":\"x\",\"a\":{}}}", "[".repeat(1000)),
+        ];
+        for input in &cases {
+            let s = parse_codex_jsonl(input);
+            assert!(s.events_seen + s.malformed_lines <= input.lines().count().max(1));
+        }
+        // ANSI mentah / NUL mentah = baris malformed (JSON invalid),
+        // bukan panic dan bukan event yang dipercaya.
+        assert_eq!(parse_codex_jsonl(&cases[2]).malformed_lines, 1);
+        assert_eq!(parse_codex_jsonl(&cases[3]).malformed_lines, 1);
+        // Usage negatif/raksasa/float -> None, bukan angka karangan.
+        let s = parse_codex_jsonl(&cases[6]);
+        assert_eq!(s.usage.unwrap().input_tokens, None);
+        assert_eq!(s.usage.unwrap().output_tokens, None);
+    }
+
+    /// QA-ENG-09: usage bukan objek, leading zero, BOM, final kosong.
+    #[test]
+    fn parser_usage_shape_bom_and_empty_final() {
+        let s = parse_codex_jsonl("{\"type\":\"turn.completed\",\"usage\":\"banyak\"}");
+        assert_eq!(s.usage, None);
+        let s = parse_codex_jsonl(
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10}}\n\
+             {\"type\":\"turn.completed\",\"usage\":42}",
+        );
+        assert_eq!(s.usage, None, "usage rusak tidak menyisakan usage basi");
+        let s = parse_codex_jsonl("{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":01}}");
+        assert_eq!(s.malformed_lines, 1);
+        let s = parse_codex_jsonl("\u{feff}{\"type\":\"thread.started\",\"thread_id\":\"t1\"}");
+        assert_eq!(s.thread_id.as_deref(), Some("t1"));
+        let s = parse_codex_jsonl(
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"\"}}",
+        );
+        assert_eq!(s.final_message, None);
+    }
+
+    /// QA-ENG-10: soft-deny exit-0 + turn.failed = gagal; error
+    /// non-fatal (reconnect) + exit 0 tanpa turn.failed = sukses.
+    #[test]
+    fn exit_zero_with_turn_failed_is_failure() {
+        let failed = parse_codex_jsonl(
+            "{\"type\":\"error\",\"message\":\"Reconnecting... 5/5\"}\n\
+             {\"type\":\"turn.failed\",\"error\":{\"message\":\"denied\"}}",
+        );
+        assert!(output(Some(0), false).success(), "exit code saja bilang sukses");
+        assert!(!codex_run_succeeded(&output(Some(0), false), &failed));
+
+        let noisy_ok = parse_codex_jsonl(
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"error\",\"message\":\"Code Mode unavailable\"}}\n\
+             {\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1}}",
+        );
+        assert!(codex_run_succeeded(&output(Some(0), false), &noisy_ok));
+        assert!(!codex_run_succeeded(&output(Some(1), false), &noisy_ok));
+        assert!(!codex_run_succeeded(&output(None, true), &noisy_ok));
+    }
+}

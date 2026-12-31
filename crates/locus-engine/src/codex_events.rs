@@ -77,6 +77,8 @@ pub struct CodexRunSummary {
 
 /// Parse a whole `codex exec --json` stdout capture (JSONL).
 pub fn parse_codex_jsonl(stdout: &str) -> CodexRunSummary {
+    // BOM di awal stream tidak boleh membuang event pertama.
+    let stdout = stdout.strip_prefix('\u{feff}').unwrap_or(stdout);
     let mut summary = CodexRunSummary::default();
     // A final_answer-phase message wins over later commentary; track
     // separately so ordering quirks cannot overwrite it.
@@ -108,6 +110,12 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexRunSummary {
             "turn.started" => {}
             "turn.completed" => {
                 if let Some(usage) = event.get("usage") {
+                    if !matches!(usage, Json::Obj(_)) {
+                        // usage bukan objek: unknown, bukan Some(semua None)
+                        // dan bukan usage basi dari turn sebelumnya.
+                        summary.usage = None;
+                        continue;
+                    }
                     // Last one wins verbatim; never summed (see docs).
                     summary.usage = Some(CodexUsage {
                         input_tokens: usage.get("input_tokens").and_then(Json::as_u64),
@@ -151,7 +159,11 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexRunSummary {
                 };
                 match item.get("type").and_then(Json::as_str) {
                     Some("agent_message") if kind == "item.completed" => {
-                        if let Some(text) = item.get("text").and_then(Json::as_str) {
+                        if let Some(text) = item
+                            .get("text")
+                            .and_then(Json::as_str)
+                            .filter(|t| !t.is_empty())
+                        {
                             if item.get("phase").and_then(Json::as_str) == Some("final_answer") {
                                 final_answer = Some(text.to_string());
                             }
@@ -183,6 +195,16 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexRunSummary {
 /// simply counted malformed and all fields stay unknown.
 pub fn summarize_codex_output(output: &ProcessOutput) -> CodexRunSummary {
     parse_codex_jsonl(&output.stdout_lossy())
+}
+
+/// Verdict gabungan proses + stream. Exit 0 saja TIDAK cukup:
+/// `turn.failed` dengan exit 0 (pola soft-deny) adalah kegagalan.
+/// Sebaliknya `errors` non-kosong saja bukan kegagalan terminal —
+/// stream nyata memuat error non-fatal (Code Mode tidak tersedia,
+/// "Reconnecting... n/5") sebelum turn selesai/gagal; kegagalan
+/// terminal ditandai `turn_failed`, exit non-zero, atau timeout.
+pub fn codex_run_succeeded(output: &ProcessOutput, summary: &CodexRunSummary) -> bool {
+    output.success() && !summary.turn_failed
 }
 
 // ------------------------------------------------------------ mini JSON
@@ -338,6 +360,10 @@ fn parse_number(bytes: &[u8], pos: &mut usize) -> Option<Json> {
         *pos += 1;
     }
     if *pos == int_start {
+        return None;
+    }
+    // "01" bukan angka JSON valid.
+    if *pos - int_start > 1 && bytes[int_start] == b'0' {
         return None;
     }
     if bytes.get(*pos) == Some(&b'.') {

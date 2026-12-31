@@ -26,7 +26,9 @@ pub mod fallback;
 pub mod mcp;
 pub mod process;
 
-pub use codex_events::{parse_codex_jsonl, summarize_codex_output, CodexRunSummary, CodexUsage};
+pub use codex_events::{
+    codex_run_succeeded, parse_codex_jsonl, summarize_codex_output, CodexRunSummary, CodexUsage,
+};
 pub use fallback::{AttemptOutcome, Checkpoint, FallbackChain, FallbackOutcome};
 pub use mcp::{render_mcp_config, McpRenderError, McpServer, McpTransport};
 pub use process::{process_exists, run_command_spec, run_program, spawn_command_spec, ProcessOutput, RunOptions};
