@@ -389,7 +389,7 @@ fn over_cap_tasks_do_not_brick_repair_commands() {
     ok(&h.0, &["task", "cancel", "t-3"]);
     let out = run(&h.0, &["task", "start", "t-4"]);
     assert_eq!(out.status.code(), Some(1), "2/2 still full: {}", combined(&out));
-    ok(&h.0, &["task", "done", "t-2", "--summary", "selesai"]);
+    ok(&h.0, &["task", "done", "t-2", "--summary", "selesai", "--force-unverified"]);
     ok(&h.0, &["task", "start", "t-4"]);
     let list = ok(&h.0, &["task", "list"]);
     assert!(list.lines().any(|l| l.contains("t-4") && l.contains("in_progress")), "{list}");
@@ -416,7 +416,7 @@ fn task_depends_persist_and_start_enforces_them() {
     // Duplicate open task (same title+assignee) still rejected.
     assert_ne!(code(&h.0, &["task", "add", "fondasi", "--assignee", "sweet"]), 0);
 
-    ok(&h.0, &["task", "done", "t-1", "--summary", "beres"]);
+    ok(&h.0, &["task", "done", "t-1", "--summary", "beres", "--force-unverified"]);
     ok(&h.0, &["task", "start", "t-2"]);
     // Idempotent start.
     let again = ok(&h.0, &["task", "start", "t-2"]);

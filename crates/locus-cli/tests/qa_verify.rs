@@ -1,0 +1,463 @@
+//! QA-AG-11 verification-layer tests: a worker's "done" claim is
+//! checked against evidence the verifier collects itself (real git
+//! state in temp repos, test commands really re-run), never against
+//! worker-reported output. Fake claims must be rejected and leave
+//! the task open; genuine evidence passes and closes the task.
+//! `task done` without a PASS verdict is refused; the forced bypass
+//! is marked UNVERIFIED. Dummy data only; HOME isolated.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "locus-qa-verify-{tag}-{}-{n}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn locus(home: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_locus"));
+    cmd.arg("--home").arg(home).args(args);
+    cmd.env_remove("LOCUS_HOME");
+    cmd.env("HOME", home);
+    cmd.stdin(Stdio::null());
+    cmd
+}
+fn run(home: &Path, args: &[&str]) -> Output {
+    locus(home, args).output().unwrap()
+}
+fn combined(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+fn ok(home: &Path, args: &[&str]) -> String {
+    let out = run(home, args);
+    assert!(
+        out.status.success(),
+        "locus {args:?} failed: {}",
+        combined(&out)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Home with one open task t-1.
+fn home_with_task(tag: &str) -> TempDir {
+    let h = TempDir::new(tag);
+    ok(&h.0, &["init"]);
+    ok(
+        &h.0,
+        &["task", "add", "perbaiki parser", "--assignee", "sweet"],
+    );
+    h
+}
+
+fn task_status(home: &Path, id: &str) -> String {
+    let list = ok(home, &["task", "list"]);
+    list.lines()
+        .find(|l| l.starts_with(id))
+        .unwrap_or_else(|| panic!("{id} not in task list: {list}"))
+        .to_string()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Real temp git repo with one committed file src.rs, clean tree.
+fn git_repo(tag: &str) -> TempDir {
+    let repo = TempDir::new(tag);
+    git(&repo.0, &["init", "-q", "."]);
+    git(&repo.0, &["config", "user.email", "qa@example.invalid"]);
+    git(&repo.0, &["config", "user.name", "QA"]);
+    git(&repo.0, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.0.join("src.rs"), "fn main() {}\n").unwrap();
+    git(&repo.0, &["add", "-A"]);
+    git(&repo.0, &["commit", "-qm", "base"]);
+    repo
+}
+
+fn verify_args<'a>(repo: &'a Path, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "verify",
+        "t-1",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--claim",
+        "parser diperbaiki",
+    ];
+    args.extend_from_slice(extra);
+    args
+}
+
+#[test]
+fn claim_only_is_rejected() {
+    let h = home_with_task("claimonly");
+    let repo = git_repo("claimonly");
+    let out = run(&h.0, &verify_args(&repo.0, &[]));
+    assert_eq!(out.status.code(), Some(2), "{}", combined(&out));
+    assert!(combined(&out).contains("evidence"), "{}", combined(&out));
+    assert!(task_status(&h.0, "t-1").contains("todo"));
+}
+
+#[test]
+fn fake_success_clean_tree_is_rejected() {
+    // Worker claims src.rs changed; tree is clean. Classic QA-AG-11.
+    let h = home_with_task("clean");
+    let repo = git_repo("clean");
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "src.rs"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("FAIL"), "{text}");
+    assert!(text.contains("clean"), "{text}");
+    assert!(text.contains("verdict: FAIL"), "{text}");
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+    // Verdict recorded durably, task still cannot be closed by hand.
+    let verdicts = std::fs::read_to_string(h.0.join("verifications.toml")).unwrap();
+    assert!(verdicts.contains("verdict = \"fail\""), "{verdicts}");
+    let out = run(&h.0, &["task", "done", "t-1", "--summary", "percaya saja"]);
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("FAILED"), "{}", combined(&out));
+}
+
+#[test]
+fn claimed_file_not_changed_is_rejected() {
+    // Something changed, but not the claimed file.
+    let h = home_with_task("wrongfile");
+    let repo = git_repo("wrongfile");
+    std::fs::write(repo.0.join("other.txt"), "noise\n").unwrap();
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "src.rs"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("NOT changed"), "{}", combined(&out));
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn genuine_change_and_passing_test_is_accepted() {
+    let h = home_with_task("genuine");
+    let repo = git_repo("genuine");
+    std::fs::write(repo.0.join("src.rs"), "fn main() { /* fixed */ }\n").unwrap();
+    // Real test command, re-run by the verifier; output must match.
+    let out = run(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &[
+                "--files",
+                "src.rs",
+                "--test-cmd",
+                "git diff --stat",
+                "--expect-output",
+                "src.rs",
+                "--approve",
+            ],
+        ),
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("PASS file src.rs changed"), "{text}");
+    assert!(text.contains("PASS test exit code 0"), "{text}");
+    assert!(text.contains("verdict: PASS"), "{text}");
+    assert!(task_status(&h.0, "t-1").contains("done"));
+    let tasks = std::fs::read_to_string(h.0.join("tasks.toml")).unwrap();
+    assert!(tasks.contains("summary = \"parser diperbaiki\""), "{tasks}");
+    let verdicts = std::fs::read_to_string(h.0.join("verifications.toml")).unwrap();
+    assert!(verdicts.contains("verdict = \"pass\""), "{verdicts}");
+    assert!(verdicts.contains("exit_code = 0"), "{verdicts}");
+    // Idempotent done after PASS.
+    let again = ok(&h.0, &["task", "done", "t-1", "--summary", "lagi"]);
+    assert!(again.contains("already done"), "{again}");
+}
+
+#[test]
+fn untracked_new_file_is_evidence() {
+    let h = home_with_task("untracked");
+    let repo = git_repo("untracked");
+    std::fs::write(repo.0.join("new_module.rs"), "pub fn x() {}\n").unwrap();
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "new_module.rs"]));
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn fake_test_report_failing_command_is_rejected() {
+    // Worker reports "tests pass"; the declared command really fails.
+    let h = home_with_task("faketest");
+    let repo = git_repo("faketest");
+    std::fs::write(repo.0.join("src.rs"), "fn main() { /* fixed */ }\n").unwrap();
+    let out = run(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &[
+                "--files",
+                "src.rs",
+                "--test-cmd",
+                "git rev-parse --verify refs/heads/tidak-ada",
+                "--approve",
+            ],
+        ),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("FAIL test exit code"), "{text}");
+    assert!(text.contains("verdict: FAIL"), "{text}");
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn wrong_output_is_rejected() {
+    // Command passes but does not produce the claimed output:
+    // fabricated/stale test report.
+    let h = home_with_task("wrongout");
+    let repo = git_repo("wrongout");
+    let out = run(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &[
+                "--test-cmd",
+                "git --version",
+                "--expect-output",
+                "test result: ok. 42 passed",
+                "--approve",
+            ],
+        ),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("does NOT contain expected"),
+        "{}",
+        combined(&out)
+    );
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn test_cmd_without_approve_is_not_executed() {
+    let h = home_with_task("noapprove");
+    let repo = git_repo("noapprove");
+    // If this ran, it would create a file in the repo.
+    #[cfg(unix)]
+    let cmd = "sh -c 'touch executed.txt'";
+    #[cfg(not(unix))]
+    let cmd = "cmd /C \"type nul > executed.txt\"";
+    let out = run(&h.0, &verify_args(&repo.0, &["--test-cmd", cmd]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("would re-run (NOT executed)"), "{text}");
+    assert!(text.contains("--approve"), "{text}");
+    assert!(
+        !repo.0.join("executed.txt").exists(),
+        "command must not run without --approve"
+    );
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+    // No verdict recorded for a preview refusal.
+    assert!(!h.0.join("verifications.toml").exists());
+}
+
+#[test]
+fn shell_metachars_in_test_cmd_are_rejected() {
+    let h = home_with_task("metachar");
+    let repo = git_repo("metachar");
+    let out = run(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &["--test-cmd", "git --version; echo pwned", "--approve"],
+        ),
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("metacharacter"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn task_done_gate_and_force_unverified() {
+    let h = home_with_task("gate");
+    // No verification at all: refused, with instructions.
+    let out = run(&h.0, &["task", "done", "t-1", "--summary", "beres"]);
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("refusing to mark t-1 done"), "{text}");
+    assert!(text.contains("locus verify t-1"), "{text}");
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+    // Forced bypass works but is marked auditable everywhere.
+    let out = run(
+        &h.0,
+        &[
+            "task",
+            "done",
+            "t-1",
+            "--summary",
+            "beres",
+            "--force-unverified",
+        ],
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("WITHOUT verification"),
+        "{}",
+        combined(&out)
+    );
+    assert!(task_status(&h.0, "t-1").contains("done"));
+    let tasks = std::fs::read_to_string(h.0.join("tasks.toml")).unwrap();
+    assert!(tasks.contains("summary = \"UNVERIFIED: beres\""), "{tasks}");
+    let verdicts = std::fs::read_to_string(h.0.join("verifications.toml")).unwrap();
+    assert!(verdicts.contains("verdict = \"unverified\""), "{verdicts}");
+}
+
+#[test]
+fn non_git_cwd_existence_is_weak_evidence() {
+    let h = home_with_task("nogit");
+    let dir = TempDir::new("nogit-cwd");
+    // Missing file: FAIL even in weak mode.
+    let out = run(&h.0, &verify_args(&dir.0, &["--files", "hasil.txt"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("WEAK"), "{}", combined(&out));
+    // Existing file: PASS, still labelled WEAK.
+    std::fs::write(dir.0.join("hasil.txt"), "isi\n").unwrap();
+    let out = run(&h.0, &verify_args(&dir.0, &["--files", "hasil.txt"]));
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("WEAK"), "{}", combined(&out));
+    assert!(task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn verify_unknown_or_terminal_task_is_refused() {
+    let h = home_with_task("unknown");
+    let repo = git_repo("unknown");
+    let out = run(
+        &h.0,
+        &[
+            "verify",
+            "t-99",
+            "--cwd",
+            repo.0.to_str().unwrap(),
+            "--claim",
+            "x",
+            "--files",
+            "src.rs",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("no such task"),
+        "{}",
+        combined(&out)
+    );
+    ok(
+        &h.0,
+        &[
+            "task",
+            "done",
+            "t-1",
+            "--summary",
+            "x",
+            "--force-unverified",
+        ],
+    );
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "src.rs"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("already done"),
+        "{}",
+        combined(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cmd_timeout_is_killed_and_rejected() {
+    let h = home_with_task("timeout");
+    let repo = git_repo("timeout");
+    let started = std::time::Instant::now();
+    let out = run(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &[
+                "--test-cmd",
+                "sh -c 'sleep 30'",
+                "--timeout",
+                "1",
+                "--approve",
+            ],
+        ),
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "timeout must kill promptly, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("timed out"), "{}", combined(&out));
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cmd_env_is_minimized() {
+    // Secrets in the parent env must not leak into the re-run.
+    let h = home_with_task("envmin");
+    let repo = git_repo("envmin");
+    let out = locus(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &[
+                "--test-cmd",
+                "sh -c 'echo \"key=[$QA_FAKE_SECRET]\"'",
+                "--expect-output",
+                "key=[]",
+                "--approve",
+            ],
+        ),
+    )
+    .env("QA_FAKE_SECRET", "should-not-leak")
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        !combined(&out).contains("should-not-leak"),
+        "{}",
+        combined(&out)
+    );
+}
