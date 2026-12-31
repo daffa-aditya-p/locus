@@ -508,6 +508,120 @@ fn missing_git_binary_in_repo_fails_not_weak() {
 }
 
 #[test]
+fn unmet_dependency_and_blocked_task_are_refused() {
+    let h = home_with_task("deps");
+    let repo = git_repo("deps");
+    std::fs::write(repo.0.join("src.rs"), "fn main() { /* fixed */ }\n").unwrap();
+    ok(
+        &h.0,
+        &[
+            "task",
+            "add",
+            "lanjutan",
+            "--assignee",
+            "sweet",
+            "--depends",
+            "t-1",
+        ],
+    );
+    // t-2 depends on unfinished t-1: genuine evidence is not enough.
+    let out = run(
+        &h.0,
+        &[
+            "verify",
+            "t-2",
+            "--cwd",
+            repo.0.to_str().unwrap(),
+            "--claim",
+            "lanjutan beres",
+            "--files",
+            "src.rs",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("dependencies not done"),
+        "{}",
+        combined(&out)
+    );
+    assert!(!task_status(&h.0, "t-2").contains("done"));
+    // Blocked task: refused even with genuine evidence.
+    let tasks_path = h.0.join("tasks.toml");
+    let tasks = std::fs::read_to_string(&tasks_path).unwrap();
+    std::fs::write(
+        &tasks_path,
+        tasks.replacen("status = \"todo\"", "status = \"blocked\"", 1),
+    )
+    .unwrap();
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "src.rs"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("blocked"), "{}", combined(&out));
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn agent_flag_must_match_assignee_when_given() {
+    let h = home_with_task("agentflag");
+    let repo = git_repo("agentflag");
+    std::fs::write(repo.0.join("src.rs"), "fn main() { /* fixed */ }\n").unwrap();
+    let out = run(
+        &h.0,
+        &verify_args(&repo.0, &["--files", "src.rs", "--agent", "hantu"]),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("unknown --agent"),
+        "{}",
+        combined(&out)
+    );
+    let out = run(
+        &h.0,
+        &verify_args(&repo.0, &["--files", "src.rs", "--agent", "suro"]),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("assigned to sweet"),
+        "{}",
+        combined(&out)
+    );
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+    let out = run(
+        &h.0,
+        &verify_args(&repo.0, &["--files", "src.rs", "--agent", "sweet"]),
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn test_cmd_that_undoes_evidence_is_rejected() {
+    // File evidence is rechecked AFTER the test re-run: a test
+    // command that checks the claimed file back out destroys the
+    // evidence and must FAIL, however green the command itself is.
+    let h = home_with_task("undotest");
+    let repo = git_repo("undotest");
+    std::fs::write(repo.0.join("src.rs"), "fn main() { /* fixed */ }\n").unwrap();
+    let out = run(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &[
+                "--files",
+                "src.rs",
+                "--test-cmd",
+                "git checkout -- src.rs",
+                "--approve",
+            ],
+        ),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("after test re-run"), "{text}");
+    assert!(text.contains("verdict: FAIL"), "{text}");
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
 fn cwd_subdir_claims_are_strictly_cwd_relative() {
     // --cwd repo/sub --files a.txt must mean sub/a.txt; a changed
     // root a.txt is not evidence (no repo-root fallback).
@@ -603,6 +717,38 @@ fn deleted_file_claim_is_labelled_deleted() {
 }
 
 #[test]
+fn task_done_summary_must_equal_pass_claim() {
+    // A recorded PASS (e.g. verify PASSed but marking done was
+    // interrupted) binds `task done` to the verified claim: a
+    // different summary is refused without --force-unverified.
+    let h = home_with_task("summarybind");
+    std::fs::write(
+        h.0.join("verifications.toml"),
+        "[[verifications]]\ntask_id = \"t-1\"\nverdict = \"pass\"\n\
+         claim = \"parser diperbaiki\"\nverified_at = \"2026-01-01T00:00:00Z\"\n",
+    )
+    .unwrap();
+    let out = run(
+        &h.0,
+        &["task", "done", "t-1", "--summary", "klaim lain sama sekali"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("verified claim"),
+        "{}",
+        combined(&out)
+    );
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+    let out = run(
+        &h.0,
+        &["task", "done", "t-1", "--summary", "parser diperbaiki"],
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(task_status(&h.0, "t-1").contains("done"));
+}
+
+#[cfg(unix)]
+#[test]
 fn grandchild_holding_pipe_keeps_partial_output() {
     // The test command exits but a grandchild keeps stdout open:
     // output already captured must still be used for
@@ -630,4 +776,26 @@ fn grandchild_holding_pipe_keeps_partial_output() {
         started.elapsed()
     );
     assert!(task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn pass_inside_isolation_worktree_warns_not_merged() {
+    // PASS inside <home>/worktrees/<task> marks done before the
+    // isolation is merged; the verdict must say so.
+    let h = home_with_task("isowarn");
+    let iso = h.0.join("worktrees").join("t-1");
+    std::fs::create_dir_all(&iso).unwrap();
+    git(&iso, &["init", "-q", "."]);
+    git(&iso, &["config", "user.email", "qa@example.invalid"]);
+    git(&iso, &["config", "user.name", "QA"]);
+    git(&iso, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(iso.join("src.rs"), "fn main() {}\n").unwrap();
+    git(&iso, &["add", "-A"]);
+    git(&iso, &["commit", "-qm", "base"]);
+    std::fs::write(iso.join("src.rs"), "fn main() { /* fixed */ }\n").unwrap();
+    let out = run(&h.0, &verify_args(&iso, &["--files", "src.rs"]));
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("isolation not merged"), "{text}");
+    assert!(text.contains("locus worktree merge"), "{text}");
 }

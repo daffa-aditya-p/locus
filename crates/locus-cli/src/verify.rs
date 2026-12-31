@@ -24,7 +24,12 @@
 //! result when re-run). It does not verify that the change is
 //! semantically correct — a worker can still change the wrong code
 //! and declare a weak test. Choosing meaningful files/tests remains
-//! the coordinator's job.
+//! the coordinator's job. There is also no baseline: a stale or
+//! unrelated dirty file that predates the task, plus a trivial
+//! passing test, still PASSes — verify cannot tell who made a
+//! change or when. A PASS verdict likewise has no expiry; it is
+//! bound to its claim (`task done --summary` must equal it), not
+//! to a point in time.
 //!
 //! Re-running a worker-declared command is code execution, so it is
 //! gated like `launch`: without `--approve`, verify prints exactly
@@ -75,7 +80,7 @@ const ENV_ALLOWLIST: &[&str] = &[
 ];
 
 const VERIFY_HELP: &str = "\
-usage: locus verify <task-id> --claim S [--cwd DIR]
+usage: locus verify <task-id> --claim S [--cwd DIR] [--agent ID]
               [--files a.rs,b.rs] [--test-cmd \"CMD\" [--approve]
               [--expect-exit N] [--expect-output SUBSTR]
               [--timeout SECS]]
@@ -88,11 +93,23 @@ is required: a claim alone is rejected.
                      task summary on PASS)
   --cwd DIR          workspace the claim is about (default: current
                      directory; must exist)
-  --files a,b        files the claim says changed, relative to --cwd.
-                     In a git work tree each must really be changed
-                     vs HEAD/index or untracked (clean tree = FAIL).
-                     Outside git each must merely exist — weaker, and
-                     labelled WEAK in the verdict.
+  --agent ID         worker the claim is attributed to; if the task
+                     has an assignee it must match. Without --agent
+                     the assignee is recorded in the verdict but not
+                     enforced (the coordinator may verify on behalf
+                     of a worker).
+  --files a,b        files the claim says changed, strictly relative
+                     to --cwd (no repo-root fallback: --cwd repo/sub
+                     --files a.txt means sub/a.txt). In a git work
+                     tree each must be a content-bearing change vs
+                     HEAD/index or untracked (clean tree = FAIL):
+                     mode-only changes, symlinks, and submodule /
+                     nested-repo directories are rejected; a deleted
+                     file counts only as an explicitly DELETED
+                     verdict line. Outside git each must merely exist
+                     as a regular file — weaker, labelled WEAK. If a
+                     .git exists at or above --cwd, git failure is a
+                     FAIL, never a silent WEAK downgrade.
   --test-cmd \"CMD\"   test command to RE-RUN here; worker-reported
                      test output is never trusted. Argv-split, no
                      shell: metacharacters (; & | < > ` $) outside
@@ -114,14 +131,29 @@ no API keys or tokens). This is not an OS sandbox: an approved
 command runs with your user's privileges, so approve only commands
 you would run yourself.
 
+Lifecycle: verify refuses a blocked task and a task whose
+--depends dependencies are not all done (todo with dependencies
+done, or in_progress, may verify). File evidence is rechecked
+after the test re-run, so a test command that checks out, commits,
+or deletes the claimed files destroys its own evidence and FAILs.
+
 Verdict lines are printed per check. PASS records the verdict in
 <home>/verifications.toml and marks the task done with the claim as
 summary. FAIL records the verdict, leaves the task open, exits 1.
-`locus task done` refuses without a latest PASS verdict here, unless
---force-unverified (summary is then prefixed UNVERIFIED:).
+`locus task done` refuses without a latest PASS verdict here, and
+its --summary must equal the verified claim, unless
+--force-unverified (summary is then prefixed UNVERIFIED:). A PASS
+has no expiry.
+
+Ordering with isolation: if --cwd is under <home>/worktrees or
+<home>/snapshots, PASS marks the task done before that isolation
+is merged — run `locus worktree merge` after PASS
+(verify -> merge), or merge first and verify in the main tree.
 
 Limit: this proves evidence consistency (files changed, declared
-test really passes), not that the change is correct.";
+test really passes), not that the change is correct. There is no
+baseline: a stale/unrelated dirty file plus a trivial test still
+PASSes.";
 
 // ------------------------------------------------------------ records
 
@@ -281,12 +313,11 @@ fn append_verification(home: &Path, record: Verification) -> CliResult<()> {
 /// Latest verdict recorded for a task, if any. The latest governs:
 /// a PASS followed by a FAIL (claim re-checked, evidence gone) must
 /// not let `task done` through on the stale PASS.
-fn latest_verdict(home: &Path, task_id: &str) -> CliResult<Option<String>> {
+fn latest_record(home: &Path, task_id: &str) -> CliResult<Option<Verification>> {
     Ok(load_verifications(home)?
         .into_iter()
         .rev()
-        .find(|r| r.task_id == task_id)
-        .map(|r| r.verdict))
+        .find(|r| r.task_id == task_id))
 }
 
 // ------------------------------------------------------------ task done gate
@@ -333,10 +364,40 @@ pub(crate) fn gate_task_done(
         );
         return Ok(marked);
     }
-    match latest_verdict(home, task_id)? {
-        Some(v) if v == "pass" => Ok(summary.to_string()),
+    // Lifecycle binding: a PASS obtained earlier (or recorded by
+    // hand) must not close a task that is now blocked or whose
+    // dependencies are not done. --force-unverified above remains
+    // the auditable repair path. A task record that cannot be
+    // loaded here does not brick the gate: `task done` itself
+    // already loaded it before calling.
+    if let Ok((cfg, _)) = load_config(home) {
+        if let Ok(records) = load_tasks(home, &cfg) {
+            if let Some(rec) = records.iter().find(|r| r.task.id == task_id) {
+                if rec.status == "blocked" {
+                    return Err(CliError::runtime(format!(
+                        "refusing to mark {task_id} done: it is blocked;                          unblock/start it and re-verify, or use --force-unverified"
+                    )));
+                }
+                let unmet = crate::unmet_dep_ids(&records, rec);
+                if !unmet.is_empty() {
+                    return Err(CliError::runtime(format!(
+                        "refusing to mark {task_id} done: dependencies not done: {}",
+                        unmet.join(", ")
+                    )));
+                }
+            }
+        }
+    }
+    match latest_record(home, task_id)? {
+        // Summary binding: the PASS covers its claim, not any
+        // summary invented afterwards.
+        Some(r) if r.verdict == "pass" && r.claim == summary => Ok(summary.to_string()),
+        Some(r) if r.verdict == "pass" => Err(CliError::runtime(format!(
+            "refusing to mark {task_id} done: --summary must equal the verified claim {:?}              (the PASS verdict covers that claim, not a different summary);              re-verify the new claim or use --force-unverified",
+            clean(&r.claim)
+        ))),
         other => {
-            let state = match other.as_deref() {
+            let state = match other.as_ref().map(|r| r.verdict.as_str()) {
                 Some("fail") => "its latest verification FAILED",
                 Some(_) => "its latest verification is not a PASS",
                 None => "it has no verification verdict",
@@ -962,6 +1023,15 @@ fn output_tail(run: &TestRun) -> String {
         .join("\n")
 }
 
+/// "worktrees" / "snapshots" when `cwd` is inside the per-task
+/// isolation area under home (PASS there marks done before merge).
+fn isolation_kind(home: &Path, cwd: &Path) -> Option<&'static str> {
+    let home_canon = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    ["worktrees", "snapshots"]
+        .into_iter()
+        .find(|kind| cwd.starts_with(home_canon.join(kind)))
+}
+
 // ------------------------------------------------------------ command
 
 pub(crate) fn cmd_verify(home: &Path, tail: &[String]) -> CliResult<()> {
@@ -970,6 +1040,7 @@ pub(crate) fn cmd_verify(home: &Path, tail: &[String]) -> CliResult<()> {
         &[
             "claim",
             "cwd",
+            "agent",
             "files",
             "test-cmd",
             "expect-exit",
@@ -1085,11 +1156,70 @@ pub(crate) fn cmd_verify(home: &Path, tail: &[String]) -> CliResult<()> {
             rec.status
         )));
     }
+    // Lifecycle binding (same dependency rule as `task start` /
+    // `launch --task`): evidence alone must not close a task that
+    // could not legitimately have been worked on. todo (with
+    // dependencies done) and in_progress may verify; blocked may
+    // not. Refused before any evidence work or test re-run, and no
+    // verdict is recorded for a lifecycle refusal.
+    if rec.status == "blocked" {
+        return Err(CliError::runtime(format!(
+            "{task_id} is blocked; unblock/start it before verifying a completion claim"
+        )));
+    }
+    if !matches!(rec.status.as_str(), "todo" | "in_progress") {
+        return Err(CliError::runtime(format!(
+            "{task_id} has unknown status {:?}; refusing to verify",
+            rec.status
+        )));
+    }
+    let unmet = crate::unmet_dep_ids(&records, rec);
+    if !unmet.is_empty() {
+        return Err(CliError::runtime(format!(
+            "{task_id} cannot be verified done: dependencies not done: {}",
+            unmet.join(", ")
+        )));
+    }
+    let agent = args
+        .flag("agent")
+        .filter(|a| !a.trim().is_empty())
+        .map(|a| a.to_string());
+    if let Some(agent) = &agent {
+        if cfg.agent(agent).is_none() {
+            return Err(CliError::runtime(format!(
+                "unknown --agent {agent:?} (roster: {})",
+                cfg.agents
+                    .iter()
+                    .map(|a| a.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+    if let (Some(agent), Some(assignee)) = (&agent, &rec.task.assignee) {
+        if agent != assignee {
+            return Err(CliError::runtime(format!(
+                "{task_id} is assigned to {assignee}, not {agent}; verify as the                  assignee (--agent {assignee}) or reassign the task first"
+            )));
+        }
+    }
 
     println!("verify {task_id}: claim {:?}", clean(&claim));
     println!("  cwd: {}", cwd.display());
 
     let mut checks: Vec<Check> = Vec::new();
+    // Bind the verdict to the lifecycle state it was judged under.
+    let lifecycle = Check::pass(format!(
+        "task {task_id} lifecycle: status {}, dependencies done, assignee {}{}",
+        rec.status,
+        rec.task.assignee.as_deref().unwrap_or("-"),
+        match &agent {
+            Some(a) => format!(", verified as --agent {a}"),
+            None => ", no --agent given (assignee not enforced)".to_string(),
+        }
+    ));
+    println!("  {}", clean(&lifecycle.line()));
+    checks.push(lifecycle);
     let mut changed_files: Vec<String> = Vec::new();
     if !claimed_files.is_empty() {
         let (file_checks, changed) = check_files(&cwd, &claimed_files);
@@ -1200,6 +1330,22 @@ pub(crate) fn cmd_verify(home: &Path, tail: &[String]) -> CliResult<()> {
             for check in &checks[checks_before_test..] {
                 println!("  {}", clean(&check.line()));
             }
+            // Evidence must survive the test re-run: a command that
+            // checks out / commits / deletes the claimed files
+            // destroys its own evidence and FAILs, however green it
+            // was. Recheck with the same strict semantics.
+            if !claimed_files.is_empty() {
+                let (rechecks, changed) = check_files(&cwd, &claimed_files);
+                changed_files = changed;
+                for check in &rechecks {
+                    let relabelled = Check {
+                        pass: check.pass,
+                        label: format!("after test re-run: {}", check.label),
+                    };
+                    println!("  {}", clean(&relabelled.line()));
+                    checks.push(relabelled);
+                }
+            }
         }
     }
 
@@ -1242,6 +1388,18 @@ pub(crate) fn cmd_verify(home: &Path, tail: &[String]) -> CliResult<()> {
                 "verdict PASS recorded, but {task_id} was cancelled meanwhile; not marking done"
             )));
         }
+        if records[pos].status == "blocked" {
+            return Err(CliError::runtime(format!(
+                "verdict PASS recorded, but {task_id} was blocked meanwhile; not marking done"
+            )));
+        }
+        let unmet = crate::unmet_dep_ids(&records, &records[pos].clone());
+        if !unmet.is_empty() {
+            return Err(CliError::runtime(format!(
+                "verdict PASS recorded, but {task_id} dependencies are not done: {};                  not marking done",
+                unmet.join(", ")
+            )));
+        }
         records[pos].task.state = LifecycleState::Dormant;
         records[pos].task.completed = true;
         records[pos].task.checkpoint = Some(Checkpoint::new(&claim, "verify"));
@@ -1254,6 +1412,11 @@ pub(crate) fn cmd_verify(home: &Path, tail: &[String]) -> CliResult<()> {
             "verdict: PASS (recorded in {}); {task_id} done",
             verifications_path(home).display()
         );
+        if let Some(kind) = isolation_kind(home, &cwd) {
+            println!(
+                "warning: {task_id} done but isolation not merged (--cwd is under                  <home>/{kind}); run `locus worktree merge` to land it                  (ordering: verify -> merge)"
+            );
+        }
         Ok(())
     } else {
         println!(
