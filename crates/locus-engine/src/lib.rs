@@ -34,9 +34,9 @@ pub use fallback::{AttemptOutcome, Checkpoint, FallbackChain, FallbackOutcome};
 pub use mcp::{render_mcp_config, McpRenderError, McpServer, McpTransport};
 pub use process::{
     find_in_path, is_executable_file, kill_process_group, parse_pathext, process_exists,
-    resolve_program, run_command_spec, run_command_spec_interactive, run_command_spec_with_cancel,
-    run_program, spawn_command_spec, spawn_command_spec_inherited, CancelToken, ProcessOutput,
-    RunOptions, DEFAULT_PATHEXT, MAX_RUN_TIMEOUT,
+    resolve_program, run_command_spec, run_command_spec_interactive, run_command_spec_isolated,
+    run_command_spec_with_cancel, run_program, spawn_command_spec, spawn_command_spec_inherited,
+    CancelToken, ProcessOutput, RunOptions, DEFAULT_PATHEXT, MAX_RUN_TIMEOUT,
 };
 
 use std::path::PathBuf;
@@ -66,6 +66,12 @@ impl EngineKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
     pub installed: bool,
+    /// `--help` benar-benar menjawab: capability boolean di bawah
+    /// hasil probe, bukan tebakan. `installed` tanpa ini berarti
+    /// binary ada tapi capability UNKNOWN (help gagal/timeout/
+    /// kosong) — headline doctor tidak boleh bilang "installed"
+    /// seolah sehat.
+    pub capabilities_known: bool,
     pub version: Option<String>,
     pub headless: bool,
     pub json_output: bool,
@@ -79,6 +85,7 @@ impl Capabilities {
     fn not_installed(note: String) -> Self {
         Self {
             installed: false,
+            capabilities_known: false,
             version: None,
             headless: false,
             json_output: false,
@@ -241,6 +248,14 @@ struct ProbeConfig {
     /// [`process::run_command_spec`] (SIGTERM grace etc.) can add a
     /// few hundred ms past the budget for a TERM-ignoring binary.
     timeout: Duration,
+    /// Probe cwd override. `None` = fresh neutral temp dir per
+    /// probe (deleted after); never the invoker's cwd, so a
+    /// `--help` cannot load project config/MCP or write into the
+    /// project. An explicit override is used as-is, not deleted.
+    cwd: Option<PathBuf>,
+    /// Probe env override (exact env, still cleared first).
+    /// `None` = minimized allowlist, see [`probe_env`].
+    env: Option<Vec<(String, String)>>,
 }
 
 impl Default for ProbeConfig {
@@ -248,6 +263,8 @@ impl Default for ProbeConfig {
         Self {
             binary_override: None,
             timeout: DEFAULT_PROBE_TIMEOUT,
+            cwd: None,
+            env: None,
         }
     }
 }
@@ -303,6 +320,128 @@ fn locate_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Option<Path
     None
 }
 
+/// Env yang boleh diwarisi subprocess probe. `--version`/`--help`
+/// tidak butuh API key, jadi tidak ada satu pun yang diteruskan;
+/// yang diteruskan hanya yang dibutuhkan binary untuk jalan dan
+/// menemukan config-nya: PATH/PATHEXT (spawn shim), HOME/
+/// USERPROFILE/APPDATA/LOCALAPPDATA (config discovery), variabel
+/// sistem Windows (SystemRoot/windir/ComSpec untuk .cmd shim),
+/// dan locale. Sengaja TIDAK diteruskan: API key/token, proxy
+/// (bisa berisi kredensial), NODE_OPTIONS (vektor eksekusi kode),
+/// dan override config dir (CODEX_HOME, XDG_*, OPENCODE_CONFIG —
+/// probe membaca config default di bawah HOME; flag capability
+/// adalah milik binary, bukan config). TMPDIR/TEMP/TMP dan PWD
+/// tidak diwarisi, melainkan ditunjuk ke direktori probe supaya
+/// tulisan temp dan `$PWD` basi tidak menyentuh cwd invoker.
+const PROBE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SystemRoot",
+    "windir",
+    "ComSpec",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+];
+
+fn probe_env(cwd: &std::path::Path) -> Vec<(String, String)> {
+    filter_probe_env(
+        std::env::vars_os().map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        }),
+        cwd,
+    )
+}
+
+fn filter_probe_env(
+    vars: impl IntoIterator<Item = (String, String)>,
+    cwd: &std::path::Path,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vars
+        .into_iter()
+        .filter(|(k, _)| {
+            PROBE_ENV_ALLOWLIST
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(k))
+        })
+        .collect();
+    let cwd = cwd.to_string_lossy().into_owned();
+    for key in ["TMPDIR", "TEMP", "TMP", "PWD"] {
+        out.push((key.to_string(), cwd.clone()));
+    }
+    out
+}
+
+/// Direktori netral untuk satu probe: temp dir segar per probe
+/// (0700 di unix, dibuat dengan create_dir atomik — direktori
+/// yang sudah ada, misalnya ditanam pihak lain di /tmp yang
+/// world-writable, tidak pernah dipakai), dihapus setelah probe.
+/// Fallback ke temp_dir itu sendiri bila pembuatan gagal; cwd
+/// override eksplisit dipakai apa adanya dan tidak dihapus.
+struct ProbeDir {
+    path: PathBuf,
+    owned: bool,
+}
+
+impl ProbeDir {
+    fn new(cwd_override: Option<&std::path::Path>) -> Self {
+        if let Some(cwd) = cwd_override {
+            return Self {
+                path: cwd.to_path_buf(),
+                owned: false,
+            };
+        }
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate =
+                base.join(format!("locus-probe-{}-{seq}-{nanos}", std::process::id()));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &candidate,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                    return Self {
+                        path: candidate,
+                        owned: true,
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+        Self {
+            path: base,
+            owned: false,
+        }
+    }
+}
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities {
     let Some(path) = locate_binary(kind, name, cfg) else {
         return Capabilities::not_installed(format!(
@@ -324,10 +463,25 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
     let remaining = |deadline: Option<Instant>| {
         deadline.map_or(cfg.timeout, |d| d.saturating_duration_since(Instant::now()))
     };
+    // Probe tidak jalan di cwd invoker dengan env penuh: engine
+    // bisa memuat config/MCP project dari cwd dan menulis ke sana
+    // bahkan untuk --help, dan API key di env tidak ada urusannya
+    // dengan capability check. Cwd netral + env allowlist saja.
+    let probe_dir = ProbeDir::new(cfg.cwd.as_deref());
+    let probe_env = cfg
+        .env
+        .clone()
+        .unwrap_or_else(|| probe_env(&probe_dir.path));
     let run_probe_cmd = |arg: &str, timeout: Duration| {
-        run_program(
-            &prog,
-            &[arg],
+        let spec = CommandSpec {
+            program: prog.clone(),
+            args: vec![arg.to_string()],
+            env: probe_env.clone(),
+            cwd: Some(probe_dir.path.clone()),
+            notes: Vec::new(),
+        };
+        run_command_spec_isolated(
+            &spec,
             &RunOptions {
                 timeout,
                 max_output_bytes: 64 * 1024,
@@ -347,7 +501,11 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
         Some(run_probe_cmd("--help", help_budget))
     };
 
-    let mut notes = vec![format!("binary: {}", path.display())];
+    let mut notes = vec![
+        format!("binary: {}", path.display()),
+        "probe ran in a neutral temp cwd with a minimized env allowlist          (no API keys, no project config)"
+            .into(),
+    ];
     // Output dari run yang gagal/timeout tidak dipercaya: binary rusak
     // atau bukan engine sama sekali bisa mencetak token apa pun lalu
     // exit non-zero, dan itu bukan bukti capability.
@@ -404,6 +562,8 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
 
     let mut caps = Capabilities {
         installed: true,
+        capabilities_known: matches!(&help_out, Some(Ok(o)) if o.success())
+            && !help.trim().is_empty(),
         version,
         headless: false,
         json_output: false,
@@ -519,6 +679,7 @@ pub fn probe_all_with_binaries(
                 let cfg = ProbeConfig {
                     binary_override: binary_override.clone(),
                     timeout: per_engine_timeout,
+                    ..ProbeConfig::default()
                 };
                 let kind = *kind;
                 scope.spawn(move || (kind, probe_kind(kind, &cfg)))
@@ -637,6 +798,17 @@ impl AgyAdapter {
     /// (QA-PERF-02), not per subcommand.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.cfg.timeout = timeout;
+        self
+    }
+    /// Probe cwd override (default: neutral temp dir per probe).
+    pub fn with_probe_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cfg.cwd = Some(cwd.into());
+        self
+    }
+    /// Probe env override: exact environment for `--version`/
+    /// `--help` (default: minimized allowlist, no API keys).
+    pub fn with_probe_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.cfg.env = Some(env);
         self
     }
     fn program(&self) -> String {
@@ -761,6 +933,17 @@ impl CodexAdapter {
     /// (QA-PERF-02), not per subcommand.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.cfg.timeout = timeout;
+        self
+    }
+    /// Probe cwd override (default: neutral temp dir per probe).
+    pub fn with_probe_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cfg.cwd = Some(cwd.into());
+        self
+    }
+    /// Probe env override: exact environment for `--version`/
+    /// `--help` (default: minimized allowlist, no API keys).
+    pub fn with_probe_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.cfg.env = Some(env);
         self
     }
     fn program(&self) -> String {
@@ -913,6 +1096,17 @@ impl OpenCodeAdapter {
     /// (QA-PERF-02), not per subcommand.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.cfg.timeout = timeout;
+        self
+    }
+    /// Probe cwd override (default: neutral temp dir per probe).
+    pub fn with_probe_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cfg.cwd = Some(cwd.into());
+        self
+    }
+    /// Probe env override: exact environment for `--version`/
+    /// `--help` (default: minimized allowlist, no API keys).
+    pub fn with_probe_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.cfg.env = Some(env);
         self
     }
     fn program(&self) -> String {
@@ -1098,6 +1292,8 @@ impl EngineAdapter for ExternalApiAdapter {
         });
         Capabilities {
             installed: configured,
+            // Stub: capability-nya memang diketahui (belum ada).
+            capabilities_known: true,
             version: None,
             headless: false, // stub: no HTTP client yet
             json_output: false,
@@ -1123,5 +1319,56 @@ impl EngineAdapter for ExternalApiAdapter {
     fn build_headless_command(&self, _task_prompt: &str, opts: &HeadlessOpts) -> Option<CommandSpec> {
         // Spec describing required env config only; see stub_spec notes.
         Some(self.stub_spec(opts.cwd.clone(), &opts.model))
+    }
+}
+
+#[cfg(test)]
+mod probe_env_tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_keeps_discovery_drops_secrets_and_config_overrides() {
+        let vars = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/u"),
+            ("LANG", "id_ID.UTF-8"),
+            ("SystemRoot", "C:\\Windows"),
+            ("OPENAI_API_KEY", "sk-rahasia"),
+            ("ANTHROPIC_API_KEY", "sk-rahasia"),
+            ("GH_TOKEN", "ghp_rahasia"),
+            ("HTTPS_PROXY", "http://user:pass@proxy"),
+            ("NODE_OPTIONS", "--require /tmp/evil.js"),
+            ("CODEX_HOME", "/project/.codex"),
+            ("XDG_CONFIG_HOME", "/project/.config"),
+            ("PWD", "/project"),
+            ("TMPDIR", "/project/tmp"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let env = filter_probe_env(vars, std::path::Path::new("/tmp/locus-probe-x"));
+        let get = |k: &str| {
+            env.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("PATH"), Some("/usr/bin"));
+        assert_eq!(get("HOME"), Some("/home/u"));
+        assert_eq!(get("LANG"), Some("id_ID.UTF-8"));
+        assert_eq!(get("SystemRoot"), Some("C:\\Windows"));
+        for dropped in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GH_TOKEN",
+            "HTTPS_PROXY",
+            "NODE_OPTIONS",
+            "CODEX_HOME",
+            "XDG_CONFIG_HOME",
+        ] {
+            assert_eq!(get(dropped), None, "{dropped} bocor ke probe");
+        }
+        // TMP*/PWD ditunjuk ke direktori probe, bukan warisan.
+        for key in ["TMPDIR", "TEMP", "TMP", "PWD"] {
+            assert_eq!(get(key), Some("/tmp/locus-probe-x"), "{key}");
+        }
     }
 }

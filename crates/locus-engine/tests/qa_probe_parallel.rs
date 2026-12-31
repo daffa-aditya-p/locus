@@ -17,7 +17,9 @@ mod unix_probe_parallel {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    use locus_engine::{probe_all_with_binaries, AgyAdapter, EngineAdapter, EngineKind};
+    use locus_engine::{
+        probe_all_with_binaries, AgyAdapter, CodexAdapter, EngineAdapter, EngineKind,
+    };
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -174,5 +176,144 @@ mod unix_probe_parallel {
         assert!(!results[0].1.installed);
         assert_eq!(results[1].0, EngineKind::Agy);
         assert!(results[1].1.installed);
+    }
+
+    /// Fake yang mencatat pwd+env tiap pemanggilan ke file record
+    /// (path absolut ditanam di script, karena cwd probe netral).
+    fn recording_fake(tag: &str) -> (PathBuf, PathBuf) {
+        let bin = fake(tag, "#!/bin/sh\nexit 0\n");
+        let record = bin.parent().unwrap().join("record.txt");
+        let script = format!(
+            "#!/bin/sh\n{{ pwd; env; echo ---; }} >> '{}'\n\
+             case \"$1\" in \
+             --version) echo 'codex-cli 9.9';; \
+             --help) echo 'usage: codex exec resume mcp --json -s --sandbox';; \
+             esac\n",
+            record.display()
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, record)
+    }
+
+    /// Probe tidak jalan di cwd invoker dan tidak mewarisi env
+    /// penuh: pwd adalah temp dir netral yang dibersihkan setelah
+    /// probe, dan env hanya allowlist (+ TMP*/PWD probe, + var
+    /// yang ditambah shell sendiri).
+    #[test]
+    fn probe_runs_in_neutral_cwd_with_minimized_env() {
+        let (bin, record) = recording_fake("record");
+        let caps = CodexAdapter::new()
+            .with_binary_path(&bin)
+            .with_probe_timeout(Duration::from_secs(5))
+            .probe();
+        assert!(caps.installed && caps.capabilities_known, "{caps:?}");
+        assert!(caps.headless, "{caps:?}");
+        let text = fs::read_to_string(&record).unwrap();
+        let invoker = std::env::current_dir().unwrap();
+        let invoker = invoker.canonicalize().unwrap_or(invoker);
+        let mut pwds = Vec::new();
+        for chunk in text.split("---\n").filter(|c| !c.trim().is_empty()) {
+            let mut lines = chunk.lines();
+            let pwd = lines.next().unwrap().trim().to_string();
+            pwds.push(pwd.clone());
+            assert_ne!(
+                PathBuf::from(&pwd)
+                    .canonicalize()
+                    .unwrap_or_else(|_| PathBuf::from(&pwd)),
+                invoker,
+                "probe jalan di cwd invoker"
+            );
+            assert!(pwd.contains("locus-probe-"), "pwd bukan temp probe: {pwd}");
+            assert!(
+                !PathBuf::from(&pwd).exists(),
+                "direktori probe tidak dibersihkan: {pwd}"
+            );
+            for line in lines {
+                let Some((key, value)) = line.split_once('=') else {
+                    continue;
+                };
+                assert!(
+                    matches!(
+                        key,
+                        "PATH"
+                            | "PATHEXT"
+                            | "HOME"
+                            | "USERPROFILE"
+                            | "APPDATA"
+                            | "LOCALAPPDATA"
+                            | "SystemRoot"
+                            | "windir"
+                            | "ComSpec"
+                            | "LANG"
+                            | "LC_ALL"
+                            | "LC_CTYPE"
+                            | "TMPDIR"
+                            | "TEMP"
+                            | "TMP"
+                            | "PWD"
+                            | "_"
+                            | "SHLVL"
+                    ),
+                    "env {key} bocor ke probe:\n{text}"
+                );
+                if key == "PWD" || key == "TMPDIR" {
+                    assert_eq!(value, pwd, "{key} harus direktori probe");
+                }
+            }
+            assert!(chunk.contains("PATH="), "PATH hilang dari probe:\n{text}");
+        }
+        assert_eq!(pwds.len(), 2, "--version + --help tercatat:\n{text}");
+    }
+
+    /// Override cwd/env eksplisit dipakai apa adanya: cwd tidak
+    /// dihapus, env persis yang diberikan (tetap di-clear dulu).
+    #[test]
+    fn probe_cwd_env_override_used_as_is() {
+        let (bin, record) = recording_fake("record-override");
+        let cwd = bin.parent().unwrap().join("probe-cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let caps = CodexAdapter::new()
+            .with_binary_path(&bin)
+            .with_probe_timeout(Duration::from_secs(5))
+            .with_probe_cwd(&cwd)
+            .with_probe_env(vec![
+                (
+                    "PATH".to_string(),
+                    std::env::var("PATH").unwrap_or_default(),
+                ),
+                ("LOCUS_QA_MARKER".to_string(), "hadir".to_string()),
+            ])
+            .probe();
+        assert!(caps.installed && caps.capabilities_known, "{caps:?}");
+        assert!(cwd.exists(), "cwd override ikut terhapus");
+        let text = fs::read_to_string(&record).unwrap();
+        assert!(text.contains("LOCUS_QA_MARKER=hadir"), "{text}");
+        let pwd = text.lines().next().unwrap().trim();
+        assert_eq!(
+            PathBuf::from(pwd).canonicalize().unwrap(),
+            cwd.canonicalize().unwrap()
+        );
+    }
+
+    /// Binary ada tapi --help gagal: installed, capability UNKNOWN
+    /// (doctor tidak boleh melabeli ini "installed" sehat).
+    #[test]
+    fn probe_help_failure_capabilities_unknown() {
+        let bin = fake(
+            "help-fails",
+            "#!/bin/sh\ncase \"$1\" in \
+             --version) echo 'codex-cli 9.9';; \
+             --help) echo rusak >&2; exit 3;; \
+             esac\n",
+        );
+        let caps = CodexAdapter::new()
+            .with_binary_path(&bin)
+            .with_probe_timeout(Duration::from_secs(5))
+            .probe();
+        assert!(caps.installed, "{caps:?}");
+        assert!(!caps.capabilities_known, "{caps:?}");
+        assert_eq!(caps.version.as_deref(), Some("codex-cli 9.9"));
+        assert!(!caps.headless);
     }
 }

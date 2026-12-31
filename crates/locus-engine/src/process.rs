@@ -335,7 +335,7 @@ fn program_for_spawn(spec: &CommandSpec) -> String {
 /// killed by the watchdog (zero-dormant policy — a helper that must
 /// outlive the engine has to `setsid` itself away).
 pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
-    spawn_inner(spec, false)
+    spawn_inner(spec, false, false)
 }
 
 /// Like [`spawn_command_spec`] but stdin/stdout/stderr are inherited
@@ -352,10 +352,10 @@ pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
 /// engine's. [`run_command_spec_interactive`] forwards those signals
 /// to the engine group while it waits.
 pub fn spawn_command_spec_inherited(spec: &CommandSpec) -> io::Result<Child> {
-    spawn_inner(spec, true)
+    spawn_inner(spec, true, false)
 }
 
-fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool) -> io::Result<Child> {
+fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool, env_clear: bool) -> io::Result<Child> {
     // Config-supplied env must not silently become a malformed
     // environment ("BAD=KEY=v") or fail deep inside spawn.
     for (key, value) in &spec.env {
@@ -373,6 +373,12 @@ fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool) -> io::Result<Child> {
         ));
     }
     let mut cmd = Command::new(program_for_spawn(spec));
+    if env_clear {
+        // Probe terisolasi: hanya env di spec yang diteruskan,
+        // sisanya (API key, config project, dll.) tidak bocor ke
+        // subprocess --version/--help.
+        cmd.env_clear();
+    }
     cmd.args(&spec.args).envs(spec.env.iter().cloned());
     if inherit_stdio {
         cmd.stdin(Stdio::inherit())
@@ -566,7 +572,7 @@ fn spawn_reader<R: Read + Send + 'static>(
 /// reaped on every path — no zombies, no dormant group members that obey
 /// SIGKILL.
 pub fn run_command_spec(spec: &CommandSpec, opts: &RunOptions) -> io::Result<ProcessOutput> {
-    run_inner(spec, opts, None)
+    run_inner(spec, opts, None, false)
 }
 
 /// Like [`run_command_spec`], but another thread can cancel the run via
@@ -578,13 +584,28 @@ pub fn run_command_spec_with_cancel(
     opts: &RunOptions,
     token: &CancelToken,
 ) -> io::Result<ProcessOutput> {
-    run_inner(spec, opts, Some(token))
+    run_inner(spec, opts, Some(token), false)
+}
+
+/// Like [`run_command_spec`], but the child environment is cleared
+/// first: only `spec.env` is passed, nothing is inherited. For
+/// engine probing (`--version`/`--help`), where inheriting the
+/// invoker's full environment would hand API keys and project
+/// config to a mere capability check; the caller sets `spec.cwd`
+/// to a neutral directory and `spec.env` to an allowlist. Actual
+/// engine runs keep using [`run_command_spec`] (cwd/env intact).
+pub fn run_command_spec_isolated(
+    spec: &CommandSpec,
+    opts: &RunOptions,
+) -> io::Result<ProcessOutput> {
+    run_inner(spec, opts, None, true)
 }
 
 fn run_inner(
     spec: &CommandSpec,
     opts: &RunOptions,
     cancel: Option<&CancelToken>,
+    env_clear: bool,
 ) -> io::Result<ProcessOutput> {
     if cancel.is_some_and(|t| t.is_cancelled()) {
         return Ok(ProcessOutput {
@@ -599,7 +620,7 @@ fn run_inner(
             output_incomplete: false,
         });
     }
-    let mut child = spawn_command_spec(spec)?;
+    let mut child = spawn_inner(spec, false, env_clear)?;
     let pid = child.id();
     let (tx, rx) = mpsc::channel::<(bool, Vec<u8>, bool)>();
     let mut readers = 0usize;
@@ -847,6 +868,9 @@ mod signal_forward {
 }
 
 /// Convenience: run `program args...` with the same guarantees.
+/// Inherits the invoker's cwd and full environment — for tools
+/// that need the project context (e.g. `gh`), NOT for engine
+/// probing (see [`run_command_spec_isolated`]).
 pub fn run_program(
     program: &str,
     args: &[&str],
