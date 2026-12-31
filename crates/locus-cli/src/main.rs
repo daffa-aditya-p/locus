@@ -509,6 +509,25 @@ fn ensure_home(home: &Path) -> CliResult<()> {
 /// Best-effort owner-only permissions for a sensitive file
 /// (QA-SEC-11: memory DB, safety backups; atomic_write creates its
 /// files 0600 from the start).
+/// True when the path exists and has no write permission bits
+/// (QA-REL-06 read-only home). Permission bits, not a write probe:
+/// probing would mutate the very thing being checked.
+fn path_readonly(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o222 == 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false)
+    }
+}
+
 fn restrict_file_permissions(path: &Path) {
     #[cfg(unix)]
     {
@@ -533,6 +552,20 @@ fn load_config(home: &Path) -> CliResult<(Config, String)> {
     }
     let text = std::fs::read_to_string(&path)
         .map_err(|e| io_err(&format!("read {}", path.display()), e))?;
+    // QA-REL-08: a 0-byte / comment-only config.toml used to parse
+    // as the full default roster silently (truncated write looks
+    // like a deliberate roster). Refuse it explicitly; a missing
+    // config still defaults, and says so in the source string.
+    if text
+        .lines()
+        .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'))
+    {
+        return Err(CliError::runtime(format!(
+            "{} is empty ({} bytes, no settings); refusing to silently use the default roster —              restore the config, or delete the file and run `locus init`",
+            path.display(),
+            text.len()
+        )));
+    }
     let cfg = Config::from_toml_str(&text)
         .map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))?;
     Ok((cfg, path.display().to_string()))
@@ -718,15 +751,61 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
     }
 }
 
+/// Write `contents` to `path` via tmp+rename in the same directory.
+///
+/// QA-SEC-11: refuses to follow a symlinked target (a planted
+/// symlink must not redirect tasks/config/state writes outside the
+/// home), creates the tmp file with create_new + 0600 on Unix so a
+/// pre-planted tmp symlink is never followed either, and uses a
+/// unique tmp name. QA-REL-10: the tmp file is removed on every
+/// error path, not just rename failure.
 fn atomic_write(path: &Path, contents: &str) -> CliResult<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CliError::runtime(format!(
+                "refusing to write through symlink {} (remove the symlink or restore the real file)",
+                path.display()
+            )));
+        }
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| io_err(&format!("create {}", parent.display()), e))?;
         }
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, contents).map_err(|e| io_err(&format!("write {}", tmp.display()), e))?;
+    static TMP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!(
+        "tmp.{}-{nanos}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let write_tmp = |tmp: &Path| -> CliResult<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(tmp)
+            .map_err(|e| io_err(&format!("write {}", tmp.display()), e))?;
+        f.write_all(contents.as_bytes())
+            .map_err(|e| io_err(&format!("write {}", tmp.display()), e))?;
+        f.sync_all()
+            .map_err(|e| io_err(&format!("sync {}", tmp.display()), e))?;
+        Ok(())
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io_err(&format!("rename to {}", path.display()), e)
@@ -1450,8 +1529,15 @@ fn cmd_init(home: &Path, args: &Args) -> CliResult<()> {
             println!("{name}: exists, kept as-is");
         }
     }
-    write_state(home, &cfg)?;
-    println!("state.json: snapshot written (schema_version 1)");
+    // state.json is derived; a pre-existing state.json directory
+    // (QA-REL-09) warns instead of failing the whole init.
+    match write_state(home, &cfg) {
+        Ok(_) => println!("state.json: snapshot written (schema_version 1)"),
+        Err(e) => println!(
+            "state.json: WARNING not written ({}); fix it and run `locus state`",
+            e.message
+        ),
+    }
     println!("profiles: agent personalities/skills are defined in profiles/*.md in the repo; config.toml holds the roster.");
     println!("next: locus doctor && locus agents");
     Ok(())
@@ -1477,7 +1563,7 @@ fn engine_kind(name: &str) -> Option<EngineKind> {
 
 fn cmd_doctor(home: &Path, args: &Args) -> CliResult<()> {
     if args.help() {
-        println!("usage: locus doctor\n\nProbe config, memory DB, engine CLIs (agy/codex/opencode/api),\nHerdr stack (herdr/herdr-app/hc), age, and gh. Missing = unavailable,\nnever assumed. Exit 1 only if config or memory DB is broken.");
+        println!("usage: locus doctor\n\nProbe config, tasks/inbox, memory DB, engine CLIs (agy/codex/\nopencode/api), Herdr stack (herdr/herdr-app/hc), age, and gh.\nMissing = unavailable, never assumed. Exit 1 if config, tasks,\ninbox, or memory DB is broken (BROKEN lines).");
         return Ok(());
     }
     if !args.positionals.is_empty() {
@@ -1485,19 +1571,23 @@ fn cmd_doctor(home: &Path, args: &Args) -> CliResult<()> {
     }
     println!("LOCUS doctor — home {}", home.display());
     let mut broken = false;
+    let mut doctor_cfg = Config::default_locus();
     // config
     let config_path = home.join("config.toml");
     if !config_path.exists() {
         println!("config      unavailable (no config.toml — run `locus init`; defaults would apply)");
     } else {
         match load_config(home) {
-            Ok((cfg, _)) => println!(
-                "config      ok ({} agents, max {} workers, memory core {} / retrieved {} tokens)",
-                cfg.agents.len(),
-                cfg.max_concurrent_workers,
-                cfg.memory.core_tokens,
-                cfg.memory.retrieved_tokens
-            ),
+            Ok((cfg, _)) => {
+                println!(
+                    "config      ok ({} agents, max {} workers, memory core {} / retrieved {} tokens)",
+                    cfg.agents.len(),
+                    cfg.max_concurrent_workers,
+                    cfg.memory.core_tokens,
+                    cfg.memory.retrieved_tokens
+                );
+                doctor_cfg = cfg;
+            }
             Err(e) => {
                 broken = true;
                 println!("config      BROKEN: {}", e.message);
@@ -1521,8 +1611,48 @@ fn cmd_doctor(home: &Path, args: &Args) -> CliResult<()> {
                 }
             },
             Err(e) => {
+                if path_readonly(home) || path_readonly(&db_path) {
+                    // QA-REL-06: a read-only home cannot open the DB
+                    // read-write (WAL/schema); that is unavailable,
+                    // not proof of corruption.
+                    println!(
+                        "memory.db   unavailable (read-only home/database; cannot open to verify: {e})"
+                    );
+                } else {
+                    broken = true;
+                    println!("memory.db   BROKEN: {e}");
+                }
+            }
+        }
+    }
+    // tasks / inbox (QA-REL-07: corrupt files used to pass doctor)
+    for name in ["tasks.toml", "inbox.toml"] {
+        let file = home.join(name);
+        if !file.exists() {
+            println!("{name:<11} unavailable (not initialized — run `locus init`)");
+            continue;
+        }
+        let result = if name == "tasks.toml" {
+            load_tasks(home, &doctor_cfg).map(|r| {
+                let active = r.iter().filter(|t| t.status == "in_progress").count();
+                (r.len(), active)
+            })
+        } else {
+            load_inbox(home).map(|r| (r.len(), 0))
+        };
+        match result {
+            Ok((n, active)) => {
+                println!("{name:<11} ok ({n} entries)");
+                if name == "tasks.toml" && active > doctor_cfg.max_concurrent_workers {
+                    println!(
+                        "            warning: {active} tasks in_progress exceeds cap {};                          `locus task list` + done/cancel to repair (start/launch refuse until then)",
+                        doctor_cfg.max_concurrent_workers
+                    );
+                }
+            }
+            Err(e) => {
                 broken = true;
-                println!("memory.db   BROKEN: {e}");
+                println!("{name:<11} BROKEN: {}", e.message);
             }
         }
     }
@@ -1569,10 +1699,13 @@ fn cmd_doctor(home: &Path, args: &Args) -> CliResult<()> {
             println!("state.json  fresh ({age}s old)")
         }
         Some((_, age)) => println!("state.json  stale ({age}s old; run `locus state`)"),
+        None if home.join("state.json").exists() => {
+            println!("state.json  unavailable (exists but unreadable/corrupt; run `locus state`)")
+        }
         None => println!("state.json  unavailable (run `locus init` or `locus state`)"),
     }
     if broken {
-        Err(CliError::runtime("doctor found broken config/memory (see above)"))
+        Err(CliError::runtime("doctor found broken config/tasks/inbox/memory (see above)"))
     } else {
         Ok(())
     }
@@ -1617,12 +1750,12 @@ fn cmd_agents(home: &Path, args: &Args) -> CliResult<()> {
         };
         println!(
             "{:<10} {:<12} role={:<11} engine={:<9} fallback={:<14} status={}",
-            a.id,
-            a.name,
+            clean(&a.id),
+            clean(&a.name),
             a.role.as_str(),
-            a.engine,
-            fallback,
-            status
+            clean(&a.engine),
+            clean(&fallback),
+            clean(&status)
         );
     }
     Ok(())
@@ -1720,6 +1853,9 @@ fn cmd_status(home: &Path, args: &Args) -> CliResult<()> {
     println!("inbox: {pending} pending");
     match memory_counts(home, &cfg) {
         Some((total, _)) => println!("memory: {total} entries"),
+        None if home.join("memory.db").exists() => {
+            println!("memory: unavailable (memory.db exists but could not be opened/read)")
+        }
         None => println!("memory: unavailable (no memory.db — run `locus init`)"),
     }
     println!("tokens: unavailable (no engine reporting yet)");
@@ -2090,8 +2226,10 @@ fn cmd_inbox(home: &Path, rest: &[String]) -> CliResult<()> {
 
 fn open_memory(home: &Path) -> CliResult<MemoryStore> {
     ensure_home(home)?;
-    MemoryStore::open(home.join("memory.db"))
-        .map_err(|e| CliError::runtime(format!("memory.db: {e}")))
+    let store = MemoryStore::open(home.join("memory.db"))
+        .map_err(|e| CliError::runtime(format!("memory.db: {e}")))?;
+    restrict_file_permissions(&home.join("memory.db"));
+    Ok(store)
 }
 
 /// Read-only open: `None` when memory.db does not exist yet, without
@@ -2449,7 +2587,7 @@ fn print_grouped_tasks(tasks: &[TaskRecord], columns: &[&str], with_assignee: bo
                     clean(&r.task.title)
                 );
             } else {
-                println!("  {} [{}] {}", r.task.id, r.task.priority.as_str(), r.task.title);
+                println!("  {} [{}] {}", r.task.id, r.task.priority.as_str(), clean(&r.task.title));
             }
         }
     }
@@ -2495,7 +2633,7 @@ fn cmd_summary(home: &Path, args: &Args) -> CliResult<()> {
     let (cfg, source) = load_config(home)?;
     let tasks = load_tasks(home, &cfg)?;
     let inbox = load_inbox(home)?;
-    println!("workspace: {} (config: {source})", cfg.workspace_name);
+    println!("workspace: {} (config: {source})", clean(&cfg.workspace_name));
     println!(
         "workers: {}/{} active (live launches: {}; persisted active tasks: {})",
         active_workers(&cfg, &tasks)
@@ -2517,6 +2655,9 @@ fn cmd_summary(home: &Path, args: &Args) -> CliResult<()> {
     );
     match memory_counts(home, &cfg) {
         Some((total, _)) => println!("memory entries: {total}"),
+        None if home.join("memory.db").exists() => {
+            println!("memory entries: unavailable (memory.db exists but could not be opened/read)")
+        }
         None => println!("memory entries: unavailable (no memory.db)"),
     }
     println!("token usage: unavailable (no engine reporting yet)");
@@ -2833,9 +2974,9 @@ fn render_gh_items(items: &[GhItem], is_pr: bool) -> String {
         if let Some(decision) = &item.review_decision {
             tags.push(format!("review: {decision}"));
         }
-        let mut line = format!("#{} [{}] {}", item.number, tags.join(", "), item.title);
+        let mut line = format!("#{} [{}] {}", item.number, tags.join(", "), clean(&item.title));
         match &item.author {
-            Some(author) => line.push_str(&format!(" — @{author}")),
+            Some(author) => line.push_str(&format!(" — @{}", clean(author))),
             None => line.push_str(" — author unavailable"),
         }
         if !is_pr {
@@ -2852,7 +2993,7 @@ fn render_gh_items(items: &[GhItem], is_pr: bool) -> String {
         }
         lines.push(line);
         if let Some(url) = &item.url {
-            lines.push(format!("    {url}"));
+            lines.push(format!("    {}", clean(url)));
         }
     }
     lines.join("\n")

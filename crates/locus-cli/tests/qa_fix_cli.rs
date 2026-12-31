@@ -503,3 +503,154 @@ fn launch_task_binding_marks_in_progress_after_approval() {
         "{list}"
     );
 }
+
+/// QA-REL-07/08: doctor reports corrupt tasks/inbox with nonzero
+/// exit; a 0-byte config is an explicit error, not default roster.
+#[test]
+fn doctor_reports_corrupt_tasks_inbox_and_empty_config() {
+    let h = TempHome::new("doctor");
+    init(&h.0);
+    ok(&h.0, &["doctor"]);
+
+    std::fs::write(h.0.join("tasks.toml"), "ini bukan toml [[[\n").unwrap();
+    let out = run(&h.0, &["doctor"]);
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("tasks.toml  BROKEN"), "{}", combined(&out));
+
+    std::fs::write(h.0.join("tasks.toml"), "").unwrap();
+    std::fs::write(h.0.join("inbox.toml"), "[[inbox]]\nid = \n").unwrap();
+    let out = run(&h.0, &["doctor"]);
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("inbox.toml  BROKEN"), "{}", combined(&out));
+
+    // 0-byte config: every command refuses, doctor says BROKEN.
+    let h2 = TempHome::new("emptycfg");
+    init(&h2.0);
+    std::fs::write(h2.0.join("config.toml"), "").unwrap();
+    let out = run(&h2.0, &["agents"]);
+    assert_ne!(out.status.code(), Some(0), "empty config silently defaulted");
+    assert!(combined(&out).contains("empty"), "{}", combined(&out));
+    let out = run(&h2.0, &["doctor"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(combined(&out).contains("config      BROKEN"), "{}", combined(&out));
+    // Comment-only config is equally empty.
+    std::fs::write(h2.0.join("config.toml"), "# cuma komentar\n").unwrap();
+    assert_ne!(code(&h2.0, &["status"]), 0);
+}
+
+/// QA-REL-08 sisa: LOCUS_HOME pointing at a regular file errors on
+/// read views too (status/board/summary/doctor), not just status.
+#[test]
+fn home_as_file_errors_on_all_views() {
+    let h = TempHome::new("homefile");
+    let file_home = h.0.join("bukan-dir");
+    std::fs::write(&file_home, "x").unwrap();
+    for args in [
+        vec!["status"],
+        vec!["board"],
+        vec!["kanban"],
+        vec!["summary"],
+        vec!["doctor"],
+        vec!["agents"],
+        vec!["task", "list"],
+    ] {
+        let out = run(&file_home, &args);
+        assert_ne!(out.status.code(), Some(0), "{args:?} accepted file home");
+        assert!(combined(&out).contains("not a directory"), "{args:?}: {}", combined(&out));
+    }
+}
+
+/// QA-SEC-12: ANSI/control sequences in titles never reach the
+/// terminal raw.
+#[test]
+fn ansi_in_titles_is_stripped_from_terminal_output() {
+    let h = TempHome::new("ansi");
+    init(&h.0);
+    let evil = "\u{1b}[31mMERAH\u{1b}[0m\u{1b}]0;judul-jahat\u{7} biasa";
+    ok(&h.0, &["task", "add", evil, "--assignee", "sweet"]);
+    ok(&h.0, &["inbox", "add", evil]);
+    for args in [vec!["task", "list"], vec!["board"], vec!["kanban"], vec!["inbox", "list"]] {
+        let out = ok(&h.0, &args);
+        assert!(!out.contains('\u{1b}'), "{args:?} leaked ESC: {out:?}");
+        assert!(out.contains("MERAH"), "{args:?}: {out}");
+        assert!(!out.contains("judul-jahat"), "{args:?} leaked OSC title: {out}");
+    }
+}
+
+/// QA-SEC-11: atomic_write refuses symlinked targets; home is 0700
+/// and state/tasks files 0600 on Unix.
+#[cfg(unix)]
+#[test]
+fn symlink_target_refused_and_permissions_restricted() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = TempHome::new("symlink");
+    init(&h.0);
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&h.0), 0o700, "home mode");
+    assert_eq!(mode(&h.0.join("state.json")), 0o600, "state mode");
+    assert_eq!(mode(&h.0.join("config.toml")), 0o600, "config mode");
+
+    let outside = h.0.join("outside.txt");
+    std::fs::write(&outside, "jangan ditimpa").unwrap();
+    std::fs::remove_file(h.0.join("tasks.toml")).unwrap();
+    std::os::unix::fs::symlink(&outside, h.0.join("tasks.toml")).unwrap();
+    let out = run(&h.0, &["task", "add", "lewat symlink", "--assignee", "sweet"]);
+    assert_ne!(out.status.code(), Some(0), "symlink write accepted");
+    assert!(combined(&out).contains("symlink"), "{}", combined(&out));
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "jangan ditimpa");
+}
+
+/// QA-REL-09/10: state.json as a directory does not fail a mutation
+/// that already persisted (warning instead), leaves no tmp files,
+/// while `locus state` itself still fails.
+#[test]
+fn state_json_directory_warns_but_mutation_succeeds() {
+    let h = TempHome::new("statedir");
+    init(&h.0);
+    std::fs::remove_file(h.0.join("state.json")).unwrap();
+    std::fs::create_dir(h.0.join("state.json")).unwrap();
+    let out = run(&h.0, &["task", "add", "tetap tersimpan", "--assignee", "sweet"]);
+    assert!(out.status.success(), "mutation reported failed: {}", combined(&out));
+    assert!(combined(&out).contains("warning"), "{}", combined(&out));
+    let list = ok(&h.0, &["task", "list"]);
+    assert!(list.contains("tetap tersimpan"), "{list}");
+    assert_ne!(code(&h.0, &["state"]), 0, "locus state must fail on state.json dir");
+    let tmps: Vec<_> = std::fs::read_dir(&h.0)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(tmps.is_empty(), "tmp files left behind: {tmps:?}");
+}
+
+/// QA-REL-06: read-only home — read commands still work and do not
+/// fail on the mutation lock; doctor treats the DB as unavailable,
+/// not BROKEN.
+#[cfg(unix)]
+#[test]
+fn readonly_home_read_commands_still_work() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = TempHome::new("readonly");
+    init(&h.0);
+    ok(&h.0, &["task", "add", "baca saja", "--assignee", "sweet"]);
+    ok(&h.0, &["memory", "add", "--namespace", "shared", "--title", "catatan", "--body", "x"]);
+    // Make everything read-only (files 0444, home 0555).
+    for e in std::fs::read_dir(&h.0).unwrap().flatten() {
+        let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o444));
+    }
+    std::fs::set_permissions(&h.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let list = ok(&h.0, &["task", "list"]);
+    assert!(list.contains("baca saja"), "{list}");
+    ok(&h.0, &["status"]);
+    ok(&h.0, &["board"]);
+    ok(&h.0, &["summary"]);
+    ok(&h.0, &["agents"]);
+    let doctor = run(&h.0, &["doctor"]);
+    assert!(
+        doctor.status.success(),
+        "doctor failed on readonly home: {}",
+        combined(&doctor)
+    );
+    assert!(!combined(&doctor).contains("BROKEN"), "{}", combined(&doctor));
+}
