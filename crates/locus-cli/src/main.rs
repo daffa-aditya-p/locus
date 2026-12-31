@@ -3736,6 +3736,14 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             "launch not approved: nothing was spawned. Re-run with --approve to approve exactly the agent/engine/cwd/sandbox above",
         ));
     }
+    // QA-REV-07: an approved launch re-prints the exact summary that
+    // was approved (agent/engine/cwd/sandbox/task) before spawning,
+    // so the terminal record shows what --approve authorized.
+    print_summary(match decision {
+        Decision::RequireApproval => "require_approval (approved via --approve)",
+        Decision::Allow => "allow",
+        Decision::Deny => "deny",
+    });
     let grant_target = format!(
         "launch:{}:{}:{}:{}",
         agent.id,

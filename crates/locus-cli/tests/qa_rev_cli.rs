@@ -483,3 +483,49 @@ fn rev03_two_live_launches_block_task_start() {
     let out = run(&h.0, &["task", "start", "t-1"]);
     assert!(out.status.success(), "start setelah live selesai ditolak: {}", combined(&out));
 }
+
+/// QA-REV-07: launch --approve mencetak ulang summary yang di-approve
+/// (agent/engine/cwd/sandbox/task) sebelum spawn.
+#[cfg(unix)]
+#[test]
+fn rev07_approved_launch_reprints_summary() {
+    let h = TempHome::new("rev07");
+    init(&h.0);
+    let (bin_dir, record) = fake_engine(&h.0);
+    ok(&h.0, &["task", "add", "kerjaan dummy", "--assignee", "sweet"]);
+    let work = h.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work_s = work.to_string_lossy().into_owned();
+    let out = launch_cmd(
+        &h.0,
+        &bin_dir,
+        &record,
+        "0",
+        &[
+            "launch", "--agent", "sweet", "--approve", "--task", "t-1", "--cwd", &work_s,
+            "--sandbox", "read-only", "--headless", "--prompt", "x",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    for needle in [
+        "launch approval summary:",
+        "sweet",
+        "engines: codex",
+        "sandbox: codex -s read-only",
+        "task:    t-1 kerjaan dummy",
+        "approved via --approve",
+    ] {
+        assert!(text.contains(needle), "summary tanpa {needle:?}: {text}");
+    }
+    assert!(
+        text.contains(&format!("cwd:     {}", work.canonicalize().unwrap().display())),
+        "summary cwd salah: {text}"
+    );
+    // Summary muncul sebelum spawn (sebelum output engine).
+    let summary_at = text.find("launch approval summary:").unwrap();
+    let engine_at = text.find("fake-engine-done").unwrap();
+    assert!(summary_at < engine_at, "summary setelah spawn: {text}");
+}
