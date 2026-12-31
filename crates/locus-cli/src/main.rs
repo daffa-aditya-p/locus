@@ -678,9 +678,38 @@ fn acquire_home_lock_unix(path: &Path) -> CliResult<HomeLock> {
     }
 }
 
+/// Exact pid-column match in `tasklist /FI "PID eq N" /NH` output.
+/// Substring matching would call a dead holder alive whenever its
+/// pid digits appear inside another number on the line; the
+/// no-match output is an INFO line with no pid token at all.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn tasklist_contains_pid(output: &str, pid: u32) -> bool {
+    let pid = pid.to_string();
+    output
+        .lines()
+        .any(|line| line.split_whitespace().any(|tok| tok == pid))
+}
+
+/// A lock file whose content is empty/unparseable for over 2s is
+/// stale: the holder writes its pid immediately after create_new,
+/// so content still missing after 2s means it was killed between
+/// create and write (or the file is garbage) — waiting out the
+/// 30s mtime window would outlast the 10s waiter deadline.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn lock_content_is_stale(content: Option<&str>, age: Duration) -> bool {
+    let parseable = content
+        .map(|s| s.trim().parse::<u32>().is_ok())
+        .unwrap_or(false);
+    !parseable && age > Duration::from_secs(2)
+}
+
 #[cfg(not(unix))]
 fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_secs(10);
+    // tasklist is a process spawn; throttle liveness checks so
+    // genuine contention does not spawn one every 10ms.
+    let mut last_liveness_check: Option<std::time::Instant> = None;
     loop {
         match std::fs::OpenOptions::new()
             .write(true)
@@ -695,22 +724,46 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let content = std::fs::read_to_string(path).ok();
+                let age = std::fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                    .unwrap_or_default();
+                // Holder killed between create_new and writing its
+                // pid leaves an empty lock; that (or garbage) older
+                // than 2s is stale, not a live holder.
+                if lock_content_is_stale(content.as_deref(), age) {
+                    let _ = std::fs::remove_file(path);
+                    continue;
+                }
                 // Holder killed (crash test does kill -9): if the pid
                 // in the lock file is dead, break immediately instead
-                // of waiting out the stale window. Windows: tasklist
-                // (only on contention); other non-Unix OSes fall back
+                // of waiting out the stale window. A lock naming our
+                // own pid is a reused dead pid — we do not hold it
+                // yet. Windows: tasklist (only on contention, at
+                // most every 500ms); other non-Unix OSes fall back
                 // to the mtime stale check below.
-                let holder_dead = std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .map(|pid| {
+                let holder_pid = content
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let holder_dead = match holder_pid {
+                    Some(pid) if pid == std::process::id() => true,
+                    Some(pid)
+                        if last_liveness_check
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) =>
+                    {
+                        last_liveness_check = Some(std::time::Instant::now());
                         #[cfg(windows)]
                         {
                             std::process::Command::new("tasklist")
                                 .args(["/FI", &format!("PID eq {pid}"), "/NH"])
                                 .output()
                                 .map(|o| {
-                                    !String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
+                                    !tasklist_contains_pid(
+                                        &String::from_utf8_lossy(&o.stdout),
+                                        pid,
+                                    )
                                 })
                                 .unwrap_or(false)
                         }
@@ -719,22 +772,14 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
                             let _ = pid;
                             false
                         }
-                    })
-                    .unwrap_or(false);
+                    }
+                    _ => false,
+                };
                 if holder_dead {
                     let _ = std::fs::remove_file(path);
                     continue;
                 }
-                let stale = std::fs::metadata(path)
-                    .and_then(|m| m.modified())
-                    .map(|mtime| {
-                        SystemTime::now()
-                            .duration_since(mtime)
-                            .map(|age| age > Duration::from_secs(30))
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                if stale {
+                if age > Duration::from_secs(30) {
                     let _ = std::fs::remove_file(path);
                     continue;
                 }
@@ -747,7 +792,43 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
+            // Windows: after remove_file of a dead holder's lock the
+            // name can be delete-pending (a scanner/waiter still has
+            // it open), so create_new gets ACCESS_DENIED instead of
+            // AlreadyExists. That transient clears in well under
+            // 2s; a permission error still present after 2s is real
+            // (read-only home) and is reported as-is.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && started.elapsed() < Duration::from_secs(2) =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
             Err(e) => return Err(io_err(&format!("create {}", path.display()), e)),
+        }
+    }
+}
+
+/// Rename, retrying briefly on Windows sharing violations
+/// (ERROR_ACCESS_DENIED 5 / ERROR_SHARING_VIOLATION 32 while a
+/// scanner/indexer holds the just-written destination open without
+/// FILE_SHARE_DELETE). Same bounded 2s retry as locus-memory's
+/// restore rename; a directory destination is a real error and is
+/// never retried, and Unix stays a single attempt.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(5) | Some(32))
+                    && !to.is_dir()
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -807,7 +888,7 @@ fn atomic_write(path: &Path, contents: &str) -> CliResult<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
+    rename_with_retry(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io_err(&format!("rename to {}", path.display()), e)
     })
@@ -4173,6 +4254,24 @@ mod tests {
         // `--` stops flag parsing.
         let args = parse_args(&strings(&["--", "--not-a-flag"]), &[], &[]).unwrap();
         assert_eq!(args.positionals, strings(&["--not-a-flag"]));
+    }
+
+    #[test]
+    fn windows_lock_helpers_exact_pid_and_stale_content() {
+        // tasklist: pid persis sebagai token, bukan substring angka lain.
+        assert!(tasklist_contains_pid("locus.exe 1234 Console 1 10.000 K", 1234));
+        assert!(!tasklist_contains_pid(
+            "INFO: No tasks are running which match the specified criteria.",
+            1234
+        ));
+        // 1234 di dalam 91234 bukan pid 1234.
+        assert!(!tasklist_contains_pid("other.exe 91234 Console", 1234));
+        // Lock kosong/sampah >2s = stale; pid sah atau masih baru tidak.
+        assert!(lock_content_is_stale(Some(""), Duration::from_secs(3)));
+        assert!(lock_content_is_stale(Some("bukan pid"), Duration::from_secs(3)));
+        assert!(lock_content_is_stale(None, Duration::from_secs(3)));
+        assert!(!lock_content_is_stale(Some(""), Duration::from_millis(100)));
+        assert!(!lock_content_is_stale(Some("1234\n"), Duration::from_secs(60)));
     }
 
     #[test]

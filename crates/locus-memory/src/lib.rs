@@ -2164,7 +2164,7 @@ impl MemoryStore {
                 }
                 // Filesystems without hard links: fall back to rename,
                 // re-checking existence first.
-                Err(_) if !path.exists() => Ok(std::fs::rename(&tmp, path)?),
+                Err(_) if !path.exists() => Ok(rename_with_retry(&tmp, path)?),
                 Err(_) => Err(MemoryError::BackupExists(path.to_path_buf())),
             }
         })();
@@ -2239,7 +2239,7 @@ impl MemoryStore {
         // Copy to a sibling temp file, then rename over dest: a failed
         // copy never truncates the live database.
         let tmp = temp_sibling(&dest);
-        let copy_result = std::fs::copy(src, &tmp).and_then(|_| std::fs::rename(&tmp, &dest));
+        let copy_result = std::fs::copy(src, &tmp).and_then(|_| rename_with_retry(&tmp, &dest));
         if copy_result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -2875,6 +2875,35 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
+}
+
+/// Rename, retrying briefly on Windows sharing violations.
+///
+/// `MoveFileEx(REPLACE_EXISTING)` fails with ERROR_ACCESS_DENIED (5)
+/// or ERROR_SHARING_VIOLATION (32) while any handle without
+/// FILE_SHARE_DELETE is open on the destination — on GitHub's
+/// windows runners Defender/indexer scanning a just-written `.db`
+/// is enough. The destination here is already closed by us, so a
+/// bounded retry (2s) turns that transient into success instead of
+/// a failed restore/backup. A directory destination is a real
+/// error and is never retried. Unix rename has no such transient,
+/// so it stays a single attempt there.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(5) | Some(32))
+                    && !to.is_dir()
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn temp_sibling(dest: &Path) -> PathBuf {
@@ -4022,6 +4051,26 @@ mod tests {
         );
         assert!(store.delete_in("agent:alice", alice.id).unwrap());
         assert!(store.get_in("agent:alice", alice.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn rename_with_retry_replaces_file_and_errors_on_dir_dest() {
+        // Windows sharing-violation retry: jalur sukses dan dest
+        // direktori (error asli, tidak di-retry) tetap berperilaku
+        // seperti rename biasa di semua platform.
+        let dir = temp_dir("rename-retry");
+        let from = dir.join("tmp.db");
+        let to = dir.join("dest.db");
+        std::fs::write(&from, "baru").unwrap();
+        std::fs::write(&to, "lama").unwrap();
+        rename_with_retry(&from, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "baru");
+        assert!(!from.exists());
+        let dest_dir = dir.join("direktori");
+        std::fs::create_dir(&dest_dir).unwrap();
+        std::fs::write(&from, "baru lagi").unwrap();
+        assert!(rename_with_retry(&from, &dest_dir).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
