@@ -293,3 +293,150 @@ mod mcp_qa {
         ));
     }
 }
+
+#[cfg(unix)]
+mod discovery_qa {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use locus_engine::{AgyAdapter, CodexAdapter, EngineAdapter, OpenCodeAdapter};
+
+    fn fake(tag: &str, body: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "locus-qa-discovery-{}-{tag}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mock");
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// QA-ENG-06: binary exit non-zero yang mencetak token capability
+    /// tidak dipercaya; versi garbage tidak disimpan.
+    #[test]
+    fn probe_ignores_output_from_failed_version_and_help() {
+        let bin = fake(
+            "exit1",
+            "#!/bin/sh\necho 'not agy --print --output-format --continue --sandbox mcp'\nexit 1\n",
+        );
+        let caps = AgyAdapter::new().with_binary_path(&bin).probe();
+        assert!(caps.installed, "binary ada tapi rusak");
+        assert_eq!(caps.version, None);
+        assert!(!caps.headless && !caps.json_output && !caps.session_resume);
+        assert!(!caps.sandbox && !caps.mcp);
+        assert!(caps.notes.iter().any(|n| n.contains("UNKNOWN")));
+    }
+
+    /// Substring bukan token: "run" di "runtime" bukan headless.
+    #[test]
+    fn probe_help_token_boundaries() {
+        let bin = fake(
+            "runtime",
+            "#!/bin/sh\ncase \"$1\" in --version) echo 'opencode 2.0.0';; --help) echo 'runtime --settings mcp-server';; esac\n",
+        );
+        let caps = OpenCodeAdapter::new().with_binary_path(&bin).probe();
+        assert!(!caps.headless, "'runtime' bukan subcommand run");
+        assert!(!caps.mcp, "'mcp-server' bukan token mcp utuh");
+    }
+
+    /// Versi multiline + ANSI: baris pertama, tanpa escape.
+    #[test]
+    fn probe_version_sanitized() {
+        let bin = fake(
+            "ansi",
+            "#!/bin/sh\nprintf '\\033[31mcodex-cli 9.9\\033[0m\\nsecond line\\n'\n",
+        );
+        let caps = CodexAdapter::new().with_binary_path(&bin).probe();
+        assert_eq!(caps.version.as_deref(), Some("codex-cli 9.9"));
+    }
+
+    /// Path dengan spasi + binary non-executable.
+    #[test]
+    fn probe_path_with_spaces_and_non_executable() {
+        let dir = std::env::temp_dir().join(format!(
+            "locus-qa-discovery-{}-with space-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("codex");
+        fs::write(&bin, "#!/bin/sh\necho 'codex-cli 9.9'\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let caps = CodexAdapter::new().with_binary_path(&bin).probe();
+        assert!(caps.installed);
+        assert_eq!(caps.version.as_deref(), Some("codex-cli 9.9"));
+
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!CodexAdapter::new().with_binary_path(&bin).probe().installed);
+    }
+}
+
+mod flag_injection_qa {
+    use locus_engine::{
+        AgyAdapter, CodexAdapter, EngineAdapter, HeadlessOpts, OpenCodeAdapter, ResumeMode,
+    };
+
+    /// QA-ENG-07: model/session/prompt diawali '-' tidak jadi flag.
+    #[test]
+    fn config_values_starting_with_dash_are_not_flags() {
+        let opts = HeadlessOpts {
+            model: Some("--dangerously-bypass-approvals-and-sandbox".into()),
+            resume: ResumeMode::Session("--last".into()),
+            ..Default::default()
+        };
+        let spec = CodexAdapter::new()
+            .build_headless_command("--dangerously-bypass-approvals-and-sandbox", &opts)
+            .unwrap();
+        assert_eq!(
+            spec.args,
+            vec![
+                "exec",
+                "--json",
+                "-s",
+                "read-only",
+                "--",
+                "--dangerously-bypass-approvals-and-sandbox"
+            ],
+            "prompt sesudah separator, model/session berbahaya dibuang"
+        );
+        assert!(spec.notes.iter().any(|n| n.contains("model")));
+        assert!(spec.notes.iter().any(|n| n.contains("session")));
+
+        let empty_model = HeadlessOpts {
+            model: Some("".into()),
+            ..Default::default()
+        };
+        let spec = CodexAdapter::new()
+            .build_headless_command("tugas", &empty_model)
+            .unwrap();
+        assert!(!spec.args.iter().any(|a| a == "-m"));
+
+        // opencode: prompt --auto diberi peringatan eksplisit.
+        let spec = OpenCodeAdapter::new()
+            .build_headless_command("--auto", &HeadlessOpts::default())
+            .unwrap();
+        assert!(spec.notes.iter().any(|n| n.contains("diawali '-'")));
+
+        // agy: model berbahaya dibuang, print_timeout 0 diabaikan.
+        let opts = HeadlessOpts {
+            model: Some("--dangerously-skip-permissions".into()),
+            print_timeout_secs: Some(0),
+            ..Default::default()
+        };
+        let spec = AgyAdapter::new()
+            .build_headless_command("tugas", &opts)
+            .unwrap();
+        assert!(
+            !spec
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions" || a == "0s")
+        );
+    }
+}

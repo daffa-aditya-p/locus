@@ -314,10 +314,13 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
     let help_out = run_program(&prog, &["--help"], &opts);
 
     let mut notes = vec![format!("binary: {}", path.display())];
+    // Output dari run yang gagal/timeout tidak dipercaya: binary rusak
+    // atau bukan engine sama sekali bisa mencetak token apa pun lalu
+    // exit non-zero, dan itu bukan bukti capability.
     let version = match &version_out {
-        Ok(o) => {
+        Ok(o) if o.success() => {
             let text = format!("{}{}", o.stdout_lossy(), o.stderr_lossy());
-            let line = text.lines().next().unwrap_or("").trim().to_string();
+            let line = sanitize_version_line(text.lines().next().unwrap_or(""));
             if line.is_empty() {
                 notes.push("--version produced no output; version UNKNOWN".into());
                 None
@@ -325,19 +328,37 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
                 Some(line)
             }
         }
+        Ok(o) => {
+            notes.push(format!(
+                "--version exited {:?}{}; version UNKNOWN",
+                o.status_code,
+                if o.timed_out { " (timed out)" } else { "" }
+            ));
+            None
+        }
         Err(e) => {
             notes.push(format!("--version failed to run: {e}"));
             None
         }
     };
     let help = match &help_out {
-        Ok(o) => format!("{}{}", o.stdout_lossy(), o.stderr_lossy()).to_lowercase(),
+        Ok(o) if o.success() => {
+            format!("{}{}", o.stdout_lossy(), o.stderr_lossy()).to_lowercase()
+        }
+        Ok(o) => {
+            notes.push(format!(
+                "--help exited {:?}{}; capabilities UNKNOWN",
+                o.status_code,
+                if o.timed_out { " (timed out)" } else { "" }
+            ));
+            String::new()
+        }
         Err(e) => {
             notes.push(format!("--help failed to run: {e}; capabilities UNKNOWN"));
             String::new()
         }
     };
-    let has = |tok: &str| help.contains(tok);
+    let has = |tok: &str| has_token(&help, tok);
 
     let mut caps = Capabilities {
         installed: true,
@@ -411,6 +432,81 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
     caps
 }
 
+
+/// Token utuh di help text, bukan substring: "run" di "runtime" dan
+/// "-s" di "--settings" bukan bukti capability.
+fn has_token(help: &str, tok: &str) -> bool {
+    let boundary = |c: Option<char>| match c {
+        None => true,
+        Some(c) => !(c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+    };
+    help.match_indices(tok).any(|(i, _)| {
+        let prev = help[..i].chars().next_back();
+        let next = help[i + tok.len()..].chars().next();
+        boundary(prev) && (boundary(next) || next == Some('='))
+    })
+}
+
+/// Baris versi dari binary asing: buang escape ANSI/control char
+/// (terminal injection saat ditampilkan) dan batasi panjangnya.
+fn sanitize_version_line(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI sequence: ESC [ ... final byte 0x40..=0x7e
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c2) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if !c.is_control() {
+            out.push(c);
+        }
+        if out.chars().count() >= 128 {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Nilai config (model/session id) yang kosong atau diawali '-' tidak
+/// diteruskan sebagai argv: bisa terbaca parser engine sebagai flag
+/// lain (mis. session "--last", model "--dangerously-...").
+fn clean_config_value(
+    spec: &mut CommandSpec,
+    what: &str,
+    value: &Option<String>,
+) -> Option<String> {
+    match value {
+        None => None,
+        Some(v) if v.trim().is_empty() || v.starts_with('-') => {
+            spec.notes.push(format!(
+                "{what} {v:?} kosong/diawali '-': diabaikan supaya tidak                  terbaca sebagai flag engine"
+            ));
+            None
+        }
+        Some(v) => Some(v.clone()),
+    }
+}
+
+fn clean_session(spec: &mut CommandSpec, resume: &ResumeMode) -> ResumeMode {
+    match resume {
+        ResumeMode::Session(id) => {
+            match clean_config_value(spec, "session id", &Some(id.clone())) {
+                Some(id) => ResumeMode::Session(id),
+                None => ResumeMode::None,
+            }
+        }
+        other => other.clone(),
+    }
+}
+
 // ---------------------------------------------------------------- agy
 
 #[derive(Debug, Clone, Default)]
@@ -439,16 +535,16 @@ impl AgyAdapter {
             .unwrap_or_else(|| "agy".into())
     }
     fn apply_common(&self, spec: &mut CommandSpec, model: &Option<String>, resume: &ResumeMode, sandbox: SandboxPreference, permission: PermissionPreference, dangerous: bool) {
-        if let Some(m) = model {
+        if let Some(m) = clean_config_value(spec, "model", model) {
             spec.args.push("--model".into());
-            spec.args.push(m.clone());
+            spec.args.push(m);
         }
-        match resume {
+        match clean_session(spec, resume) {
             ResumeMode::None => {}
             ResumeMode::ContinueLast => spec.args.push("--continue".into()),
             ResumeMode::Session(id) => {
                 spec.args.push("--conversation".into());
-                spec.args.push(id.clone());
+                spec.args.push(id);
             }
         }
         // --mode default|accept-edits|auto|plan (audit)
@@ -514,9 +610,15 @@ impl EngineAdapter for AgyAdapter {
         spec.args.push(task_prompt.to_string());
         spec.args.push("--output-format".into());
         spec.args.push(if opts.json_output { "json" } else { "text" }.into());
-        if let Some(secs) = opts.print_timeout_secs {
-            spec.args.push("--print-timeout".into());
-            spec.args.push(format!("{secs}s"));
+        match opts.print_timeout_secs {
+            Some(0) => spec
+                .notes
+                .push("print_timeout_secs=0 diabaikan (bukan timeout sah)".into()),
+            Some(secs) => {
+                spec.args.push("--print-timeout".into());
+                spec.args.push(format!("{secs}s"));
+            }
+            None => {}
         }
         self.apply_common(&mut spec, &opts.model, &opts.resume, opts.sandbox, opts.permission, opts.dangerously_skip_permissions);
         spec.notes.push(
@@ -612,7 +714,7 @@ impl EngineAdapter for CodexAdapter {
         let mut spec = CommandSpec::new(self.program());
         spec.cwd = params.cwd.clone();
         spec.env = params.env.clone();
-        match &params.resume {
+        match clean_session(&mut spec, &params.resume) {
             ResumeMode::None => {}
             ResumeMode::ContinueLast => {
                 spec.args.push("resume".into());
@@ -620,15 +722,21 @@ impl EngineAdapter for CodexAdapter {
             }
             ResumeMode::Session(id) => {
                 spec.args.push("resume".into());
-                spec.args.push(id.clone());
+                spec.args.push(id);
             }
         }
-        if let Some(m) = &params.model {
+        if let Some(m) = clean_config_value(&mut spec, "model", &params.model) {
             spec.args.push("-m".into());
-            spec.args.push(m.clone());
+            spec.args.push(m);
         }
         self.apply_sandbox_permission(&mut spec, params.sandbox, params.permission, params.dangerously_skip_permissions, false);
         if let Some(prompt) = &params.initial_prompt {
+            if prompt.starts_with('-') {
+                spec.notes.push(
+                    "initial prompt diawali '-': parser codex bisa membacanya                      sebagai flag; separator '--' untuk TUI belum terverifikasi"
+                        .into(),
+                );
+            }
             spec.args.push(prompt.clone()); // codex [PROMPT] / resume [ID] [PROMPT]
         }
         spec
@@ -638,7 +746,7 @@ impl EngineAdapter for CodexAdapter {
         spec.cwd = opts.cwd.clone();
         spec.env = opts.env.clone();
         spec.args.push("exec".into());
-        match &opts.resume {
+        match clean_session(&mut spec, &opts.resume) {
             ResumeMode::None => {}
             ResumeMode::ContinueLast => {
                 spec.args.push("resume".into());
@@ -646,21 +754,26 @@ impl EngineAdapter for CodexAdapter {
             }
             ResumeMode::Session(id) => {
                 spec.args.push("resume".into());
-                spec.args.push(id.clone());
+                spec.args.push(id);
             }
         }
         if opts.json_output {
             spec.args.push("--json".into()); // JSONL event stream
         }
-        if let Some(m) = &opts.model {
+        if let Some(m) = clean_config_value(&mut spec, "model", &opts.model) {
             spec.args.push("-m".into());
-            spec.args.push(m.clone());
+            spec.args.push(m);
         }
         self.apply_sandbox_permission(&mut spec, opts.sandbox, opts.permission, opts.dangerously_skip_permissions, true);
         if opts.print_timeout_secs.is_some() {
             spec.notes.push(
                 "codex exec timeout flag UNKNOWN in audit; enforce via process timeout".into(),
             );
+        }
+        if task_prompt.starts_with('-') {
+            // Terverifikasi codex-cli 0.164.0-alpha.9 (2026-12-31):
+            // `exec ... -- --help` memperlakukan --help sebagai prompt.
+            spec.args.push("--".into());
         }
         spec.args.push(task_prompt.to_string());
         Some(spec)
@@ -694,16 +807,16 @@ impl OpenCodeAdapter {
             .unwrap_or_else(|| "opencode".into())
     }
     fn apply_common(&self, spec: &mut CommandSpec, model: &Option<String>, resume: &ResumeMode, sandbox: SandboxPreference, permission: PermissionPreference, dangerous: bool) {
-        if let Some(m) = model {
+        if let Some(m) = clean_config_value(spec, "model", model) {
             spec.args.push("--model".into());
-            spec.args.push(m.clone());
+            spec.args.push(m);
         }
-        match resume {
+        match clean_session(spec, resume) {
             ResumeMode::None => {}
             ResumeMode::ContinueLast => spec.args.push("--continue".into()),
             ResumeMode::Session(id) => {
                 spec.args.push("--session".into());
-                spec.args.push(id.clone());
+                spec.args.push(id);
             }
         }
         if sandbox != SandboxPreference::Inherit {
@@ -783,6 +896,12 @@ impl EngineAdapter for OpenCodeAdapter {
             spec.notes.push(
                 "opencode run has no documented timeout flag and waits on background jobs; \
                  enforce via process timeout + group kill"
+                    .into(),
+            );
+        }
+        if task_prompt.starts_with('-') {
+            spec.notes.push(
+                "task prompt diawali '-': parser opencode bisa membacanya                  sebagai flag (mis. --auto); dukungan separator '--' UNKNOWN                  per audit, prompt diteruskan apa adanya"
                     .into(),
             );
         }
