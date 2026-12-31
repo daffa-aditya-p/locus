@@ -36,6 +36,8 @@ mod unix_process {
             cwd: None,
             notes: vec![],
         env_clear: false,
+            stdin_data: None,
+            prompt_file: None,
         }
     }
 
@@ -396,15 +398,13 @@ mod flag_injection_qa {
             .unwrap();
         assert_eq!(
             spec.args,
-            vec![
-                "exec",
-                "--json",
-                "-s",
-                "read-only",
-                "--",
-                "--dangerously-bypass-approvals-and-sandbox"
-            ],
-            "prompt sesudah separator, model/session berbahaya dibuang"
+            vec!["exec", "--json", "-s", "read-only", "-"],
+            "prompt lewat stdin (exec -), model/session berbahaya dibuang"
+        );
+        assert_eq!(
+            spec.stdin_data.as_deref(),
+            Some("--dangerously-bypass-approvals-and-sandbox"),
+            "prompt diawali '-' aman di stdin, bukan flag"
         );
         assert!(spec.notes.iter().any(|n| n.contains("model")));
         assert!(spec.notes.iter().any(|n| n.contains("session")));
@@ -418,11 +418,13 @@ mod flag_injection_qa {
             .unwrap();
         assert!(!spec.args.iter().any(|a| a == "-m"));
 
-        // opencode: prompt --auto diberi peringatan eksplisit.
+        // opencode: prompt --auto masuk file prompt, bukan argv,
+        // jadi tidak bisa terbaca sebagai flag --auto.
         let spec = OpenCodeAdapter::new()
             .build_headless_command("--auto", &HeadlessOpts::default())
             .unwrap();
-        assert!(spec.notes.iter().any(|n| n.contains("diawali '-'")));
+        assert_eq!(spec.prompt_file.as_deref(), Some("--auto"));
+        assert!(!spec.args.iter().any(|a| a == "--auto"));
 
         // agy: model berbahaya dibuang, print_timeout 0 diabaikan.
         let opts = HeadlessOpts {

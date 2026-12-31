@@ -99,10 +99,21 @@ impl Capabilities {
     }
 }
 
+/// Placeholder di `args` yang diganti runner
+/// ([`process::run_command_spec`] dkk.) dengan path file prompt
+/// sementara hasil materialisasi [`CommandSpec::prompt_file`].
+/// Argv hasil spawn hanya memuat path itu, bukan isi prompt.
+pub const PROMPT_FILE_PLACEHOLDER: &str = "{locus_prompt_file}";
+
 /// A directly-spawnable command. `program` is the engine binary itself
 /// (never `sh -c ...`) so interactive runs keep the native terminal.
 /// `notes` records omitted UNKNOWN mappings / traps for the caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Prompt + konteks memory TIDAK boleh masuk `args`: argv terlihat
+/// user lain lewat `ps`/`/proc/<pid>/cmdline`. Jalur yang sah:
+/// [`CommandSpec::stdin_data`] (codex `exec -`, agy stream-json)
+/// atau [`CommandSpec::prompt_file`] (opencode `--file`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -111,10 +122,45 @@ pub struct CommandSpec {
     pub notes: Vec<String>,
     /// Spawn with only `env` (no inherited environment).
     pub env_clear: bool,
+    /// Data yang ditulis runner ke stdin anak (pipe, thread
+    /// terpisah, lalu ditutup). `None` = stdin null (headless)
+    /// atau inherit (interaktif). Tidak kompatibel dengan spawn
+    /// interaktif/inherit: runner menolak, bukan membuang diam-diam.
+    pub stdin_data: Option<String>,
+    /// Isi file prompt sementara. Runner menulisnya ke tempfile
+    /// mode 0600 (unix), mengganti [`PROMPT_FILE_PLACEHOLDER`] di
+    /// `args` dengan path-nya, dan menghapus file setelah run
+    /// selesai/gagal/timeout. Sisa risiko: file ada di disk selama
+    /// run (terbaca user yang sama + engine), dan locus yang mati
+    /// SIGKILL tidak sempat menghapusnya. `prompt_file` tanpa
+    /// placeholder di `args` (atau sebaliknya) ditolak runner.
+    pub prompt_file: Option<String>,
+}
+
+/// Debug manual: `stdin_data`/`prompt_file` memuat prompt + memory,
+/// jadi hanya panjangnya yang ditampilkan — spec yang ter-log tidak
+/// boleh membocorkan isinya.
+impl std::fmt::Debug for CommandSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |v: &Option<String>| v.as_ref().map(|s| format!("<{} bytes>", s.len()));
+        f.debug_struct("CommandSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            // Nilai env bisa API key: kunci saja.
+            .field("env_keys", &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("cwd", &self.cwd)
+            .field("notes", &self.notes)
+            .field("env_clear", &self.env_clear)
+            .field("stdin_data", &redacted(&self.stdin_data))
+            .field("prompt_file", &redacted(&self.prompt_file))
+            .finish()
+    }
 }
 
 impl CommandSpec {
-    fn new(program: String) -> Self {
+    /// Spec kosong untuk `program`; field lain default
+    /// (`stdin_data`/`prompt_file` = `None`, `env_clear` = false).
+    pub fn new(program: String) -> Self {
         Self {
             program,
             args: Vec::new(),
@@ -122,6 +168,8 @@ impl CommandSpec {
             cwd: None,
             notes: Vec::new(),
             env_clear: false,
+            stdin_data: None,
+            prompt_file: None,
         }
     }
 }
@@ -485,6 +533,8 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
             cwd: Some(probe_dir.path.clone()),
             notes: Vec::new(),
             env_clear: false,
+            stdin_data: None,
+            prompt_file: None,
         };
         run_command_spec_isolated(
             &spec,
@@ -580,7 +630,7 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
     };
     match kind {
         EngineKind::Agy => {
-            caps.headless = has("--print") || has("-p");
+            caps.headless = has("--print") || has("-p") || has("--input-format");
             caps.json_output = has("--output-format");
             caps.session_resume = has("--continue") || has("--conversation");
             caps.sandbox = has("--sandbox");
@@ -886,9 +936,17 @@ impl EngineAdapter for AgyAdapter {
         spec.env = params.env.clone();
         self.apply_common(&mut spec, &params.model, &params.resume, params.sandbox, params.permission, params.dangerously_skip_permissions);
         if let Some(prompt) = &params.initial_prompt {
-            // -i/--prompt-interactive: initial prompt, then stay interactive
+            // -i/--prompt-interactive: initial prompt, then stay interactive.
+            // Tidak ada jalur stdin terdokumentasi untuk TUI agy, jadi
+            // prompt awal tetap argv — dan terlihat di ps.
             spec.args.push("-i".into());
             spec.args.push(prompt.clone());
+            spec.notes.push(
+                "initial prompt interaktif ada di argv (-i): terlihat lewat ps; \
+                 audit tidak mendokumentasikan jalur stdin untuk TUI agy — \
+                 jangan taruh memory/rahasia di initial prompt interaktif"
+                    .into(),
+            );
         }
         spec
     }
@@ -896,21 +954,43 @@ impl EngineAdapter for AgyAdapter {
         let mut spec = CommandSpec::new(self.program());
         spec.cwd = opts.cwd.clone();
         spec.env = opts.env.clone();
-        spec.args.push("-p".into());
-        spec.args.push(task_prompt.to_string());
+        // Prompt lewat stdin NDJSON (--input-format stream-json,
+        // audit), BUKAN `-p <prompt>` di argv yang terlihat di ps.
+        // Pasangan terdokumentasinya --output-format stream-json:
+        // output NDJSON init/step_update/result, bukan envelope
+        // json/text mode -p. Satu event user, lalu runner menutup
+        // stdin untuk mengakhiri turn.
+        spec.args.push("--input-format".into());
+        spec.args.push("stream-json".into());
         spec.args.push("--output-format".into());
-        spec.args.push(if opts.json_output { "json" } else { "text" }.into());
-        match opts.print_timeout_secs {
-            Some(0) => spec
-                .notes
-                .push("print_timeout_secs=0 diabaikan (bukan timeout sah)".into()),
-            Some(secs) => {
-                spec.args.push("--print-timeout".into());
-                spec.args.push(format!("{secs}s"));
-            }
-            None => {}
+        spec.args.push("stream-json".into());
+        spec.stdin_data = Some(format!(
+            "{{\"event\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n",
+            crate::api::json_escape(task_prompt)
+        ));
+        if !opts.json_output {
+            spec.notes.push(
+                "json_output=false tidak bisa dipenuhi di mode stream-json input: \
+                 pasangan terdokumentasi hanya --output-format stream-json (NDJSON)"
+                    .into(),
+            );
+        }
+        if opts.print_timeout_secs.is_some() {
+            // --print-timeout terdokumentasi untuk mode print (-p);
+            // kombinasinya dengan stream-json input UNKNOWN per audit.
+            spec.notes.push(
+                "--print-timeout tidak diteruskan: kombinasinya dengan \
+                 --input-format stream-json UNKNOWN per audit; tegakkan \
+                 timeout lewat process timeout runner"
+                    .into(),
+            );
         }
         self.apply_common(&mut spec, &opts.model, &opts.resume, opts.sandbox, opts.permission, opts.dangerously_skip_permissions);
+        spec.notes.push(
+            "prompt dikirim via stdin NDJSON stream-json, bukan argv; \
+             output NDJSON (init/step_update/result), bukan envelope json mode -p"
+                .into(),
+        );
         spec.notes.push(
             "soft-deny trap: approval-needing actions may be denied with exit 0; \
              check status/stderr and verify workspace effects"
@@ -1041,6 +1121,12 @@ impl EngineAdapter for CodexAdapter {
                 );
             }
             spec.args.push(prompt.clone()); // codex [PROMPT] / resume [ID] [PROMPT]
+            spec.notes.push(
+                "initial prompt interaktif ada di argv: terlihat lewat ps; \
+                 audit tidak mendokumentasikan jalur stdin untuk TUI codex — \
+                 jangan taruh memory/rahasia di initial prompt interaktif"
+                    .into(),
+            );
         }
         spec
     }
@@ -1049,17 +1135,19 @@ impl EngineAdapter for CodexAdapter {
         spec.cwd = opts.cwd.clone();
         spec.env = opts.env.clone();
         spec.args.push("exec".into());
-        match clean_session(&mut spec, &opts.resume) {
-            ResumeMode::None => {}
+        let resuming = match clean_session(&mut spec, &opts.resume) {
+            ResumeMode::None => false,
             ResumeMode::ContinueLast => {
                 spec.args.push("resume".into());
                 spec.args.push("--last".into());
+                true
             }
             ResumeMode::Session(id) => {
                 spec.args.push("resume".into());
                 spec.args.push(id);
+                true
             }
-        }
+        };
         if opts.json_output {
             spec.args.push("--json".into()); // JSONL event stream
         }
@@ -1073,12 +1161,20 @@ impl EngineAdapter for CodexAdapter {
                 "codex exec timeout flag UNKNOWN in audit; enforce via process timeout".into(),
             );
         }
-        if task_prompt.starts_with('-') {
-            // Terverifikasi codex-cli 0.164.0-alpha.9 (2026-12-31):
-            // `exec ... -- --help` memperlakukan --help sebagai prompt.
-            spec.args.push("--".into());
+        // Prompt lewat stdin (`exec -`, audit), BUKAN argv yang
+        // terlihat di ps. Sekaligus prompt diawali '-' tidak lagi
+        // bisa terbaca sebagai flag.
+        spec.args.push("-".into());
+        spec.stdin_data = Some(task_prompt.to_string());
+        spec.notes.push("prompt dikirim via stdin (exec -), bukan argv".into());
+        if resuming {
+            spec.notes.push(
+                "stdin '-' terdokumentasi untuk codex exec; untuk exec resume \
+                 audit hanya mendokumentasikan [PROMPT] posisional — kombinasi \
+                 resume + stdin belum terverifikasi live"
+                    .into(),
+            );
         }
-        spec.args.push(task_prompt.to_string());
         Some(spec)
     }
 }
@@ -1189,8 +1285,10 @@ impl EngineAdapter for OpenCodeAdapter {
         }
         if params.initial_prompt.is_some() {
             // --prompt documented for `mini` only; bare TUI UNKNOWN.
+            // Diabaikan total, jadi tidak bocor ke argv/ps juga.
             spec.notes.push(
-                "opencode bare-TUI initial-prompt flag UNKNOWN in audit (only mini --prompt); omitted"
+                "opencode bare-TUI initial-prompt flag UNKNOWN in audit (only mini --prompt); \
+                 omitted (not passed via argv either)"
                     .into(),
             );
         }
@@ -1215,13 +1313,30 @@ impl EngineAdapter for OpenCodeAdapter {
                     .into(),
             );
         }
-        if task_prompt.starts_with('-') {
-            spec.notes.push(
-                "task prompt diawali '-': parser opencode bisa membacanya                  sebagai flag (mis. --auto); dukungan separator '--' UNKNOWN                  per audit, prompt diteruskan apa adanya"
-                    .into(),
-            );
-        }
-        spec.args.push(task_prompt.to_string());
+        // opencode run tidak punya jalur stdin terdokumentasi
+        // (audit): message hanya argv, yang terlihat di ps.
+        // Satu-satunya jalur non-argv terdokumentasi adalah
+        // --file <path> (attachment). Jadi prompt ditulis runner
+        // ke tempfile 0600 dan argv hanya memuat path + instruksi
+        // pendek tetap untuk mengikuti file terlampir. Semantiknya
+        // berubah (attachment, bukan message): model bisa saja
+        // memperlakukannya sebagai konteks, bukan instruksi utama
+        // — belum terverifikasi live, dicatat apa adanya.
+        spec.args.push("--file".into());
+        spec.args.push(PROMPT_FILE_PLACEHOLDER.into());
+        spec.args.push(
+            "Ikuti instruksi lengkap di file terlampir sebagai instruksi tugas utama \
+             kamu, bukan sekadar referensi: baca seluruh isinya lalu kerjakan."
+                .into(),
+        );
+        spec.prompt_file = Some(task_prompt.to_string());
+        spec.notes.push(
+            "prompt tidak di argv: opencode run tanpa stdin terdokumentasi, jadi prompt \
+             ditulis runner ke tempfile 0600 (--file, dihapus setelah run); argv hanya \
+             path + instruksi pendek. Semantik attachment vs message belum terverifikasi \
+             live — model mungkin memperlakukan file sebagai konteks"
+                .into(),
+        );
         spec.notes.push(
             "run --format json event schema UNKNOWN per audit; parse defensively".into(),
         );

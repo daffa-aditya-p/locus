@@ -24,8 +24,9 @@
 //! No external crates: libc functions are declared directly (linked by
 //! default on unix targets) instead of depending on the `libc` crate.
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,7 +34,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::CommandSpec;
+use crate::{CommandSpec, PROMPT_FILE_PLACEHOLDER};
 
 #[cfg(unix)]
 mod sys {
@@ -325,10 +326,110 @@ fn program_for_spawn(spec: &CommandSpec) -> String {
     .unwrap_or_else(|| spec.program.clone())
 }
 
+/// File prompt sementara hasil materialisasi
+/// [`CommandSpec::prompt_file`]: dihapus saat guard drop (run
+/// selesai, gagal spawn, timeout, cancel — semua jalur
+/// [`run_command_spec`] / [`run_command_spec_interactive`]).
+/// Locus yang mati SIGKILL tidak menjalankan Drop: file 0600 bisa
+/// tertinggal di temp dir (sisa risiko tercatat di CommandSpec).
+struct PromptFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for PromptFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Tulis `prompt_file` ke tempfile 0600 (unix; create_new supaya
+/// file yang ditanam pihak lain di temp dir bersama tidak pernah
+/// dipakai/ditimpa) dan ganti [`PROMPT_FILE_PLACEHOLDER`] di args
+/// dengan path-nya. Tanpa prompt_file, spec dipinjam apa adanya —
+/// tapi placeholder yatim di args ditolak, sama seperti
+/// prompt_file tanpa placeholder (isi prompt tidak akan sampai
+/// ke engine; gagal keras lebih baik daripada diam-diam hilang).
+fn materialize_prompt_file<'a>(
+    spec: &'a CommandSpec,
+) -> io::Result<(Cow<'a, CommandSpec>, Option<PromptFileGuard>)> {
+    let has_placeholder = spec
+        .args
+        .iter()
+        .any(|a| a.contains(PROMPT_FILE_PLACEHOLDER));
+    let Some(contents) = &spec.prompt_file else {
+        if has_placeholder {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "args contain {locus_prompt_file} but prompt_file is None",
+            ));
+        }
+        return Ok((Cow::Borrowed(spec), None));
+    };
+    if !has_placeholder {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "prompt_file set but no {locus_prompt_file} placeholder in args",
+        ));
+    }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let mut file = None;
+    let mut path = PathBuf::new();
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        path = base.join(format!(
+            "locus-prompt-{}-{seq}-{nanos}.md",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut file = file.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique prompt temp file",
+        )
+    })?;
+    // Guard sejak file ada: kegagalan tulis di bawah tetap menghapus.
+    let guard = PromptFileGuard { path: path.clone() };
+    file.write_all(contents.as_bytes())?;
+    file.flush()?;
+    drop(file);
+    let path_str = path.to_string_lossy().into_owned();
+    let mut owned = spec.clone();
+    owned.prompt_file = None; // sudah termaterialisasi; spawn tidak mengulang
+    for arg in &mut owned.args {
+        if arg.contains(PROMPT_FILE_PLACEHOLDER) {
+            *arg = arg.replace(PROMPT_FILE_PLACEHOLDER, &path_str);
+        }
+    }
+    Ok((Cow::Owned(owned), Some(guard)))
+}
+
 /// Spawn a spec directly (no wrapping shell, so a native TUI keeps its
 /// terminal when the caller inherits stdio itself). This helper pipes
-/// stdout/stderr and nulls stdin — it is for headless/probe runs, NOT for
-/// interactive sessions. On unix the child calls `setsid`, becoming a
+/// stdout/stderr; stdin is piped and fed from `spec.stdin_data` on a
+/// writer thread when set, otherwise nulled — it is for
+/// headless/probe runs, NOT for interactive sessions. A spec with
+/// `prompt_file` is refused here (cleanup needs a run-to-completion
+/// owner): use [`run_command_spec`]. On unix the child calls `setsid`, becoming a
 /// session/group leader so the whole tree can be killed by group, and
 /// parent-death cleanup is armed (see module docs): if locus dies, the
 /// group is killed; if the leader exits, leftover group members are
@@ -372,6 +473,22 @@ fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool, env_clear: bool) -> io::
             "empty or NUL-containing program",
         ));
     }
+    if spec.prompt_file.is_some() {
+        // File prompt harus hidup selama run dan dihapus sesudahnya;
+        // spawn lepas tidak punya pemilik cleanup itu.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "prompt_file spec must run via run_command_spec (temp file cleanup)",
+        ));
+    }
+    if inherit_stdio && spec.stdin_data.is_some() {
+        // Stdin terminal vs pipe data tidak bisa dua-duanya; menolak
+        // lebih jujur daripada membuang prompt diam-diam.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "stdin_data cannot be combined with inherited (interactive) stdio",
+        ));
+    }
     let mut cmd = Command::new(program_for_spawn(spec));
     if env_clear {
         // Probe terisolasi: hanya env di spec yang diteruskan,
@@ -384,6 +501,10 @@ fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool, env_clear: bool) -> io::
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+    } else if spec.stdin_data.is_some() {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
     } else {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -465,7 +586,24 @@ fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool, env_clear: bool) -> io::
             });
         }
     }
-    cmd.spawn()
+    let mut child = cmd.spawn()?;
+    if let Some(data) = &spec.stdin_data {
+        // Tulis di thread terpisah: prompt besar (> buffer pipe)
+        // plus output besar bersamaan akan deadlock bila ditulis
+        // sinkron sebelum reader stdout/stderr jalan. Thread
+        // menutup stdin setelah selesai (EOF = akhir turn untuk
+        // agy stream-json / codex exec -). Anak yang keluar lebih
+        // dulu memberi BrokenPipe — bukan error run.
+        if let Some(mut stdin) = child.stdin.take() {
+            let data = data.clone();
+            thread::spawn(move || {
+                let _ = stdin.write_all(data.as_bytes());
+                let _ = stdin.flush();
+                // drop(stdin): EOF.
+            });
+        }
+    }
+    Ok(child)
 }
 
 /// Signal the process group led by `pid` (unix). Returns true if the
@@ -620,6 +758,11 @@ fn run_inner(
             output_incomplete: false,
         });
     }
+    // Materialisasi prompt_file (tempfile 0600 + substitusi
+    // placeholder); guard hidup sampai fungsi kembali di jalur
+    // mana pun, jadi file terhapus setelah sukses/gagal/timeout.
+    let (spec, _prompt_file_guard) = materialize_prompt_file(spec)?;
+    let spec = &*spec;
     let mut child = spawn_inner(spec, false, env_clear || spec.env_clear)?;
     let pid = child.id();
     let (tx, rx) = mpsc::channel::<(bool, Vec<u8>, bool)>();
@@ -753,7 +896,11 @@ fn run_inner(
 /// terminal's foreground group; a second SIGTERM hard-kills the group.
 /// Spawn from a long-lived thread (PDEATHSIG is per-thread).
 pub fn run_command_spec_interactive(spec: &CommandSpec) -> io::Result<ExitStatus> {
-    let mut child = spawn_command_spec_inherited(spec)?;
+    // prompt_file tetap didukung (file hidup selama sesi, dihapus
+    // setelah exit); stdin_data ditolak spawn_inner karena stdin
+    // interaktif milik terminal.
+    let (spec, _prompt_file_guard) = materialize_prompt_file(spec)?;
+    let mut child = spawn_command_spec_inherited(&spec)?;
     let pid = child.id();
     #[cfg(unix)]
     let _forwarding = signal_forward::install(pid);
@@ -883,6 +1030,8 @@ pub fn run_program(
         cwd: None,
         notes: Vec::new(),
         env_clear: false,
+        stdin_data: None,
+        prompt_file: None,
     };
     run_command_spec(&spec, opts)
 }

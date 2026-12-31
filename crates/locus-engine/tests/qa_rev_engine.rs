@@ -12,6 +12,8 @@ fn spec(program: &str, args: Vec<String>) -> CommandSpec {
         cwd: None,
         notes: Vec::new(),
         env_clear: false,
+        stdin_data: None,
+        prompt_file: None,
     }
 }
 

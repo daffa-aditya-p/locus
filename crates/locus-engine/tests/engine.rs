@@ -158,7 +158,7 @@ fn probe_missing_binary_reports_not_installed() {
 // ------------------------------------------------------------- command building
 
 #[test]
-fn agy_headless_uses_print_json_mode_sandbox() {
+fn agy_headless_uses_stream_json_stdin_mode_sandbox() {
     let opts = HeadlessOpts {
         model: Some("gemini-x".into()),
         sandbox: SandboxPreference::Enabled,
@@ -170,13 +170,21 @@ fn agy_headless_uses_print_json_mode_sandbox() {
         .build_headless_command("do the thing", &opts)
         .unwrap();
     assert_eq!(spec.program, "agy");
+    // Prompt via stdin NDJSON stream-json, bukan argv -p.
     assert_eq!(
         spec.args,
         vec![
-            "-p", "do the thing", "--output-format", "json", "--print-timeout", "60s",
+            "--input-format", "stream-json", "--output-format", "stream-json",
             "--model", "gemini-x", "--mode", "plan", "--sandbox",
         ]
     );
+    assert_eq!(
+        spec.stdin_data.as_deref(),
+        Some("{\"event\":\"user\",\"message\":{\"content\":\"do the thing\"}}\n")
+    );
+    assert!(spec.prompt_file.is_none());
+    // --print-timeout tidak diteruskan di mode stream-json (UNKNOWN).
+    assert!(spec.notes.iter().any(|n| n.contains("--print-timeout")));
     assert!(spec.notes.iter().any(|n| n.contains("soft-deny")));
 }
 
@@ -197,10 +205,8 @@ fn codex_headless_exec_json_explicit_readonly_default() {
     let spec = CodexAdapter::new()
         .build_headless_command("review this", &HeadlessOpts::default())
         .unwrap();
-    assert_eq!(
-        spec.args,
-        vec!["exec", "--json", "-s", "read-only", "review this"]
-    );
+    assert_eq!(spec.args, vec!["exec", "--json", "-s", "read-only", "-"]);
+    assert_eq!(spec.stdin_data.as_deref(), Some("review this"));
 }
 
 #[test]
@@ -215,10 +221,10 @@ fn codex_headless_workspace_write_and_resume() {
         .unwrap();
     assert_eq!(
         spec.args,
-        vec![
-            "exec", "resume", "sess-uuid", "--json", "-s", "workspace-write", "continue"
-        ]
+        vec!["exec", "resume", "sess-uuid", "--json", "-s", "workspace-write", "-"]
     );
+    assert_eq!(spec.stdin_data.as_deref(), Some("continue"));
+    assert!(spec.notes.iter().any(|n| n.contains("exec resume")));
 }
 
 #[test]
@@ -243,12 +249,15 @@ fn opencode_headless_run_format_json_auto() {
     let spec = OpenCodeAdapter::new()
         .build_headless_command("build it", &opts)
         .unwrap();
+    // Prompt di prompt_file (--file placeholder), argv hanya
+    // instruksi pendek tetap.
     assert_eq!(
-        spec.args,
-        vec![
-            "run", "--format", "json", "--model", "anthropic/claude-x", "--auto", "build it"
-        ]
+        &spec.args[..8],
+        ["run", "--format", "json", "--model", "anthropic/claude-x", "--auto", "--file", "{locus_prompt_file}"]
     );
+    assert!(spec.args[8].contains("file terlampir"));
+    assert_eq!(spec.prompt_file.as_deref(), Some("build it"));
+    assert!(spec.stdin_data.is_none());
     assert!(spec.notes.iter().any(|n| n.contains("UNKNOWN")));
 }
 
@@ -398,6 +407,8 @@ fn mock_headless_run_captures_json_stdout() {
         cwd: None,
         notes: vec![],
         env_clear: false,
+        stdin_data: None,
+        prompt_file: None,
     };
     let out = run_command_spec(&spec, &RunOptions::default()).unwrap();
     assert!(out.success());
@@ -421,6 +432,8 @@ fn mock_failing_binary_reports_exit_code() {
         cwd: None,
         notes: vec![],
         env_clear: false,
+        stdin_data: None,
+        prompt_file: None,
     };
     let out = run_command_spec(&spec, &RunOptions::default()).unwrap();
     assert_eq!(out.status_code, Some(3));
@@ -446,6 +459,8 @@ fn mock_sleeping_binary_timeout_kills_group_and_reaps_child() {
         cwd: None,
         notes: vec![],
         env_clear: false,
+        stdin_data: None,
+        prompt_file: None,
     };
     let opts = RunOptions {
         timeout: Duration::from_millis(300),
@@ -476,6 +491,8 @@ fn mock_output_capture_is_bounded_with_truncation_flag() {
         cwd: None,
         notes: vec![],
         env_clear: false,
+        stdin_data: None,
+        prompt_file: None,
     };
     let opts = RunOptions {
         timeout: Duration::from_secs(10),
