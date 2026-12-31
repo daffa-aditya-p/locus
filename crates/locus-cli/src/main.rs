@@ -2141,7 +2141,7 @@ fn acquire_worker_slot(
                         }
                         return Ok(WorkerSlot { _file: file });
                     }
-                    Ok(false) => continue,
+                    Ok(_) => continue,
                     Err(e) => return Err(io_err(&format!("flock {}", path.display()), e)),
                 }
             }
