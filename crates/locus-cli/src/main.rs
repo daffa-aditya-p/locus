@@ -578,10 +578,12 @@ fn load_config(home: &Path) -> CliResult<(Config, String)> {
 /// Interprocess lock for mutating commands (task/inbox/memory/state).
 /// Without it, concurrent `locus task add` processes read-modify-write
 /// tasks.toml and silently lose updates (wave2 hardening: 20 parallel
-/// adds -> 9 tasks). Held only for the command's duration (all locked
-/// commands are short; `github`/`launch` are deliberately NOT locked —
-/// they can run long, and their writes are atomic tmp+rename). Waiters
-/// give up after 10s with a clear error rather than corrupting state.
+/// adds -> 9 tasks). Held for the command's duration; most holders
+/// are short, but some (worktree create/merge/remove, whose snapshot
+/// copy/hash can reach 256MiB) legitimately hold it far longer than
+/// any fixed age threshold, so a parseable lock is never age-broken
+/// (see the Windows rules below). Waiters give up after 10s with a
+/// clear error rather than corrupting state.
 ///
 /// Unix: `flock(LOCK_EX|LOCK_NB)` on `<home>/.locus.lock`, declared
 /// directly against libc like locus-engine's `kill`/`setsid` (zero new
@@ -602,14 +604,22 @@ fn load_config(home: &Path) -> CliResult<(Config, String)> {
 /// Non-Unix (Windows): create_new spinlock — atomic file creation
 /// is the lock. The holder immediately writes `"<pid> <token>"`
 /// (token unique per acquisition, so pid reuse cannot make two
-/// holders' contents equal). A stale lock (dead holder pid via
-/// `tasklist`, only on contention; empty/garbage content older
-/// than 2s; or age over 30s) is broken by atomic claim-by-rename
-/// (see [`claim_stale_lock`]), never by a bare `remove_file` of
-/// the lock path: two contenders that both judged the same lock
-/// stale used to race `remove_file` + `create_new`, and the loser
-/// could delete the winner's freshly created live lock. Drop
-/// likewise only removes the file if its token is still ours.
+/// holders' contents equal). A lock with a parseable pid is broken
+/// ONLY when that pid is proven dead via `tasklist` (checked only
+/// on contention) — never by age, however old: a live holder may
+/// be mid-snapshot for minutes, and an inconclusive `tasklist`
+/// (spawn failure, nonzero exit, unparseable output) means wait,
+/// not break. A wedged holder whose pid stays alive therefore
+/// needs manual lock-file removal; the waiter timeout error says
+/// so. Only empty/garbage content keeps an age rule (older than
+/// 2s: the holder writes its pid immediately after create_new).
+/// Breaking uses atomic claim-by-rename (see [`claim_stale_lock`]),
+/// never a bare `remove_file` of the lock path: two contenders
+/// that both judged the same lock stale used to race remove-then-
+/// create, and the loser could delete the winner's freshly
+/// created live lock. Claim-by-rename narrows that race window but
+/// does not eliminate it (see [`StaleClaim::RestoredMismatch`]).
+/// Drop likewise only removes the file if its token is still ours.
 struct HomeLock {
     #[cfg(unix)]
     _file: std::fs::File,
@@ -690,16 +700,103 @@ fn acquire_home_lock_unix(path: &Path) -> CliResult<HomeLock> {
     }
 }
 
-/// Exact pid-column match in `tasklist /FI "PID eq N" /NH` output.
-/// Substring matching would call a dead holder alive whenever its
-/// pid digits appear inside another number on the line; the
-/// no-match output is an INFO line with no pid token at all.
+/// Liveness of the pid named in a lock file, as far as a contender
+/// can tell. Only `Dead` ever justifies breaking a parseable lock.
 #[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
-fn tasklist_contains_pid(output: &str, pid: u32) -> bool {
-    let pid = pid.to_string();
-    output
-        .lines()
-        .any(|line| line.split_whitespace().any(|tok| tok == pid))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidState {
+    Alive,
+    Dead,
+    /// Liveness check unavailable or its output unusable (spawn
+    /// failure, nonzero exit, unexpected shape): wait, never break.
+    Inconclusive,
+    /// The lock names our own pid but a token we do not hold:
+    /// another thread/instance in this same process holds it.
+    /// Alive by construction; never break it as "pid reuse".
+    OwnPid,
+}
+
+/// Fields of one `tasklist /FO CSV` line: every field is quoted,
+/// a quote inside a field is doubled, and fields may contain
+/// commas (image names do). `None` on any malformed quoting.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn tasklist_csv_fields(line: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        if chars.next()? != '"' {
+            return None;
+        }
+        let mut field = String::new();
+        loop {
+            match chars.next()? {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => break,
+                c => field.push(c),
+            }
+        }
+        fields.push(field);
+        match chars.next() {
+            None => return Some(fields),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
+}
+
+/// Judge `tasklist /FI "PID eq <pid>" /FO CSV /NH` output. Pure so
+/// the fixtures unit-test on any OS; the caller passes the exit
+/// status in. A failed run is `Inconclusive` even with empty
+/// stdout — that used to read as "holder dead" and break live
+/// locks. On success, `Alive` requires a CSV row whose SECOND
+/// field (the PID column) is exactly `pid`: the image name or
+/// session columns containing those digits prove nothing. `Dead`
+/// requires success with no CSV row at all (the localized
+/// "INFO: No tasks are running..." line, or empty output); a
+/// well-formed row for a different pid, or a malformed quoted
+/// line, is output we do not understand, hence `Inconclusive`.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn tasklist_pid_state(success: bool, output: &str, pid: u32) -> PidState {
+    if !success {
+        return PidState::Inconclusive;
+    }
+    let mut saw_row = false;
+    for line in output.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !line.starts_with('"') {
+            continue; // INFO no-tasks line (any locale)
+        }
+        let Some(fields) = tasklist_csv_fields(line) else {
+            return PidState::Inconclusive;
+        };
+        let Some(row_pid) = fields.get(1).and_then(|f| f.trim().parse::<u32>().ok()) else {
+            return PidState::Inconclusive;
+        };
+        if row_pid == pid {
+            return PidState::Alive;
+        }
+        saw_row = true;
+    }
+    if saw_row {
+        PidState::Inconclusive
+    } else {
+        PidState::Dead
+    }
+}
+
+/// Where to find tasklist. A bare name goes through CreateProcess
+/// search order, which includes the current directory — a planted
+/// `tasklist.exe` in a repo cwd would run as us and could report
+/// any holder dead. Prefer `%SystemRoot%\System32\tasklist.exe`
+/// when SystemRoot is set; bare name only as fallback.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn tasklist_program(system_root: Option<&str>) -> PathBuf {
+    match system_root.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(root) => Path::new(root).join("System32").join("tasklist.exe"),
+        None => PathBuf::from("tasklist"),
+    }
 }
 
 /// Holder pid from lock content `"<pid> <token>"` (legacy files
@@ -731,15 +828,26 @@ fn new_lock_token() -> String {
     format!("{}-{nanos}-{seq}", std::process::id())
 }
 
-/// A lock file whose content is empty/unparseable for over 2s is
-/// stale: the holder writes its pid immediately after create_new,
-/// so content still missing after 2s means it was killed between
-/// create and write (or the file is garbage) — waiting out the
-/// 30s mtime window would outlast the 10s waiter deadline.
+/// May a contender break this lock? Pure decision over exactly
+/// what the contender observed, unit-tested exhaustively.
+///
+/// - Parseable pid: break ONLY on proven `Dead`. Age never
+///   breaks it — holders legitimately run minutes (worktree
+///   snapshot copy/hash), so the old 30s age rule claimed live
+///   locks. `Alive`, `Inconclusive`, and `OwnPid` all wait; a
+///   wedged-but-alive holder is a manual-removal case (the
+///   waiter timeout error says so), not a stale-break case.
+/// - Empty/unparseable content older than 2s: stale. The holder
+///   writes its pid immediately after create_new, so content
+///   still missing after 2s means it was killed between create
+///   and write (or the file is garbage). `pid_state` is
+///   meaningless here (no pid to check) and ignored.
 #[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
-fn lock_content_is_stale(content: Option<&str>, age: Duration) -> bool {
-    let parseable = content.and_then(lock_holder_pid).is_some();
-    !parseable && age > Duration::from_secs(2)
+fn lock_is_stale(content: Option<&str>, age: Duration, pid_state: PidState) -> bool {
+    match content.and_then(lock_holder_pid) {
+        Some(_) => pid_state == PidState::Dead,
+        None => age > Duration::from_secs(2),
+    }
 }
 
 /// What a contender observed when it judged a lock stale. The
@@ -777,13 +885,17 @@ enum StaleClaim {
     LostRace,
     /// We renamed a *different* file than the one judged stale —
     /// a fresh live lock created after our judgment (the old
-    /// remove_file race deleted exactly this file). It has been
-    /// restored to the lock path if that was still free; if a
-    /// third lock already occupied the path, the displaced file
-    /// was deleted rather than overwriting the occupant (that
-    /// holder's exclusion was already broken by our grab; its
-    /// drop token-check will not delete the occupant). Retry the
-    /// acquire loop and wait on whoever holds the path now.
+    /// remove_file race deleted exactly this file). Restore is
+    /// hard-link only, so an occupant is never overwritten; but
+    /// if a third lock already occupied the path (or hard links
+    /// are unsupported), the displaced file was deleted and that
+    /// holder's exclusion is broken — it may still be working
+    /// while the occupant also holds the lock, though its drop
+    /// token-check will not delete the occupant. So claim-by-
+    /// rename narrows the stale-break race to this
+    /// displaced-holder-plus-third-entrant window; it does not
+    /// eliminate it. Retry the acquire loop and wait on whoever
+    /// holds the path now.
     RestoredMismatch,
 }
 
@@ -793,10 +905,12 @@ enum StaleClaim {
 /// the rest get NotFound (the winner then creates its fresh lock
 /// at the path — a loser's rename, if it runs after that, grabs
 /// the fresh lock instead, which the snapshot verification below
-/// catches and restores). This replaces the old
+/// catches and tries to restore). This replaces the old
 /// `remove_file(path)` stale-break, where a slow contender could
 /// delete the winner's live lock outright and a third process
-/// could then enter concurrently with the winner.
+/// could then enter concurrently with the winner. The window is
+/// narrowed, not eliminated: see [`StaleClaim::RestoredMismatch`]
+/// for the displaced-holder-plus-third-entrant case.
 #[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
 fn claim_stale_lock(path: &Path, judged: &LockSnapshot) -> StaleClaim {
     let claim_path = path.with_extension(format!("stale.{}", new_lock_token()));
@@ -812,22 +926,20 @@ fn claim_stale_lock(path: &Path, judged: &LockSnapshot) -> StaleClaim {
         return StaleClaim::Claimed;
     }
     // Mismatch: we grabbed a different (fresh) lock. Restore it
-    // without ever overwriting whatever may now sit at `path`:
-    // hard_link fails atomically if the path is occupied, unlike
-    // rename, which would replace the occupant on both Windows
-    // (MOVEFILE_REPLACE_EXISTING) and Unix.
-    let restored = std::fs::hard_link(&claim_path, path).is_ok()
-        || (!path.exists() && std::fs::rename(&claim_path, path).is_ok());
-    if restored {
-        // If hard_link restored it, the claim name is a second
-        // link to the same file; remove just that name. (After a
-        // rename-restore the claim name no longer exists.)
-        let _ = std::fs::remove_file(&claim_path);
-    } else {
-        // Path occupied by a third lock, or restore failed:
-        // delete the displaced file rather than litter or clobber.
-        let _ = std::fs::remove_file(&claim_path);
-    }
+    // by hard_link ONLY: hard_link fails atomically if `path` is
+    // occupied, so it can never overwrite an occupant. There is
+    // deliberately no `!path.exists() && rename` fallback — an
+    // occupant created between that check and the rename would
+    // be silently replaced (rename overwrites on both Windows
+    // MOVEFILE_REPLACE_EXISTING and Unix). If hard_link fails
+    // (path occupied by a third lock, or hard links unsupported
+    // on this filesystem), the displaced file is deleted rather
+    // than clobbering anyone; that holder's exclusion is broken
+    // (see StaleClaim::RestoredMismatch), but no live occupant
+    // is ever overwritten. On success the claim name is a second
+    // link to the restored file; removing it leaves `path`.
+    let _ = std::fs::hard_link(&claim_path, path);
+    let _ = std::fs::remove_file(&claim_path);
     StaleClaim::RestoredMismatch
 }
 
@@ -835,10 +947,12 @@ fn claim_stale_lock(path: &Path, judged: &LockSnapshot) -> StaleClaim {
 /// its content, via claim-by-rename: a bare read-then-remove
 /// could delete a fresh holder's file if we were stale-broken /
 /// manually deleted and replaced between the read and the
-/// remove. A displaced file that is not ours is restored if the
-/// path is still free, never overwriting an occupant (hard_link
-/// fails atomically if occupied, unlike rename). Returns true
-/// if our file was removed.
+/// remove. A displaced file that is not ours is restored by
+/// hard_link only — never a check-then-rename, which could
+/// overwrite an occupant created in between; if hard_link fails
+/// (occupied, or unsupported) the displaced file is deleted
+/// instead of clobbering the occupant, at the cost of that
+/// holder's exclusion. Returns true if our file was removed.
 #[cfg_attr(unix, allow(dead_code))] // dipakai lock/slot non-Unix
 fn release_owned_file(path: &Path, is_ours: impl Fn(&str) -> bool) -> bool {
     let claim_path = path.with_extension(format!("stale.{}", new_lock_token()));
@@ -852,13 +966,7 @@ fn release_owned_file(path: &Path, is_ours: impl Fn(&str) -> bool) -> bool {
         let _ = std::fs::remove_file(&claim_path);
         return true;
     }
-    let _ = std::fs::hard_link(&claim_path, path).or_else(|_| {
-        if path.exists() {
-            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
-        } else {
-            std::fs::rename(&claim_path, path)
-        }
-    });
+    let _ = std::fs::hard_link(&claim_path, path);
     let _ = std::fs::remove_file(&claim_path);
     false
 }
@@ -906,25 +1014,23 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
                     .modified
                     .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
                     .unwrap_or_default();
-                // Holder killed between create_new and writing its
-                // pid leaves an empty lock; that (or garbage) older
-                // than 2s is stale, not a live holder.
-                if lock_content_is_stale(content.as_deref(), age) {
-                    if claim_stale_lock(path, &snapshot) != StaleClaim::Claimed {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    continue;
-                }
-                // Holder killed (crash test does kill -9): if the pid
-                // in the lock file is dead, break immediately instead
-                // of waiting out the stale window. A lock naming our
-                // own pid is a reused dead pid — we do not hold it
-                // yet. Windows: tasklist (only on contention, at
-                // most every 500ms); other non-Unix OSes fall back
-                // to the mtime stale check below.
+                // Liveness of the holder pid, for the pure stale
+                // decision below. Parseable pid: only proven-dead
+                // breaks it, at any age (holders legitimately run
+                // minutes mid-snapshot). Our own pid means another
+                // thread/instance in this process holds it — alive,
+                // never "reused dead pid". Windows: tasklist CSV
+                // (only on contention, at most every 500ms; between
+                // checks, and on any spawn/exit/output failure, the
+                // state is Inconclusive = wait). Other non-Unix
+                // OSes have no liveness check: Inconclusive, so a
+                // parseable lock there is manual-removal only.
+                // Empty/garbage content has no pid to check; the
+                // decision's 2s age rule covers it.
                 let holder_pid = content.as_deref().and_then(lock_holder_pid);
-                let holder_dead = match holder_pid {
-                    Some(pid) if pid == std::process::id() => true,
+                let pid_state = match holder_pid {
+                    None => PidState::Inconclusive,
+                    Some(pid) if pid == std::process::id() => PidState::OwnPid,
                     Some(pid)
                         if last_liveness_check
                             .is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) =>
@@ -932,26 +1038,30 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
                         last_liveness_check = Some(std::time::Instant::now());
                         #[cfg(windows)]
                         {
-                            std::process::Command::new("tasklist")
-                                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                            let program = tasklist_program(
+                                std::env::var("SystemRoot").ok().as_deref(),
+                            );
+                            std::process::Command::new(program)
+                                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
                                 .output()
                                 .map(|o| {
-                                    !tasklist_contains_pid(
+                                    tasklist_pid_state(
+                                        o.status.success(),
                                         &String::from_utf8_lossy(&o.stdout),
                                         pid,
                                     )
                                 })
-                                .unwrap_or(false)
+                                .unwrap_or(PidState::Inconclusive)
                         }
                         #[cfg(not(windows))]
                         {
                             let _ = pid;
-                            false
+                            PidState::Inconclusive
                         }
                     }
-                    _ => false,
+                    Some(_) => PidState::Inconclusive,
                 };
-                if holder_dead || age > Duration::from_secs(30) {
+                if lock_is_stale(content.as_deref(), age, pid_state) {
                     if claim_stale_lock(path, &snapshot) != StaleClaim::Claimed {
                         std::thread::sleep(Duration::from_millis(10));
                     }
@@ -960,7 +1070,8 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
                 if std::time::Instant::now() >= deadline {
                     return Err(CliError::runtime(format!(
                         "another locus process holds {} (waited 10s); \
-                         if none is running, remove the lock file",
+                         if no locus process is running, remove the lock \
+                         file manually",
                         path.display()
                     )));
                 }
@@ -4585,29 +4696,128 @@ mod tests {
     }
 
     #[test]
-    fn windows_lock_helpers_exact_pid_and_stale_content() {
-        // tasklist: pid persis sebagai token, bukan substring angka lain.
-        assert!(tasklist_contains_pid("locus.exe 1234 Console 1 10.000 K", 1234));
-        assert!(!tasklist_contains_pid(
-            "INFO: No tasks are running which match the specified criteria.",
-            1234
-        ));
-        // 1234 di dalam 91234 bukan pid 1234.
-        assert!(!tasklist_contains_pid("other.exe 91234 Console", 1234));
-        // Lock kosong/sampah >2s = stale; pid sah atau masih baru tidak.
-        assert!(lock_content_is_stale(Some(""), Duration::from_secs(3)));
-        assert!(lock_content_is_stale(Some("bukan pid"), Duration::from_secs(3)));
-        assert!(lock_content_is_stale(None, Duration::from_secs(3)));
-        assert!(!lock_content_is_stale(Some(""), Duration::from_millis(100)));
-        assert!(!lock_content_is_stale(Some("1234\n"), Duration::from_secs(60)));
-        // Format baru "<pid> <token>": pid tetap terbaca, bukan stale.
+    fn tasklist_csv_pid_state_fixtures() {
+        // Hidup: baris CSV /FO CSV /NH, field kedua = PID persis.
+        let alive = "\"locus.exe\",\"1234\",\"Console\",\"1\",\"10,000 K\"\r\n";
+        assert_eq!(tasklist_pid_state(true, alive, 1234), PidState::Alive);
+        // Nama image memuat digit pid (atau koma/kutip) tidak
+        // membuktikan apa-apa; yang dihitung kolom PID saja.
+        let digits_in_name =
+            "\"locus1234.exe\",\"1234\",\"Console\",\"1\",\"10,000 K\"\n";
+        assert_eq!(
+            tasklist_pid_state(true, digits_in_name, 1234),
+            PidState::Alive
+        );
+        let name_is_pid_other_row =
+            "\"1234.exe\",\"5678\",\"Console\",\"1234\",\"10,000 K\"\n";
+        assert_ne!(
+            tasklist_pid_state(true, name_is_pid_other_row, 1234),
+            PidState::Alive
+        );
+        // Baris sah untuk pid lain = output tak terduga (filter PID
+        // eq seharusnya tidak mengembalikannya): inconclusive.
+        assert_eq!(
+            tasklist_pid_state(true, name_is_pid_other_row, 1234),
+            PidState::Inconclusive
+        );
+        let comma_quote_name =
+            "\"my,\"\"1234\"\".exe\",\"1234\",\"Console\",\"1\",\"10,000 K\"\n";
+        assert_eq!(
+            tasklist_pid_state(true, comma_quote_name, 1234),
+            PidState::Alive
+        );
+        // Mati: sukses tanpa baris CSV (pesan INFO, locale apa pun,
+        // atau stdout kosong).
+        assert_eq!(
+            tasklist_pid_state(
+                true,
+                "INFO: No tasks are running which match the specified criteria.\r\n",
+                1234
+            ),
+            PidState::Dead
+        );
+        assert_eq!(tasklist_pid_state(true, "", 1234), PidState::Dead);
+        // Gagal jalan (exit nonzero / spawn gagal di caller):
+        // inconclusive walau stdout kosong — dulu ini terbaca
+        // "holder mati" dan mematahkan lock hidup. Bahkan baris
+        // yang cocok pun tidak dipercaya dari run yang gagal.
+        assert_eq!(tasklist_pid_state(false, "", 1234), PidState::Inconclusive);
+        assert_eq!(
+            tasklist_pid_state(false, alive, 1234),
+            PidState::Inconclusive
+        );
+        // Output rusak: kutip tak tertutup / kolom PID bukan angka.
+        assert_eq!(
+            tasklist_pid_state(true, "\"locus.exe\",\"1234\n", 1234),
+            PidState::Inconclusive
+        );
+        assert_eq!(
+            tasklist_pid_state(true, "\"locus.exe\",\"bukan-angka\",\"Console\"\n", 1234),
+            PidState::Inconclusive
+        );
+        assert_eq!(
+            tasklist_pid_state(true, "\"locus.exe\"\n", 1234),
+            PidState::Inconclusive
+        );
+        // tasklist dicari di System32 bila SystemRoot ada (hindari
+        // CreateProcess cwd search), bare name hanya fallback.
+        let prog = tasklist_program(Some("C:\\Windows"));
+        assert!(prog.ends_with("tasklist.exe"), "{prog:?}");
+        assert!(
+            prog.components().any(|c| c.as_os_str() == "System32"),
+            "{prog:?}"
+        );
+        assert_eq!(tasklist_program(None), PathBuf::from("tasklist"));
+        assert_eq!(tasklist_program(Some("  ")), PathBuf::from("tasklist"));
+    }
+
+    #[test]
+    fn lock_stale_decision_exhaustive() {
+        let ages = [
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_secs(3600),
+        ];
+        let states = [
+            PidState::Alive,
+            PidState::Dead,
+            PidState::Inconclusive,
+            PidState::OwnPid,
+        ];
+        // Pid terbaca (dengan token maupun legacy pid saja): hanya
+        // Dead yang mematahkan, umur berapa pun — lock hidup yang
+        // dipegang menit-menitan (snapshot worktree) tidak boleh
+        // diklaim, dan pid sendiri = thread/instance lain di
+        // proses ini, bukan pid mati yang dipakai ulang.
+        for content in ["1234 abc-def\n", "1234\n"] {
+            for age in ages {
+                for state in states {
+                    assert_eq!(
+                        lock_is_stale(Some(content), age, state),
+                        state == PidState::Dead,
+                        "{content:?} {age:?} {state:?}"
+                    );
+                }
+            }
+        }
+        // Kosong/sampah/tak terbaca: aturan umur 2s saja, pid_state
+        // tidak relevan (tidak ada pid untuk dicek).
+        for content in [Some(""), Some("bukan pid"), Some("12x4 token"), None] {
+            for age in ages {
+                for state in states {
+                    assert_eq!(
+                        lock_is_stale(content, age, state),
+                        age > Duration::from_secs(2),
+                        "{content:?} {age:?} {state:?}"
+                    );
+                }
+            }
+        }
+        // Format "<pid> <token>": pid + token terbaca terpisah.
         assert_eq!(lock_holder_pid("1234 abc-def\n"), Some(1234));
         assert_eq!(lock_token("1234 abc-def\n"), Some("abc-def"));
         assert_eq!(lock_token("1234\n"), None);
-        assert!(!lock_content_is_stale(
-            Some("1234 abc-def\n"),
-            Duration::from_secs(60)
-        ));
         // Token unik per akuisisi (pid sama pun beda).
         assert_ne!(new_lock_token(), new_lock_token());
     }
@@ -4695,6 +4905,36 @@ mod tests {
         assert!(release_lock_file(&path, "token-kita"));
         assert!(!path.exists());
         assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn lock_restore_never_overwrites_occupant() {
+        // Restore hanya hard_link: file yang ter-displace dan bukan
+        // milik kita tidak boleh menimpa occupant di path lock.
+        // Skenario release: lock kita sudah diganti orang lain,
+        // drop mengklaim file orang itu, sadar bukan miliknya, dan
+        // mengembalikannya utuh (path bebas saat restore).
+        let home = temp_home("restore-occupant");
+        let path = home.join(".locus.lock");
+        std::fs::write(&path, "4242 token-orang\n").unwrap();
+        assert!(!release_lock_file(&path, "token-kita"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "4242 token-orang\n"
+        );
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+        // Skenario claim mismatch dengan occupant ketiga tidak bisa
+        // disisipkan deterministik tanpa hook di tengah fungsi;
+        // yang bisa dibuktikan di sini: hard_link restore gagal
+        // atomik bila path terisi, jadi tidak ada jalur rename
+        // yang menimpa (fallback check-then-rename sudah dibuang).
+        let displaced = home.join("displaced");
+        std::fs::write(&displaced, "1111 token-terdisplace\n").unwrap();
+        assert!(std::fs::hard_link(&displaced, &path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "4242 token-orang\n"
+        );
     }
 
     #[test]
