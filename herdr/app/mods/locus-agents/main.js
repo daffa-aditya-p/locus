@@ -89,7 +89,6 @@ class StateView extends View {
     });
   }
 }
-const ROSTER = ["Michie", "Sweet", "Suro", "Alexandra", "Dipan"];
 
 function statusColor(t, status) {
   if (status === "working") return t.working;
@@ -121,18 +120,14 @@ export default class LocusAgents extends StateView {
     const t = theme();
     const agents = this.cache.state ? arr(this.cache.state.agents) : null;
     const rows = [];
+    // Roster comes only from state.json (config-derived): no names
+    // are hardcoded here, so renames/role changes just render.
     if (!agents) {
-      for (const name of ROSTER) rows.push(this.agentRow(t, name, null));
+      rows.push(div().text_size(11).text_color(t.muted)
+        .child("roster unavailable (no state.json)"));
     } else {
-      const seen = {};
-      for (const name of ROSTER) {
-        const match = agents.find(
-          (a) => a && (a.name === name || a.id === name.toLowerCase()));
-        if (match) seen[match.id || match.name] = true;
-        rows.push(this.agentRow(t, name, match || null));
-      }
       for (const a of agents) {
-        if (a && typeof a === "object" && !seen[a.id || a.name]) {
+        if (a && typeof a === "object") {
           rows.push(this.agentRow(t, val(a.name || a.id), a));
         }
       }

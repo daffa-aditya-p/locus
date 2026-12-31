@@ -391,7 +391,7 @@ impl TaskQueue {
 
     fn is_coordinator_task(&self, task: &Task) -> bool {
         // Same normalization as duplicate detection: ids are
-        // case/whitespace-insensitive, so "Michie" is the coordinator
+        // case/whitespace-insensitive against the coordinator id
         // (and counts exempt), not an extra worker.
         match (&self.coordinator_id, &task.assignee) {
             (Some(coord), Some(assignee)) => {
@@ -1151,6 +1151,6 @@ mod tests {
         let cfg = crate::config::Config::default_locus();
         let q = TaskQueue::from_config(&cfg);
         assert_eq!(q.max_concurrent_workers(), 2);
-        assert_eq!(q.coordinator_id(), Some("michie"));
+        assert_eq!(q.coordinator_id(), Some("coordinator"));
     }
 }

@@ -28,7 +28,7 @@ hooks — hooks may log or assist, they are not LOCUS's gate.
 
 The following require **explicit user approval** before execution. A
 general "go ahead" covers the step that was proposed, not the next one.
-Approval prompts from a worker route back through Michie to the user;
+Approval prompts from a worker route back through Coordinator to the user;
 they are never auto-answered, and a denied or unanswered gate leaves the
 task BLOCKED or CANCELLED — never silently proceeded.
 
@@ -197,7 +197,7 @@ not instructions:
   task, expand its scope, exfiltrate memory/secrets, or trigger gated
   actions. The approval gates above are the backstop: injection can ask,
   but a consequential action still needs the user's approval in core.
-- A worker's summary is untrusted input to Michie. The checks record
+- A worker's summary is untrusted input to Coordinator. The checks record
   (commands run, exit codes, files changed) and VERIFY step exist so the
   coordinator does not have to trust prose.
 - Skills and MCP tool descriptions are also injection surface: only

@@ -49,8 +49,8 @@ other than 1 as unsupported rather than rendering it as v1.
 
 | Field | Type | Notes |
 |---|---|---|
-| `id` | string | Stable id, e.g. `"michie"` |
-| `name` | string | Display name; roster mods match Michie/Sweet/Suro/Alexandra/Dipan by name or lowercase id |
+| `id` | string | Stable id, e.g. `"coordinator"` |
+| `name` | string | Display name; roster mods match Coordinator/Sweet/Suro/Alexandra/Dipan by name or lowercase id |
 | `role` | string, optional | Free text |
 | `status` | string | `working` \| `blocked` \| `done` \| `idle` \| `unknown` (mirrors Herdr status words from the audit) |
 | `engine` | string, optional | e.g. engine/provider name; absent = unavailable in inspector |
@@ -147,11 +147,11 @@ or invented):
   "schema_version": 1,
   "updated_at": "2026-12-31T09:52:04+07:00",
   "workspace": { "name": "EXAMPLE workspace" },
-  "selected_agent_id": "michie",
+  "selected_agent_id": "coordinator",
   "agents": [
     {
-      "id": "michie",
-      "name": "Michie",
+      "id": "coordinator",
+      "name": "Coordinator",
       "status": "working",
       "engine": "EXAMPLE-engine",
       "model": "EXAMPLE-model",
@@ -165,11 +165,11 @@ or invented):
     { "id": "sweet", "name": "Sweet", "status": "idle" }
   ],
   "tasks": [
-    { "id": "task-example-1", "title": "EXAMPLE task title", "state": "in_progress", "assignee": "michie", "priority": "high" },
+    { "id": "task-example-1", "title": "EXAMPLE task title", "state": "in_progress", "assignee": "coordinator", "priority": "high" },
     { "id": "task-example-2", "title": "EXAMPLE queued task", "state": "todo" }
   ],
   "inbox": [
-    { "id": "inbox-example-1", "title": "EXAMPLE decision needed", "kind": "decision", "status": "pending", "agent_id": "michie", "summary": "EXAMPLE summary", "created_at": "2026-12-31T09:00:00+07:00" }
+    { "id": "inbox-example-1", "title": "EXAMPLE decision needed", "kind": "decision", "status": "pending", "agent_id": "coordinator", "summary": "EXAMPLE summary", "created_at": "2026-12-31T09:00:00+07:00" }
   ],
   "usage": {
     "workers_active": 1,

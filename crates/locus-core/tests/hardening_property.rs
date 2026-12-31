@@ -370,7 +370,13 @@ fn config_round_trips_with_hostile_strings() {
         cfg.memory.retrieved_tokens = 1 + rng.below(8192);
         cfg.max_messages_per_task = rng.below(500);
         for agent in &mut cfg.agents {
-            agent.name = gen_string(&mut rng);
+            // Display names are validated (<=64 chars, no control
+            // chars) at load, so generate within that contract.
+            agent.name = gen_string(&mut rng)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
             agent.specialty = gen_string(&mut rng);
             agent.personality = gen_string(&mut rng);
             agent.skills = (0..rng.below(3)).map(|_| gen_string(&mut rng)).collect();

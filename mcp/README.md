@@ -6,7 +6,7 @@ permanent MCP processes, no always-on tool servers idling in the background.
 
 ## Lifecycle
 
-1. Michie assigns a task; the agent's profile/config lists its MCP allowlist.
+1. Coordinator assigns a task; the agent's profile/config lists its MCP allowlist.
 2. At task start, LOCUS spawns only the allowlisted servers that task needs
    (stdio transport by default), scoped as narrowly as the server allows
    (e.g. filesystem rooted at the task workspace, not the home directory).
@@ -25,7 +25,7 @@ three places that must agree: profile `mcp:` frontmatter,
 
 | agent | servers | why |
 |---|---|---|
-| michie | filesystem, github | read plans/results, check repo/PR status |
+| coordinator | filesystem, github | read plans/results, check repo/PR status |
 | sweet | filesystem, github, fetch | code work, repo status, docs lookup |
 | suro | filesystem, fetch | data/results, papers and docs |
 | alexandra | fetch, filesystem | web research, notes |
@@ -53,7 +53,7 @@ This directory defines servers once, in LOCUS's own TOML shape.
 engine's dialect (the MCP config format `agy`, `codex`, `opencode`, or an
 API client expects) at spawn time, and for capability differences: if an
 engine cannot scope a server the way LOCUS requires, the server is not
-offered to agents on that engine, and Michie is told. Engine flag/format
+offered to agents on that engine, and Coordinator is told. Engine flag/format
 details come from `docs/research/engine-clis-audit.md`; do not hardcode a
 dialect here.
 

@@ -10,13 +10,13 @@ transcripts into every prompt. It is scoped, sourced, and budgeted.
 
 ## Namespaces
 
-- Each agent has its own namespace (`michie`, `sweet`, `suro`, `alexandra`,
+- Each agent has its own namespace (`coordinator`, `sweet`, `suro`, `alexandra`,
   `dipan` by default; see profile `memory_namespace`).
 - `shared` holds cross-agent facts: user preferences, project list, deadlines,
-  standing rules. Only Michie writes `shared`, from user statements or
+  standing rules. Only Coordinator writes `shared`, from user statements or
   verified checkpoints.
 - Read your own namespace plus `shared`. Read another agent's namespace only
-  via its checkpoints/handoffs, or when Michie explicitly grants it for a task.
+  via its checkpoints/handoffs, or when Coordinator explicitly grants it for a task.
 - PKL/company material never enters any general namespace (see
   `pkl-workspace` skill).
 
@@ -49,7 +49,7 @@ Injected memory per task is capped: **4096 tokens** for the coordinator,
 **2048 tokens** per worker (configurable in `config/locus.example.toml`).
 Select by relevance to the current task, then recency. If the relevant set
 exceeds budget, summarize — never silently truncate mid-entry, and tell
-Michie if a budget cut hid something load-bearing.
+Coordinator if a budget cut hid something load-bearing.
 
 ## Reading
 

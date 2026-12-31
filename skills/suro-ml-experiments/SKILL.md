@@ -17,7 +17,7 @@ looking for a justification.
 - **Data**: source, licence, size, split method. Split before any fitting —
   including scalers, vocabularies, and feature selection — to prevent leakage.
   Check duplicates across splits and class balance.
-- **Budget**: max runtime/compute/API cost agreed with Michie. Paid compute
+- **Budget**: max runtime/compute/API cost agreed with Coordinator. Paid compute
   beyond budget is an approval gate.
 - **Config**: everything that can change the result goes in one config/seed
   record: data version, split seed, model seed, hyperparameters, library

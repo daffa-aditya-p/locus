@@ -18,7 +18,7 @@ language = "id"
 timezone = "Asia/Jakarta"
 
 [concurrency]
-# Hard cap on workers running at the same time. Michie queues the rest.
+# Hard cap on workers running at the same time. Coordinator queues the rest.
 max_concurrent_workers = 2
 # Workers may not spawn sub-workers unless a plan explicitly allows it.
 allow_sub_workers = false
@@ -65,17 +65,17 @@ servers_file = "mcp/servers.example.toml"
 # switch agy agents to another engine if you have not confirmed the terms.
 
 [[agents]]
-id = "michie"
-name = "Michie"
+id = "coordinator"
+name = ""  # optional display name; empty shows "Coordinator", set e.g. "Nama" to show "Nama — Coordinator"
 role = "coordinator"
 specialty = "task decomposition, delegation, verification, user communication"
 language = "id"
 engine = "agy"
 fallback = "codex"
 model = ""
-profile = "profiles/michie.md"
-memory_namespace = "michie"
-skills = ["locus-handoff", "locus-approval-gate", "locus-memory", "git-worktree-isolation", "michie-briefing", "sija-tutoring", "pkl-workspace"]
+profile = "profiles/coordinator.md"
+memory_namespace = "coordinator"
+skills = ["locus-handoff", "locus-approval-gate", "locus-memory", "git-worktree-isolation", "coordinator-briefing", "sija-tutoring", "pkl-workspace"]
 mcp = ["filesystem", "github"]
 
 [[agents]]

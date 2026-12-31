@@ -4,7 +4,7 @@ Default team for LOCUS — "One workspace. Multiple minds."
 
 | id | name | role | specialty | default engine | fallback |
 |---|---|---|---|---|---|
-| `michie` | Michie | coordinator | decomposition, delegation, verification, briefings | `agy` | `codex` |
+| `coordinator` | Coordinator | coordinator | decomposition, delegation, verification, briefings | `agy` | `codex` |
 | `sweet` | Sweet | worker | software engineering | `codex` | `opencode` |
 | `suro` | Suro | worker | AI/ML, mathematics | `opencode` | `codex` |
 | `alexandra` | Alexandra | worker | deep research | `agy` | `opencode` |

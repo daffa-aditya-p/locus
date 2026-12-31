@@ -148,7 +148,7 @@ Command names only — the CLI is being built and flags are not final:
 locus init     # create ~/.locus/, default config + profiles
 locus doctor   # probe Herdr stack + engine CLIs, report what is missing
 locus agents   # roster; check each agent's engine before launching
-locus launch --approve   # start Michie (launch always needs explicit --approve)
+locus launch --approve   # start Coordinator (launch always needs explicit --approve)
 ```
 
 `locus launch` does not open a Herdr workspace; it runs the agent's

@@ -1,6 +1,6 @@
 ---
 name: sweet-code-review
-description: Code review method for Sweet — correctness, security, tests, simplicity, in that order. Use when reviewing a diff, PR, or another agent's change before Michie reports it to the user.
+description: Code review method for Sweet — correctness, security, tests, simplicity, in that order. Use when reviewing a diff, PR, or another agent's change before Coordinator reports it to the user.
 ---
 
 # Code review (Sweet)
@@ -42,5 +42,5 @@ Not checked: <what you could not verify and why>
   label it a suspicion with what would confirm it.
 - Distinguish blocking findings from nits explicitly.
 - Reviewing is not rewriting: don't silently fix the author's branch unless
-  Michie assigned the fix to you (then it's your change, in your worktree).
+  Coordinator assigned the fix to you (then it's your change, in your worktree).
 - Posting the review anywhere external (GitHub etc.) is an approval gate.

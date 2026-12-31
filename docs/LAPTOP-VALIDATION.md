@@ -63,7 +63,7 @@ agents/config — validate the one you will actually use first.
 
 - [ ] LOCUS layout (from `herdr/` — see path) installed into the app
       home; note install method actually used (copy/link/clone)
-- [ ] Layout renders: Michie pane, worker area, roster/status visible,
+- [ ] Layout renders: Coordinator pane, worker area, roster/status visible,
       no blank/broken blocks
 - [ ] Mods load without errors (`herdr-app status` clean; no `.error`
       files); `herdr-app check` result recorded for all 8 mods — run it
@@ -115,7 +115,7 @@ For each engine you intend to use (`agy` / `codex` / `opencode` / API):
 
 ## 5. Spawn a worker end-to-end
 
-- [ ] Give Michie a small real task (e.g. edit a file in a scratch repo,
+- [ ] Give the coordinator a small real task (e.g. edit a file in a scratch repo,
       run its tests)
 - [ ] Worker spawns on demand in its own pane/workspace; profile and
       namespace are the intended ones
@@ -123,7 +123,7 @@ For each engine you intend to use (`agy` / `codex` / `opencode` / API):
       snapshot); diff presented after; VERIFY checks run and recorded
 - [ ] Approval gate fires for a gated action (e.g. commit/push/external
       send) and blocks until answered
-- [ ] Summary + checks record return to Michie; task reaches DONE only
+- [ ] Summary + checks record return to the coordinator; task reaches DONE only
       after verification
 - [ ] Queue a third task while 2 workers run: it waits QUEUED, starts
       when a slot frees (max-2 cap proven, not assumed)
@@ -148,7 +148,7 @@ The headline promise. With LOCUS idle (workspace open, no tasks):
 
 ## 7. Memory persistence
 
-- [ ] Tell Michie a fact worth remembering; confirm it lands in the
+- [ ] Tell the coordinator a fact worth remembering; confirm it lands in the
       right Markdown namespace under `~/.locus/`
 - [ ] Restart LOCUS (and Herdr): fact is recalled in a new session
 - [ ] FTS5 search finds an older task/note by keyword; results are real

@@ -214,7 +214,7 @@ fn launch_enforces_worker_cap_and_status_is_live() {
     assert!(err.contains("worker"), "cap error unclear: {err}");
     let coord = locus(
         &h.0,
-        &["launch", "--agent", "michie", "--approve", "--headless", "--prompt", "koordinasi", "--timeout", "20"],
+        &["launch", "--agent", "coordinator", "--approve", "--headless", "--prompt", "koordinasi", "--timeout", "20"],
     )
     .env("PATH", &path_env)
     .output()

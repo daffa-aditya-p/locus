@@ -8,7 +8,7 @@
 
 LOCUS is a lightweight, personal AI agent harness written in Rust, built on
 [Herdr](https://herdr.dev/) as its terminal/workspace runtime. One
-coordinator agent (Michie) talks with you and delegates to named worker
+coordinator-role agent talks with you and delegates to named worker
 agents that only exist while they have work. When nothing is running,
 nothing of LOCUS should be running either.
 
@@ -34,7 +34,7 @@ Daily AI users end up juggling many terminals, sessions, and agent CLIs
 with no shared memory and no single place that shows who is doing what.
 LOCUS centralizes that into one workspace:
 
-- **One entry point.** You talk to Michie, the coordinator. Michie plans,
+- **One entry point.** You talk to the coordinator (display name configurable; `Coordinator` by default). It plans,
   delegates, tracks, and reports back. Workers are spawned per task.
 - **Named, persistent identities, ephemeral processes.** Each worker has a
   profile and memory namespace that persist on disk, but its process only
@@ -73,7 +73,7 @@ only, reimplemented small in Rust. See the audits:
                                        │ CLI / socket API
                                        │ state.json -> mods (read)
                         ┌──────────────┴──────────────────────────┐
-   You ──── chat ─────► │  Michie (coordinator)                   │
+   You ──── chat ─────► │  Coordinator (role; name configurable)                   │
                         │  locus-cli  +  locus-core               │
                         │  task queue (max 2 running)             │
                         │  approvals · checkpoints · fallback     │
@@ -122,7 +122,7 @@ Components in this repo (each owned and documented in its own path):
 
 | Name | Role | Notes |
 |---|---|---|
-| **Michie** | Coordinator | Your single entry point. Plans, delegates, tracks, reports. Default language: **Indonesian** (technical terms in English where precise). |
+| **Coordinator** (display name configurable) | Coordinator | Your single entry point. Plans, delegates, tracks, reports. Default language: **Indonesian** (technical terms in English where precise). |
 | **Sweet** | Worker | Spawned on demand; profile in `profiles/` — see path. |
 | **Suro** | Worker | Spawned on demand; profile in `profiles/` — see path. |
 | **Alexandra** | Worker | Spawned on demand; profile in `profiles/` — see path. |
@@ -238,7 +238,7 @@ instead of assuming. Configuration and state live under `~/.locus/`.
 - [`docs/research/`](docs/research/) — source audits (Herdr, Hermes
   Agent, engine CLIs, Eko workflow) with evidence and unknowns.
 
-Docs are primarily in English; Michie defaults to Indonesian in
+Docs are primarily in English; the coordinator defaults to Indonesian in
 conversation.
 
 ## License

@@ -21,8 +21,8 @@
 //! deny = []
 //!
 //! [[agents]]
-//! id = "michie"
-//! name = "Michie"
+//! id = "coordinator"
+//! name = ""              # optional display name; empty = role label
 //! role = "coordinator"
 //! specialty = "..."
 //! personality = "..."
@@ -30,7 +30,7 @@
 //! engine = "agy"
 //! fallback_engines = ["claude"]
 //! # model = "..."            # omitted when None
-//! memory_namespace = "michie"
+//! memory_namespace = "coordinator"
 //! skills = []
 //! mcp_servers = []
 //! permissions = ["read", "write"]
@@ -122,8 +122,11 @@ pub struct Config {
 }
 
 impl Config {
-    /// The default LOCUS roster: Michie (coordinator) plus workers
-    /// Sweet, Suro, Alexandra, and Dipan. All configurable via TOML.
+    /// The default LOCUS roster: one coordinator (stable id
+    /// `coordinator`, no display name until the user sets one) plus
+    /// four workers. All ids/names/roles configurable via TOML;
+    /// existing configs keep their own ids and memory namespaces
+    /// verbatim, so upgrading never orphans memory or tasks.
     pub fn default_locus() -> Config {
         Config {
             workspace_name: "locus".to_string(),
@@ -363,6 +366,16 @@ impl Config {
                 )));
             }
             seen.push(&agent.id);
+            // Display names reach terminals/state.json: bound length
+            // and forbid control characters (escape injection).
+            if agent.name.chars().count() > 64
+                || agent.name.chars().any(|c| c.is_control())
+            {
+                return Err(ConfigError::msg(format!(
+                    "agent {:?}: display name must be at most 64 chars, no control characters",
+                    agent.id
+                )));
+            }
             if agent.is_coordinator() {
                 coordinators += 1;
             }
@@ -521,16 +534,16 @@ fn kind_names(kinds: &[ActionKind]) -> Vec<String> {
 }
 
 fn default_agents() -> Vec<AgentProfile> {
-    let mut michie = AgentProfile::new("michie", "Michie", Role::Coordinator);
-    michie.specialty = "coordination, planning, delegation, verification".into();
-    michie.personality =
+    let mut coordinator = AgentProfile::new("coordinator", "", Role::Coordinator);
+    coordinator.specialty = "coordination, planning, delegation, verification".into();
+    coordinator.personality =
         "Calm coordinator. Breaks work into small verified tasks, delegates to workers, \
          checks results before reporting. Speaks Indonesian with the user."
             .into();
-    michie.language = "id".into();
-    michie.fallback_engines = vec!["claude".into()];
-    michie.skills = vec!["planning".into(), "verification".into()];
-    michie.permissions = vec![
+    coordinator.language = "id".into();
+    coordinator.fallback_engines = vec!["claude".into()];
+    coordinator.skills = vec!["planning".into(), "verification".into()];
+    coordinator.permissions = vec![
         "read".into(),
         "write".into(),
         "delegate".into(),
@@ -549,7 +562,7 @@ fn default_agents() -> Vec<AgentProfile> {
     };
 
     vec![
-        michie,
+        coordinator,
         worker(
             "sweet",
             "Sweet",
@@ -711,10 +724,6 @@ fn agent_from_table(
     if id.trim().is_empty() {
         return Err(ConfigError::msg("agent id must not be empty"));
     }
-    let name = match t.get("name") {
-        Some(node) => as_string(node, "agents.name")?,
-        None => id.clone(),
-    };
     let role = match t.get("role") {
         Some(node) => {
             let s = as_string(node, "agents.role")?;
@@ -726,6 +735,16 @@ fn agent_from_table(
             })?
         }
         None => Role::Worker,
+    };
+    // `display_name` is the explicit spelling; `name` is the legacy
+    // key. Absent name: coordinator shows its role label (empty),
+    // a worker falls back to its stable id.
+    let name = match t.get("display_name").or_else(|| t.get("name")) {
+        Some(node) => as_string(node, "agents.name")?,
+        None => match role {
+            Role::Coordinator => String::new(),
+            Role::Worker => id.clone(),
+        },
     };
 
     let mut a = AgentProfile::new(id, name, role);
@@ -787,16 +806,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_michie_plus_four_workers() {
+    fn defaults_are_coordinator_plus_four_workers() {
         let cfg = Config::default_locus();
         assert_eq!(cfg.workspace_name, "locus");
         assert_eq!(cfg.max_concurrent_workers, 2);
         assert_eq!(cfg.memory.core_tokens, 2048);
         assert_eq!(cfg.memory.retrieved_tokens, 4096);
         let ids: Vec<&str> = cfg.agents.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, vec!["michie", "sweet", "suro", "alexandra", "dipan"]);
+        assert_eq!(ids, vec!["coordinator", "sweet", "suro", "alexandra", "dipan"]);
         let michie = cfg.coordinator().unwrap();
-        assert_eq!(michie.name, "Michie");
+        assert_eq!(michie.name, "");
+        assert_eq!(michie.display_label(), "Coordinator");
+        assert_eq!(michie.memory_namespace, "coordinator");
         assert_eq!(michie.language, "id");
         assert_eq!(cfg.workers().len(), 4);
         assert!(cfg.workers().iter().all(|w| !w.specialty.is_empty()));
@@ -934,6 +955,36 @@ mod tests {
         assert_eq!(cfg.memory.core_tokens, 222);
         assert!(Config::from_toml_str("[approval]\nrequire_for_yolo = true\n").is_err());
         assert!(Config::from_toml_str("[approval]\nrequire_for_push = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn legacy_roster_migrates_without_losing_identity() {
+        // Pre-existing install: personal coordinator id/name/namespace.
+        // Loading must preserve all three verbatim (memory/tasks key
+        // off them); only the label gains the role suffix.
+        let cfg = Config::from_toml_str(
+            "[[agents]]\nid = \"michie\"\nname = \"Michie\"\nrole = \"coordinator\"\n\
+             memory_namespace = \"michie\"\npermissions = [\"approve\"]\n\
+             [[agents]]\nid = \"sweet\"\ndisplay_name = \"Gula\"\n",
+        )
+        .unwrap();
+        let c = cfg.coordinator().unwrap();
+        assert_eq!((c.id.as_str(), c.memory_namespace.as_str()), ("michie", "michie"));
+        assert_eq!(c.display_label(), "Michie \u{2014} Coordinator");
+        assert_eq!(cfg.agent("sweet").unwrap().display_label(), "Gula");
+        // Round-trip (what a rename rewrite emits) keeps identity.
+        let mut cfg2 = cfg.clone();
+        cfg2.agents[0].rename("Lain");
+        let back = Config::from_toml_str(&cfg2.to_toml_string()).unwrap();
+        let c2 = back.coordinator().unwrap();
+        assert_eq!((c2.id.as_str(), c2.memory_namespace.as_str()), ("michie", "michie"));
+        assert_eq!(c2.permissions, vec!["approve"]);
+        assert_eq!(c2.display_label(), "Lain \u{2014} Coordinator");
+        // Escape-bearing / overlong display names are refused.
+        assert!(Config::from_toml_str(
+            "[[agents]]\nid = \"a\"\nname = \"x\\u001b[31m\"\n"
+        )
+        .is_err());
     }
 
     #[test]

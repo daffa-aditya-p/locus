@@ -30,14 +30,14 @@ user's personal projects and not to LOCUS. Default posture: contained.
   policy, if stricter, wins over user authorization; ask which applies if
   unknown.
 - Prefer local tools for PKL tasks. If an engine would send code/prompts to a
-  cloud model, surface that to Michie before starting; the user decides.
+  cloud model, surface that to Coordinator before starting; the user decides.
 - Credentials for company systems are never stored in LOCUS config, memory,
   or checkpoints; reference them by where the user keeps them.
 
 ## Working rules
 
 - Follow company rules on tools, AI use, and confidentiality first; if a task
-  seems to conflict with them, stop and escalate to Michie/user.
+  seems to conflict with them, stop and escalate to Coordinator/user.
 - Briefings and reports mention PKL only as dates and generic titles
   ("laporan PKL", "presentasi PKL"), never internal details.
 - At internship end: hand back or delete company material as the company

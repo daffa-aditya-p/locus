@@ -85,13 +85,14 @@ impl MessageBus {
         }
     }
 
-    /// Bus wired from config: coordinator id (falls back to `"michie"` if
-    /// the roster has none) and `max_messages_per_task`.
+    /// Bus wired from config: the coordinator-role agent's stable id
+    /// (falls back to the neutral `"coordinator"` address, which no
+    /// worker owns, if the roster has none) and the per-task cap.
     pub fn from_config(config: &crate::config::Config) -> Self {
         let coordinator = config
             .coordinator()
             .map(|c| c.id.clone())
-            .unwrap_or_else(|| "michie".to_string());
+            .unwrap_or_else(|| "coordinator".to_string());
         MessageBus::new(coordinator, config.max_messages_per_task)
     }
 
@@ -133,7 +134,8 @@ impl MessageBus {
     ) -> Result<Message, MessageError> {
         // Addresses are stored trimmed: " sweet " must reach sweet's
         // inbox and " michie " must not dodge coordinator visibility
-        // accounting by being a different string.
+        // accounting by being a different string. (Example id in the
+        // original note was a legacy roster id; rule is id-generic.)
         let from = from.into().trim().to_string();
         let to = to.into().trim().to_string();
         let body = body.into();
@@ -280,7 +282,7 @@ mod tests {
     fn from_config_wires_coordinator_and_cap() {
         let cfg = crate::config::Config::default_locus();
         let bus = MessageBus::from_config(&cfg);
-        assert_eq!(bus.coordinator_id(), "michie");
+        assert_eq!(bus.coordinator_id(), "coordinator");
         assert_eq!(bus.max_messages_per_task(), 100);
     }
 }

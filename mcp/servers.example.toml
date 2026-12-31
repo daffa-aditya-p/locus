@@ -49,7 +49,7 @@ scope = "public-web"
 # Must match profiles/*.md `mcp:` frontmatter and config [[agents]] `mcp`.
 # An agent can only spawn servers listed here; widening is an approval gate.
 [allowlists]
-michie = ["filesystem", "github"]
+coordinator = ["filesystem", "github"]
 sweet = ["filesystem", "github", "fetch"]
 suro = ["filesystem", "fetch"]
 alexandra = ["fetch", "filesystem"]

@@ -42,7 +42,7 @@ verification still open** (see [`LIMITATIONS.md`](LIMITATIONS.md),
 - [ ] `herdr/` — layout + mods for the app stack (roster, queue,
       blocked/approval badges, honest metrics), TUI assets if pursued
       (see path)
-- [ ] `profiles/` — Michie (Indonesian default) + Sweet / Suro /
+- [ ] `profiles/` — Coordinator (Indonesian default) + Sweet / Suro /
       Alexandra / Dipan worker profiles (see path)
 - [ ] `skills/` — starter on-demand skills with progressive disclosure
       (see path)
@@ -55,7 +55,7 @@ verification still open** (see [`LIMITATIONS.md`](LIMITATIONS.md),
 ## 3. Integration
 
 - [ ] End-to-end on a dev machine: `locus init` → `doctor` → `launch`
-      → Michie delegates → worker runs → checkpoint/verify → DONE
+      → Coordinator delegates → worker runs → checkpoint/verify → DONE
 - [x] `state.json` flow proven against the real Herdr mod API headless
       (real `herdr.d.ts`; 8/8 mods `herdr-app check`, layout applies;
       visual rendering still laptop-only — herdr-wave2.md)

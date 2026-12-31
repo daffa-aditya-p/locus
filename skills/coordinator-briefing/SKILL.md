@@ -1,9 +1,9 @@
 ---
-name: michie-briefing
-description: Daily briefing and deadline tracking for Michie. Use for morning briefings, status summaries, deadline checks, and collecting pending user decisions into one inbox.
+name: coordinator-briefing
+description: Daily briefing and deadline tracking for the coordinator role. Use for morning briefings, status summaries, deadline checks, and collecting pending user decisions into one inbox.
 ---
 
-# Briefing (Michie)
+# Briefing (coordinator role)
 
 One short message that tells the user: what needs them, what's moving, what's
 due. Default language Bahasa Indonesia.

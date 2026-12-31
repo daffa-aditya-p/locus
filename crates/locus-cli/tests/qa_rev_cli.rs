@@ -329,7 +329,7 @@ fn rev03_in_progress_tasks_block_third_launch() {
         &bin_dir,
         &record,
         "0",
-        &["launch", "--agent", "michie", "--approve", "--headless", "--prompt", "x"],
+        &["launch", "--agent", "coordinator", "--approve", "--headless", "--prompt", "x"],
     )
     .output()
     .unwrap();
@@ -410,7 +410,7 @@ fn rev03_live_launch_blocks_task_start_without_double_count() {
         &bin_dir,
         &record,
         "0",
-        &["launch", "--agent", "michie", "--approve", "--headless", "--prompt", "x"],
+        &["launch", "--agent", "coordinator", "--approve", "--headless", "--prompt", "x"],
     )
     .output()
     .unwrap();

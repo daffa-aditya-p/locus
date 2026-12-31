@@ -134,7 +134,7 @@ fn launch_requires_approve_and_spawns_nothing_without_it() {
     std::fs::create_dir_all(&work).unwrap();
     let work_s = work.to_str().unwrap().to_string();
 
-    for agent in ["sweet", "michie"] {
+    for agent in ["sweet", "coordinator"] {
         let out = launch_with_fake(
             &h.0,
             &bin_dir,

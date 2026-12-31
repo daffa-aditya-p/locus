@@ -6,7 +6,7 @@
 // "unavailable" — never 0, idle, or empty-but-healthy. State older than
 // 120 s is labelled STALE with its timestamp. No invented metrics.
 // Views switch the layout's center stack (layout.select); there is no
-// layout binding for a named "Michie" terminal, so Terminal shows the
+// layout binding for a named "Coordinator" terminal, so Terminal shows the
 // active tab. PR / Issues / Settings have no mod yet: muted placeholders,
 // clicking does nothing rather than faking a panel.
 import { View, div } from "gpui-kit";

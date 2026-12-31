@@ -9,8 +9,10 @@ use std::str::FromStr;
 
 /// Whether an agent coordinates the others or does delegated work.
 ///
-/// Exactly one coordinator is expected in a LOCUS workspace (Michie by
-/// default). The coordinator is exempt from the concurrent-worker cap.
+/// Exactly one coordinator is expected in a LOCUS workspace. The
+/// coordinator is a role, not a permanent personal name: identity is
+/// the stable agent id, the display name is configurable (possibly
+/// empty), and the coordinator is exempt from the worker cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     Coordinator,
@@ -38,6 +40,14 @@ impl Role {
     pub fn is_coordinator(&self) -> bool {
         matches!(self, Role::Coordinator)
     }
+
+    /// Human-facing role label, derived from the role alone.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Role::Coordinator => "Coordinator",
+            Role::Worker => "Worker",
+        }
+    }
 }
 
 impl fmt::Display for Role {
@@ -60,9 +70,13 @@ impl FromStr for Role {
 /// override fields, or load from TOML via [`crate::Config`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentProfile {
-    /// Stable machine id, e.g. `"michie"`. Used as assignee/message address.
+    /// Stable machine id, e.g. `"coordinator"`. Used as assignee,
+    /// message address, and memory-identity anchor. Never derived
+    /// from (and never changed by) the display name.
     pub id: String,
-    /// Display name, e.g. `"Michie"`.
+    /// Configurable display name; empty means unset. Purely
+    /// presentational: routing, tasks, permissions, sessions, and
+    /// memory key off `id`/`role`/`memory_namespace`, never this.
     pub name: String,
     pub role: Role,
     /// What this agent is for, e.g. `"frontend, UI, design"`.
@@ -120,6 +134,36 @@ impl AgentProfile {
         self.role.is_coordinator()
     }
 
+    /// Label for UI surfaces. Coordinator: `"Coordinator"` when no
+    /// display name is set, else `"<name> — Coordinator"`. Worker:
+    /// the display name, or the stable id when unset.
+    pub fn display_label(&self) -> String {
+        let name = self.name.trim();
+        match self.role {
+            Role::Coordinator => {
+                if name.is_empty() || name.eq_ignore_ascii_case("coordinator") {
+                    "Coordinator".to_string()
+                } else {
+                    format!("{name} \u{2014} Coordinator")
+                }
+            }
+            Role::Worker => {
+                if name.is_empty() {
+                    self.id.clone()
+                } else {
+                    name.to_string()
+                }
+            }
+        }
+    }
+
+    /// Change only the display name (trimmed; empty clears it).
+    /// Id, role, memory namespace, personality, and permissions are
+    /// untouched, so memory/tasks/sessions survive a rename.
+    pub fn rename(&mut self, display_name: &str) {
+        self.name = display_name.trim().to_string();
+    }
+
     /// Engine chain to try in order: primary first, then fallbacks,
     /// de-duplicated, empties dropped.
     pub fn engine_chain(&self) -> Vec<&str> {
@@ -150,6 +194,27 @@ mod tests {
         assert_eq!(Role::parse("boss"), None);
         assert_eq!(Role::Coordinator.to_string(), "coordinator");
         assert!(!"worker".parse::<Role>().unwrap().is_coordinator());
+    }
+
+    #[test]
+    fn display_label_is_role_derived_and_rename_keeps_identity() {
+        let mut c = AgentProfile::new("coordinator", "", Role::Coordinator);
+        assert_eq!(c.display_label(), "Coordinator");
+        c.memory_namespace = "legacy-ns".into();
+        c.permissions = vec!["approve".into()];
+        c.rename("  Nama Baru  ");
+        assert_eq!(c.display_label(), "Nama Baru \u{2014} Coordinator");
+        assert_eq!(c.id, "coordinator");
+        assert_eq!(c.memory_namespace, "legacy-ns");
+        assert_eq!(c.permissions, vec!["approve"]);
+        c.rename("");
+        assert_eq!(c.display_label(), "Coordinator");
+        let mut w = AgentProfile::new("sweet", "Sweet", Role::Worker);
+        w.rename("Gula");
+        assert_eq!(w.display_label(), "Gula");
+        assert_eq!((w.id.as_str(), w.memory_namespace.as_str()), ("sweet", "sweet"));
+        w.rename("");
+        assert_eq!(w.display_label(), "sweet");
     }
 
     #[test]

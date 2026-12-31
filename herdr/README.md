@@ -49,7 +49,7 @@ and a palette entry). Those four live in the layout's center stack
 (top bar runs `layout.select`) and can also open as dialogs via
 `mod.open`. PR / Issues / Settings in the top bar are muted
 placeholders with no click handler, by design. There is **no layout
-binding to a named "Michie" terminal**: the Terminal center block is
+binding to a named "Coordinator" terminal**: the Terminal center block is
 `{ "tab": "active" }`; a specific terminal needs its runtime core
 address, which is not layout config.
 

@@ -1,11 +1,11 @@
 ---
 name: locus-handoff
-description: Checkpoint and handoff format for LOCUS agents. Use when finishing a subtask, hitting a blocker, pausing work, or passing work to another agent or back to Michie.
+description: Checkpoint and handoff format for LOCUS agents. Use when finishing a subtask, hitting a blocker, pausing work, or passing work to another agent or back to Coordinator.
 ---
 
 # LOCUS handoff
 
-Every checkpoint, blocker report, and handoff uses this exact shape so Michie
+Every checkpoint, blocker report, and handoff uses this exact shape so Coordinator
 can verify and relay without re-asking. Keep it short; link files instead of
 pasting them.
 
@@ -18,7 +18,7 @@ Objective: <one line, as assigned>
 Done: <what actually changed or was produced, with file paths>
 Evidence: <commands run + results, tests pass/fail counts, sources cited>
 Not done / limits: <what is unverified, skipped, or out of scope>
-Risks: <anything Michie or the user should know before relying on this>
+Risks: <anything Coordinator or the user should know before relying on this>
 Next: <the single next step and who owns it>
 Needs decision: <approval or question for the user, with options, or "none">
 ```
@@ -34,8 +34,8 @@ Needs decision: <approval or question for the user, with options, or "none">
   error or missing input, and 2–3 options with your recommendation.
 - `Needs decision` items are approval gates (see `locus-approval-gate`):
   state the exact action, target, and consequence. Do not proceed while waiting.
-- Handoff to another worker goes through Michie unless Michie already approved
-  direct exchange; either way the checkpoint is visible to Michie.
+- Handoff to another worker goes through Coordinator unless Coordinator already approved
+  direct exchange; either way the checkpoint is visible to Coordinator.
 - Never include secrets, tokens, credentials, or PKL company data in a
   checkpoint. Reference where they live (env var name, vault, PKL workspace)
   instead.

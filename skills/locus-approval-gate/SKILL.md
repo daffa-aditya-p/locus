@@ -18,7 +18,7 @@ covers only the action just proposed, not the next one.
 - **Destructive**: deleting files/branches/data, `reset --hard`, history
   rewrite, overwriting uncommitted work, dropping databases or memory.
 - **Outside scope**: editing paths, repos, or systems not in the assignment;
-  expanding a task's goal beyond what Michie assigned.
+  expanding a task's goal beyond what Coordinator assigned.
 - **Sensitive transmission**: sending user data, code, or PKL/company material
   to any external service, API, website, or person — including pasting into a
   search box or another AI tool. Approval must name the data and destination.
@@ -31,7 +31,7 @@ covers only the action just proposed, not the next one.
 
 ## How to request
 
-Route through Michie, who batches decisions into the user's inbox. State:
+Route through Coordinator, who batches decisions into the user's inbox. State:
 
 1. Exact action and target (command, repo/branch, file, service, amount).
 2. Why it is needed and what happens if we don't do it.

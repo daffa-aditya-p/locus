@@ -1,8 +1,8 @@
 //! locus-core — the deterministic heart of LOCUS, a lightweight personal
 //! AI agent harness.
 //!
-//! LOCUS has one coordinator (Michie by default) and a small roster of
-//! workers (Sweet, Suro, Alexandra, Dipan), all configurable. Agents are
+//! LOCUS has one coordinator-role agent (display name configurable,
+//! empty by default) and a small roster of workers, all configurable. Agents are
 //! on-demand: dormant agents have no process and cost nothing, at most
 //! `max_concurrent_workers` (default 2, coordinator exempt) run at once,
 //! and sensitive actions require user approval by deterministic policy,
@@ -20,7 +20,7 @@
 //! use locus_core::{Config, Task, TaskQueue, Checkpoint, LifecycleState};
 //!
 //! let config = Config::default_locus();
-//! assert_eq!(config.coordinator().unwrap().id, "michie");
+//! assert_eq!(config.coordinator().unwrap().id, "coordinator");
 //!
 //! let mut queue = TaskQueue::from_config(&config);
 //! queue.insert(Task::new("t1", "Build the login page").with_assignee("sweet")).unwrap();

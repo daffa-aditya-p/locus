@@ -30,12 +30,12 @@ when neither is — never assume shared state between them.
 
 | Component | Path | Responsibility |
 |---|---|---|
-| Core | `crates/locus-core/` | Coordinator (Michie) logic, task model + lifecycle, queue/concurrency, approval gates, checkpoint/fallback policy, Herdr adapter boundary. See path for implementation. |
+| Core | `crates/locus-core/` | Coordinator-role logic, task model + lifecycle, queue/concurrency, approval gates, checkpoint/fallback policy, Herdr adapter boundary. See path for implementation. |
 | Memory | `crates/locus-memory/` | Markdown source of truth + SQLite FTS5 index, namespaces, budgets, bounded retrieval, backup/restore support. See path. |
 | Engine | `crates/locus-engine/` | Adapters for `agy` / `codex` / `opencode` / direct API: capability probing, interactive PTY passthrough, headless runs, status/metrics only as reported. See path. |
 | CLI | `crates/locus-cli/` | The `locus` binary: `init`, `doctor`, `launch`, and day-to-day commands (surface under construction; flags not final). See path. |
 | Herdr assets | `herdr/` | Layout JSON + mods (app stack) and/or TUI config/plugin assets shipped by LOCUS. See path. Mod API surface is **unverified** — the generated `herdr.d.ts` from a real install is the authority. |
-| Profiles | `profiles/` | Michie + Sweet/Suro/Alexandra/Dipan profile definitions (role, engine preference, memory namespace, permissions). See path. |
+| Profiles | `profiles/` | Coordinator + Sweet/Suro/Alexandra/Dipan profile definitions (role, engine preference, memory namespace, permissions). See path. |
 | Skills | `skills/` | On-demand `SKILL.md` knowledge, progressive disclosure. See path. |
 | MCP | `mcp/` | MCP server definitions, spawned on demand, allowlisted per profile/task. See path. |
 
@@ -80,7 +80,7 @@ Rules:
   terminal status **and** verified effect (diff/files/tests as
   applicable) before a task may become DONE.
 - **BLOCKED is a first-class state**, surfaced to the user (Herdr status
-  `blocked`), not a silent hang. Approval prompts route back to Michie /
+  `blocked`), not a silent hang. Approval prompts route back to Coordinator /
   the user, never auto-answered.
 - Terminal states (DONE / FAILED / CANCELLED) keep their record: task id,
   attempt history, engine + probed version, checkpoint refs, checks run
@@ -96,10 +96,10 @@ Rules:
 - Additional tasks wait in QUEUED. Queue order policy (FIFO vs priority)
   is a core-crate decision — see `crates/locus-core/`; whatever it is, it
   must be visible in the UI/state, not hidden.
-- The coordinator (Michie) does not count as a worker slot, but Michie is
+- The coordinator does not count as a worker slot, but it is
   also not a dormant daemon: see zero-dormant below.
 - One worker process per running task. Workers get fresh context: goal +
-  explicit context from Michie, profile, relevant memory slice, loaded
+  explicit context from Coordinator, profile, relevant memory slice, loaded
   skills. Only a summary + checks record returns to the coordinator.
 
 ## Fallback and checkpoints — no duplicate side effects
@@ -142,10 +142,10 @@ Namespaces (isolation boundaries, not just folders):
 
 | Namespace | Contents | Who reads it |
 |---|---|---|
-| `user` | Profile/preferences about the user | Michie; workers only as an explicit slice |
-| `project/<name>` | Per-project notes, decisions, state | Michie + workers assigned to that project |
-| `agent/<name>` | Per-agent notes (Michie, Sweet, …) | That agent (+ Michie for coordination) |
-| `task/<id>` | Task record, attempts, checks, summary | Michie; the assigned worker |
+| `user` | Profile/preferences about the user | Coordinator; workers only as an explicit slice |
+| `project/<name>` | Per-project notes, decisions, state | Coordinator + workers assigned to that project |
+| `agent/<name>` | Per-agent notes (Coordinator, Sweet, …) | That agent (+ Coordinator for coordination) |
+| `task/<id>` | Task record, attempts, checks, summary | Coordinator; the assigned worker |
 | `company` (PKL) | Internship/company data | **Isolated.** Never mixed into personal namespaces, never sent to an engine/provider without explicit approval. See [`SECURITY.md`](SECURITY.md). |
 
 Budgets and bounds (design targets; exact numbers follow
@@ -161,7 +161,7 @@ Budgets and bounds (design targets; exact numbers follow
   top-k cap, per-result and total character caps, namespace filter
   mandatory. No unbounded context stuffing, no embedding service by
   default, no external memory provider.
-- Memory writes from workers are proposals into their namespace; Michie
+- Memory writes from workers are proposals into their namespace; Coordinator
   (or the user, for sensitive namespaces) approves promotion into
   `user`/`project` curated files. Write-approval staging is the model.
 

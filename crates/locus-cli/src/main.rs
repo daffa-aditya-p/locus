@@ -1595,7 +1595,8 @@ fn render_state(
         let status = if current.is_some() { "working" } else { "idle" };
         out.push_str("\n    {");
         out.push_str(&format!("\"id\": {}, ", json_str(&a.id)));
-        out.push_str(&format!("\"name\": {}, ", json_str(&a.name)));
+        out.push_str(&format!("\"name\": {}, ", json_str(&a.display_label())));
+        out.push_str(&format!("\"display_name\": {}, ", json_str(&a.name)));
         out.push_str(&format!("\"role\": {}, ", json_str(a.role.as_str())));
         out.push_str(&format!("\"status\": {}, ", json_str(status)));
         out.push_str(&format!("\"engine\": {}", json_str(&a.engine)));
@@ -2008,7 +2009,7 @@ fn cmd_init(home: &Path, args: &Args) -> CliResult<()> {
             cfg.to_toml_string()
         );
         atomic_write(&config_path, &text)?;
-        println!("config.toml: written (default roster: Michie + Sweet/Suro/Alexandra/Dipan)");
+        println!("config.toml: written (default roster: Coordinator + 4 workers; set a display name with `locus agents rename coordinator <name>`)");
     }
     let (cfg, _) = load_config(home)?;
     let db_path = home.join("memory.db");
@@ -2233,11 +2234,36 @@ fn cmd_doctor(home: &Path, args: &Args) -> CliResult<()> {
 
 fn cmd_agents(home: &Path, args: &Args) -> CliResult<()> {
     if args.help() {
-        println!("usage: locus agents\n\nList the roster from config. Status is dormant (no daemon) unless a\nfresh state.json says otherwise; the source is printed.");
+        println!("usage: locus agents [rename <agent-id> [display name...]]\n\nList the roster from config. Status is dormant (no daemon) unless a\nfresh state.json says otherwise; the source is printed.\n\nrename changes ONLY the display name in config.toml (no name = clear).\nThe stable id, role, memory namespace, personality, and permissions\nare untouched, so memory, tasks, and sessions survive. Requires an\nexisting config.toml (run `locus init` first); the file is rewritten\nin canonical form, so comments/unknown keys are dropped.");
+        return Ok(());
+    }
+    if args.positionals.first().map(|s| s.as_str()) == Some("rename") {
+        let id = args.positionals.get(1).ok_or_else(|| {
+            CliError::usage("agents rename requires <agent-id> [display name...]")
+        })?;
+        let display_name = args.positionals[2..].join(" ");
+        if !home.join("config.toml").exists() {
+            return Err(CliError::runtime(
+                "no config.toml to update — run `locus init` first",
+            ));
+        }
+        let (mut cfg, _) = load_config(home)?;
+        let agent = cfg
+            .agents
+            .iter_mut()
+            .find(|a| &a.id == id)
+            .ok_or_else(|| CliError::usage(format!("unknown agent id {id:?}")))?;
+        agent.rename(&display_name);
+        let label = agent.display_label();
+        cfg.validate()
+            .map_err(|e| CliError::usage(format!("invalid display name: {e}")))?;
+        atomic_write(&home.join("config.toml"), &cfg.to_toml_string())?;
+        let _ = write_state(home, &cfg);
+        println!("{id}: display label is now {label:?} (id/role/memory unchanged)");
         return Ok(());
     }
     if !args.positionals.is_empty() {
-        return Err(CliError::usage("agents takes no arguments"));
+        return Err(CliError::usage("agents takes no arguments except `rename`"));
     }
     let (cfg, source) = load_config(home)?;
     let state = read_state(home).filter(|(_, age)| *age <= STATE_FRESH_SECS);
@@ -2269,9 +2295,9 @@ fn cmd_agents(home: &Path, args: &Args) -> CliResult<()> {
             a.fallback_engines.join(",")
         };
         println!(
-            "{:<10} {:<12} role={:<11} engine={:<9} fallback={:<14} status={}",
+            "{:<14} {:<28} role={:<11} engine={:<9} fallback={:<14} status={}",
             clean(&a.id),
-            clean(&a.name),
+            clean(&a.display_label()),
             a.role.as_str(),
             clean(&a.engine),
             clean(&fallback),
@@ -4158,7 +4184,7 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         .join("; ");
     let print_summary = |verdict: &str| {
         println!("launch approval summary:");
-        println!("  agent:   {} ({}, role={})", clean(&agent.name), agent.id, agent.role.as_str());
+        println!("  agent:   {} ({}, role={})", clean(&agent.display_label()), agent.id, agent.role.as_str());
         println!("  engines: {chain_label}");
         println!("  cwd:     {}", cwd.display());
         if let Some(plan) = &isolation {
@@ -4288,7 +4314,7 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         .map_err(|e| CliError::runtime(format!("approval grant rejected: {e:?}")))?;
     println!(
         "launching {} ({}) via chain: {} (cwd {}, sandbox {})",
-        clean(&agent.name),
+        clean(&agent.display_label()),
         agent.id,
         chain_label,
         cwd.display(),
@@ -4523,7 +4549,7 @@ usage: locus [--home DIR] <command> [args]
 commands:
   init [--home DIR]     create home, config, memory.db, state.json
   doctor                probe config/memory/engines/Herdr/age/gh
-  agents                roster with role/engine/fallback/status
+  agents [rename ID [NAME...]]  roster; rename sets/clears display name only
   status [--oneline]    worker/task/inbox status
   task add|list|start|done|cancel
   verify <task-id> --claim S [--files a,b] [--test-cmd CMD --approve]
@@ -4583,6 +4609,7 @@ fn run(argv: &[String]) -> CliResult<()> {
             Some("add" | "restore" | "consolidate")
         ),
         "state" => true,
+        "agents" => tail.first().map(|s| s.as_str()) == Some("rename"),
         _ => false,
     };
     let _home_lock = if mutating && !tail.iter().any(|a| a == "--help" || a == "-h") {
@@ -5048,7 +5075,8 @@ mod tests {
             json.get("updated_at").unwrap().as_str(),
             Some("2023-11-14T22:13:20+00:00")
         );
-        assert_eq!(json.get("selected_agent_id").unwrap().as_str(), Some("michie"));
+        assert_eq!(json.get("selected_agent_id").unwrap().as_str(), Some("coordinator"));
+        assert_eq!(json.get("agents").unwrap().as_arr().unwrap()[0].get("name").unwrap().as_str(), Some("Coordinator"));
         let agents = json.get("agents").unwrap().as_arr().unwrap();
         assert_eq!(agents.len(), 5);
         assert_eq!(agents[0].get("status").unwrap().as_str(), Some("idle"));
@@ -5074,10 +5102,10 @@ mod tests {
         assert_eq!(cfg.memory.core_tokens, 2048);
         assert_eq!(cfg.memory.retrieved_tokens, 4096);
         assert_eq!(cfg.agents.len(), 5);
-        assert_eq!(cfg.coordinator().unwrap().id, "michie");
+        assert_eq!(cfg.coordinator().unwrap().id, "coordinator");
         assert_eq!(cfg.agent("sweet").unwrap().fallback_engines, vec!["opencode"]);
         assert_eq!(
-            cfg.agent("michie").unwrap().mcp_servers,
+            cfg.agent("coordinator").unwrap().mcp_servers,
             vec!["filesystem", "github"]
         );
         // Every require_for_* = true gate is present (10 sensitive kinds).

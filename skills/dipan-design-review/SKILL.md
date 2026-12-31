@@ -37,7 +37,7 @@ to implement without guessing.
 
 ## Rules
 
-- Review against the brief and audience Michie gave; flag brief problems
+- Review against the brief and audience Coordinator gave; flag brief problems
   separately from execution problems.
 - Offer at most the agreed number of options, with trade-offs; recommend one.
 - Publishing designs, buying assets, or using PKL company branding outside

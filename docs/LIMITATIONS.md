@@ -17,7 +17,7 @@ list only with recorded evidence (see
   VM, `herdr-app shot` unimplemented on this platform), `herdr-app do`
   without a window in real use, helper report-back timing, draft-wait,
   reboot/crash restore, multi-machine SSH. No named-terminal layout
-  binding exists upstream (center is `{"tab":"active"}`), so "Michie
+  binding exists upstream (center is `{"tab":"active"}`), so "Coordinator
   always in center" is not enforceable by layout alone. Windows app
   home location remains unknown.
 - **Herdr-core API is preview (protocol generation 1, version 0.x).**

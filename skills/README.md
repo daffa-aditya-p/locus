@@ -12,7 +12,7 @@ Shared (all agents):
 
 | skill | purpose |
 |---|---|
-| `locus-handoff` | checkpoint/handoff format between agents and Michie |
+| `locus-handoff` | checkpoint/handoff format between agents and Coordinator |
 | `locus-approval-gate` | actions that always need explicit user approval |
 | `locus-memory` | namespaces, provenance, recall budgets, never-store list |
 | `git-worktree-isolation` | parallel code work without collisions |
@@ -21,13 +21,13 @@ Specialist:
 
 | skill | agent(s) | purpose |
 |---|---|---|
-| `michie-briefing` | Michie | daily briefing, deadlines, decision inbox |
+| `coordinator-briefing` | Coordinator | daily briefing, deadlines, decision inbox |
 | `sweet-code-review` | Sweet | review method and verdict format |
 | `suro-ml-experiments` | Suro | experiment design, data hygiene, honest metrics |
 | `alexandra-deep-research` | Alexandra | primary sources, cross-checking, confidence labels |
 | `dipan-design-review` | Dipan | hierarchy, accessibility, implementable specs |
-| `sija-tutoring` | Michie, Suro, Alexandra | SIJA subject tutoring in Indonesian |
-| `pkl-workspace` | Michie, Sweet (+ all by reference) | PKL/company data containment |
+| `sija-tutoring` | Coordinator, Suro, Alexandra | SIJA subject tutoring in Indonesian |
+| `pkl-workspace` | Coordinator, Sweet (+ all by reference) | PKL/company data containment |
 
 Agent-to-skill assignment lives in each profile's `skills:` frontmatter and
 mirrored in `config/locus.example.toml`. Keep the three in sync when editing.
@@ -38,7 +38,7 @@ Skills cost nothing while idle:
 
 - At startup an agent sees only skill **names and descriptions** (the
   frontmatter), enough to know what exists — not the bodies.
-- A skill body is loaded only when the task invokes it: Michie assigns it,
+- A skill body is loaded only when the task invokes it: Coordinator assigns it,
   the agent matches the description to the current task, or the user names it.
 - `references/` files load one level deeper, only when the body refers to
   them for the case at hand.
