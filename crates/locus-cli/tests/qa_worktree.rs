@@ -1022,3 +1022,441 @@ fn snapshot_old_manifest_without_mode_still_loads() {
     assert!(status.contains("dirty=0"), "manifest lama: {status}");
     ok(&home, &["worktree", "remove", "--task", "t-1"]);
 }
+
+// ------------------------------------------------------------ crash journal
+// Tanam journal + state parsial seolah crash di tengah operasi,
+// lalu perintah worktree berikutnya wajib memulihkan ke state
+// konsisten atau menolak presisi dengan journal dipertahankan.
+
+fn journal_file(home: &Path) -> PathBuf {
+    home.join("worktrees.journal.toml")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plant_journal(
+    home: &Path,
+    op: &str,
+    phase: &str,
+    task: &str,
+    kind: &str,
+    source: &Path,
+    path: &Path,
+    branch: &str,
+    base: &str,
+    extra: &str,
+) {
+    let text = format!(
+        "version = 1\nop = \"{op}\"\nphase = \"{phase}\"\ntask = \"{task}\"\nkind = \"{kind}\"\nsource = \"{}\"\npath = \"{}\"\nbranch = \"{branch}\"\nbase = \"{base}\"\nsubdir = \"\"\ncreated_at = \"2026-12-31T00:00:00Z\"\nsource_head = \"\"\nresult = \"\"\nforce = false\n{extra}",
+        source.display(),
+        path.display()
+    );
+    std::fs::write(journal_file(home), text).unwrap();
+}
+
+fn file_mode_of(path: &Path) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| (m.permissions().mode() & 0o7777) as i64)
+            .unwrap_or(-1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        -1
+    }
+}
+
+fn branch_exists(repo: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn journal_create_git_prepared_rolls_back() {
+    // Crash setelah `git worktree add`, sebelum record tersimpan.
+    let h = TempHome::new("journal-create-git");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let repo = make_repo(&h.0);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let dest = home.join("worktrees/t-9");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "locus/t-9",
+            dest.to_str().unwrap(),
+            &base,
+        ],
+    );
+    plant_journal(
+        &home,
+        "create",
+        "prepared",
+        "t-9",
+        "git",
+        &repo,
+        &dest,
+        "locus/t-9",
+        &base,
+        "",
+    );
+    let out = ok(&home, &["worktree", "list"]);
+    assert!(out.contains("rolled back"), "{out}");
+    assert!(!dest.exists(), "worktree parsial tidak dibersihkan");
+    assert!(
+        !branch_exists(&repo, "locus/t-9"),
+        "branch create tidak dihapus"
+    );
+    assert!(!journal_file(&home).exists());
+    // Create ulang untuk task yang sama sekarang bisa.
+    create_ok(&home, "t-9", &repo);
+    assert!(
+        !journal_file(&home).exists(),
+        "operasi normal meninggalkan journal"
+    );
+}
+
+#[test]
+fn journal_create_snapshot_prepared_rolls_back() {
+    // Crash di tengah copy snapshot: dest parsial + manifest, tanpa record.
+    let h = TempHome::new("journal-create-snap");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::write(src.join("a.txt"), "asli\n").unwrap();
+    let dest = home.join("snapshots/t-9");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("a.txt"), "par").unwrap();
+    std::fs::write(home.join("snapshots/t-9.orig.toml"), "version = 2\n").unwrap();
+    plant_journal(
+        &home, "create", "prepared", "t-9", "snapshot", &src, &dest, "", "", "",
+    );
+    let out = ok(&home, &["worktree", "list"]);
+    assert!(out.contains("rolled back"), "{out}");
+    assert!(!dest.exists());
+    assert!(!home.join("snapshots/t-9.orig.toml").exists());
+    assert!(!journal_file(&home).exists());
+}
+
+#[test]
+fn journal_create_recorded_rolls_forward() {
+    // Crash setelah record tersimpan, sebelum journal dihapus:
+    // isolasi utuh, journal saja yang dibersihkan.
+    let h = TempHome::new("journal-create-recorded");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let repo = make_repo(&h.0);
+    create_ok(&home, "t-1", &repo);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let dest = home.join("worktrees/t-1");
+    plant_journal(
+        &home,
+        "create",
+        "prepared",
+        "t-1",
+        "git",
+        &repo,
+        &dest,
+        "locus/t-1",
+        &base,
+        "",
+    );
+    let out = ok(&home, &["worktree", "list"]);
+    assert!(out.contains("already recorded"), "{out}");
+    assert!(dest.is_dir(), "isolasi tercatat ikut terhapus");
+    assert!(branch_exists(&repo, "locus/t-1"));
+    assert!(!journal_file(&home).exists());
+}
+
+#[test]
+fn journal_merge_git_applied_updates_record_base() {
+    // Crash setelah merge commit, sebelum worktrees.toml diperbarui.
+    let h = TempHome::new("journal-merge-git");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let repo = make_repo(&h.0);
+    create_ok(&home, "t-1", &repo);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let wt = home.join("worktrees/t-1");
+    std::fs::write(wt.join("f.txt"), "kerja worker\n").unwrap();
+    commit_all(&wt, "worker");
+    git(
+        &repo,
+        &["merge", "--no-ff", "-m", "merge locus/t-1", "locus/t-1"],
+    );
+    let merged_head = git(&repo, &["rev-parse", "HEAD"]);
+    // Journal prepared dengan source_head = sebelum merge.
+    let extra = "";
+    plant_journal(
+        &home,
+        "merge",
+        "prepared",
+        "t-1",
+        "git",
+        &repo,
+        &wt,
+        "locus/t-1",
+        &base,
+        extra,
+    );
+    let text = std::fs::read_to_string(journal_file(&home))
+        .unwrap()
+        .replace("source_head = \"\"", &format!("source_head = \"{base}\""));
+    std::fs::write(journal_file(&home), text).unwrap();
+    let out = ok(&home, &["worktree", "list"]);
+    assert!(out.contains("already applied"), "{out}");
+    let meta = std::fs::read_to_string(home.join("worktrees.toml")).unwrap();
+    assert!(
+        meta.contains(&merged_head),
+        "base record tidak diperbarui: {meta}"
+    );
+    assert!(!journal_file(&home).exists());
+}
+
+#[test]
+fn journal_merge_git_not_applied_clears_and_retry_works() {
+    let h = TempHome::new("journal-merge-git-pending");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let repo = make_repo(&h.0);
+    create_ok(&home, "t-1", &repo);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let wt = home.join("worktrees/t-1");
+    std::fs::write(wt.join("f.txt"), "kerja worker\n").unwrap();
+    commit_all(&wt, "worker");
+    plant_journal(
+        &home,
+        "merge",
+        "prepared",
+        "t-1",
+        "git",
+        &repo,
+        &wt,
+        "locus/t-1",
+        &base,
+        "",
+    );
+    let text = std::fs::read_to_string(journal_file(&home))
+        .unwrap()
+        .replace("source_head = \"\"", &format!("source_head = \"{base}\""));
+    std::fs::write(journal_file(&home), text).unwrap();
+    let out = ok(&home, &["worktree", "list"]);
+    assert!(out.contains("had not been applied"), "{out}");
+    assert_eq!(
+        git(&repo, &["rev-parse", "HEAD"]),
+        base,
+        "source berubah padahal merge belum jalan"
+    );
+    assert!(!journal_file(&home).exists());
+    ok(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("f.txt")).unwrap(),
+        "kerja worker\n"
+    );
+    assert!(!journal_file(&home).exists());
+}
+
+#[test]
+fn journal_merge_snapshot_partial_rolls_forward() {
+    // Crash di tengah apply: a.txt sudah ter-copy, b.txt belum
+    // terhapus, manifest belum diperbarui.
+    let h = TempHome::new("journal-merge-snap");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::write(src.join("a.txt"), "asli\n").unwrap();
+    std::fs::write(src.join("b.txt"), "asli\n").unwrap();
+    create_ok(&home, "t-1", &src);
+    let snap = home.join("snapshots/t-1");
+    std::fs::write(snap.join("a.txt"), "baru\n").unwrap();
+    std::fs::remove_file(snap.join("b.txt")).unwrap();
+    // Apply parsial manual: copy a.txt saja.
+    std::fs::write(src.join("a.txt"), "baru\n").unwrap();
+    // sha256("baru\n") + mode nyata file snapshot.
+    let extra = format!(
+        "files = [\"copy cf5ce0e45161993c3a9b172ba04b4f633d86f3daa134f5e7ab59f07fed625e36 {} a.txt\", \"delete b.txt\"]\n",
+        file_mode_of(&snap.join("a.txt"))
+    );
+    plant_journal(
+        &home, "merge", "prepared", "t-1", "snapshot", &src, &snap, "", "", &extra,
+    );
+    let out = ok(&home, &["worktree", "list"]);
+    assert!(out.contains("snapshot finished"), "{out}");
+    assert!(
+        !src.join("b.txt").exists(),
+        "delete journal tidak diterapkan"
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("a.txt")).unwrap(),
+        "baru\n"
+    );
+    assert!(!journal_file(&home).exists());
+    // Manifest tertambal: merge berikutnya tidak ada kerja tersisa.
+    let out = ok(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    assert!(out.contains("nothing to do"), "{out}");
+}
+
+#[test]
+fn journal_merge_snapshot_conflict_refuses_until_reconciled() {
+    // Source berubah setelah crash: recovery menolak presisi,
+    // journal dipertahankan, operasi lain ikut ditolak.
+    let h = TempHome::new("journal-merge-snap-conflict");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::write(src.join("a.txt"), "asli\n").unwrap();
+    create_ok(&home, "t-1", &src);
+    let snap = home.join("snapshots/t-1");
+    std::fs::write(snap.join("a.txt"), "baru\n").unwrap();
+    std::fs::write(src.join("a.txt"), "edit orang lain\n").unwrap();
+    let extra = format!(
+        "files = [\"copy cf5ce0e45161993c3a9b172ba04b4f633d86f3daa134f5e7ab59f07fed625e36 {} a.txt\"]\n",
+        file_mode_of(&snap.join("a.txt"))
+    );
+    plant_journal(
+        &home, "merge", "prepared", "t-1", "snapshot", &src, &snap, "", "", &extra,
+    );
+    let out = run(&home, &["worktree", "list"]);
+    assert!(
+        !out.status.success(),
+        "recovery konflik diterima: {}",
+        err_text(&out)
+    );
+    assert!(err_text(&out).contains("a.txt"), "{}", err_text(&out));
+    assert!(
+        journal_file(&home).exists(),
+        "journal hilang padahal belum pulih"
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("a.txt")).unwrap(),
+        "edit orang lain\n",
+        "source tertimpa recovery yang ditolak"
+    );
+    // Operasi lain ditolak selama journal belum beres.
+    let out = run(
+        &home,
+        &[
+            "worktree",
+            "create",
+            "--task",
+            "t-2",
+            "--cwd",
+            src.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "create jalan di atas journal belum pulih"
+    );
+    // Bereskan manual (source kembali ke asli), recovery berhasil.
+    std::fs::write(src.join("a.txt"), "asli\n").unwrap();
+    ok(&home, &["worktree", "list"]);
+    assert_eq!(
+        std::fs::read_to_string(src.join("a.txt")).unwrap(),
+        "baru\n"
+    );
+    assert!(!journal_file(&home).exists());
+}
+
+#[test]
+fn journal_remove_git_partial_rolls_forward() {
+    // Crash setelah worktree terhapus, sebelum branch+record.
+    let h = TempHome::new("journal-remove-git");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let repo = make_repo(&h.0);
+    create_ok(&home, "t-1", &repo);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let wt = home.join("worktrees/t-1");
+    git(&repo, &["worktree", "remove", wt.to_str().unwrap()]);
+    plant_journal(
+        &home,
+        "remove",
+        "prepared",
+        "t-1",
+        "git",
+        &repo,
+        &wt,
+        "locus/t-1",
+        &base,
+        "",
+    );
+    let out = ok(&home, &["worktree", "list"]);
+    assert!(out.contains("remove task t-1 finished"), "{out}");
+    assert!(
+        !branch_exists(&repo, "locus/t-1"),
+        "branch tidak dihapus recovery"
+    );
+    assert!(!journal_file(&home).exists());
+    let out = ok(&home, &["worktree", "list"]);
+    assert!(out.contains("no worktree isolation"), "{out}");
+}
+
+#[test]
+fn journal_remove_snapshot_partial_rolls_forward() {
+    // Crash di tengah remove_dir_all snapshot.
+    let h = TempHome::new("journal-remove-snap");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::write(src.join("a.txt"), "asli\n").unwrap();
+    std::fs::write(src.join("b.txt"), "asli\n").unwrap();
+    create_ok(&home, "t-1", &src);
+    let snap = home.join("snapshots/t-1");
+    std::fs::remove_file(snap.join("a.txt")).unwrap();
+    plant_journal(
+        &home, "remove", "prepared", "t-1", "snapshot", &src, &snap, "", "", "",
+    );
+    let out = ok(&home, &["worktree", "list"]);
+    assert!(out.contains("remove task t-1 finished"), "{out}");
+    assert!(!snap.exists());
+    assert!(!home.join("snapshots/t-1.orig.toml").exists());
+    assert!(!journal_file(&home).exists());
+    let out = ok(&home, &["worktree", "list"]);
+    assert!(out.contains("no worktree isolation"), "{out}");
+}
+
+#[test]
+fn journal_corrupt_refuses_all_worktree_ops() {
+    let h = TempHome::new("journal-corrupt");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let repo = make_repo(&h.0);
+    std::fs::write(journal_file(&home), "version = 1\nop = \"ledakkan\"\n").unwrap();
+    let out = run(&home, &["worktree", "list"]);
+    assert!(!out.status.success());
+    assert!(err_text(&out).contains("journal"), "{}", err_text(&out));
+    assert!(
+        journal_file(&home).exists(),
+        "journal korup dibuang diam-diam"
+    );
+    let out = run(
+        &home,
+        &[
+            "worktree",
+            "create",
+            "--task",
+            "t-1",
+            "--cwd",
+            repo.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success(), "create jalan di atas journal korup");
+    assert!(!home.join("worktrees/t-1").exists());
+}

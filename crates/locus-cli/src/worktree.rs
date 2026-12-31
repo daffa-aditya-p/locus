@@ -41,6 +41,12 @@
 //!   atau direktori kosong baru; direktori terkecuali yang kosong
 //!   dan penghapusan direktori kosong asli juga tidak terdeteksi.
 //! - Semua panggilan git argv-spawn, tanpa shell.
+//! - Crash di tengah create/merge/remove: journal write-ahead di
+//!   `<home>/worktrees.journal.toml` mencatat op+phase+path sebelum
+//!   langkah destruktif; perintah worktree berikutnya memulihkan
+//!   (create roll-back bila record belum tersimpan, merge/remove
+//!   roll-forward idempoten) atau menolak presisi dengan journal
+//!   dipertahankan. Detail keputusan per op di section journal.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -412,6 +418,843 @@ fn find_record<'a>(records: &'a [Record], task: &str) -> CliResult<&'a Record> {
     })
 }
 
+// ------------------------------------------------------------ crash journal
+//
+// Operasi multi-langkah (create/merge/remove) yang crash di tengah
+// meninggalkan metadata/file tidak konsisten: worktree tanpa
+// record, merge selesai tapi base basi, snapshot terhapus separuh
+// tapi record masih ada. Journal write-ahead di
+// `<home>/worktrees.journal.toml` mencatat op+phase+path SEBELUM
+// langkah destruktif pertama, diperbarui di phase berikutnya, dan
+// dihapus saat operasi selesai. Perintah worktree berikutnya
+// (termasuk list/status, dan ensure_isolation dari launch)
+// memulihkan dulu di bawah home lock; plan_isolation yang
+// read-only menolak selama journal ada.
+//
+// Keputusan per op (idempoten, aman diulang):
+// - create: roll BACK bila record belum tersimpan (hapus
+//   worktree/snapshot+manifest+branch yang dibuat create ini;
+//   branch yang sudah bergerak dari base ditolak, bukan dihapus),
+//   roll FORWARD (cukup hapus journal) bila record sudah ada dan
+//   cocok dengan journal.
+// - merge git: MERGE_HEAD sisa di-abort; merge belum terjadi =
+//   journal dibuang; merge sudah terjadi tapi record basi =
+//   roll forward base=result/HEAD.
+// - merge snapshot: roll FORWARD hanya file di journal (copy
+//   dengan hash+mode yang disetujui, delete), masing-masing
+//   dicek ulang terhadap manifest asli; berubah di kedua sisi
+//   atau snapshot berubah sejak crash = tolak presisi, journal
+//   dipertahankan. Manifest ditambal hanya untuk file journal,
+//   bukan dibangun ulang dari snapshot sekarang (kerja baru
+//   setelah crash tidak boleh terserap sebagai "sudah merge").
+// - remove: roll FORWARD menyelesaikan penghapusan yang sudah
+//   disetujui (termasuk --force yang tercatat); pemeriksaan
+//   dirty/unmerged tidak diulang karena penghancuran mungkin
+//   sudah separuh jalan, tapi branch tetap hanya dihapus -d
+//   kecuali force+owner terverifikasi, dan symlink ditolak.
+// Journal korup/tidak dikenal atau state yang tidak bisa
+// diverifikasi: tolak presisi, journal dipertahankan, semua
+// operasi worktree ditolak sampai user membereskan state dan
+// menjalankan perintah worktree lagi (recovery dicoba ulang).
+// Satu journal = satu op; home lock menserialkan penulisnya.
+
+#[derive(Debug, Clone, PartialEq)]
+struct Journal {
+    op: String,    // "create" | "merge" | "remove"
+    phase: String, // per op, lihat validasi load_journal
+    task: String,
+    kind: String, // "git" | "snapshot"
+    source: PathBuf,
+    path: PathBuf,
+    branch: String,
+    base: String,
+    subdir: String,
+    created_at: String,
+    /// remove: --force yang disetujui user saat operasi dimulai.
+    force: bool,
+    /// merge git: HEAD source sebelum merge.
+    source_head: String,
+    /// merge git phase "merged": commit hasil merge.
+    result: String,
+    /// merge snapshot: "copy <sha256> <mode|-1> <rel>" /
+    /// "delete <rel>" yang disetujui untuk diterapkan.
+    files: Vec<String>,
+}
+
+impl Journal {
+    fn from_record(op: &str, phase: &str, record: &Record) -> Journal {
+        Journal {
+            op: op.to_string(),
+            phase: phase.to_string(),
+            task: record.task.clone(),
+            kind: record.kind.clone(),
+            source: record.source.clone(),
+            path: record.path.clone(),
+            branch: record.branch.clone(),
+            base: record.base.clone(),
+            subdir: record.subdir.clone(),
+            created_at: record.created_at.clone(),
+            force: false,
+            source_head: String::new(),
+            result: String::new(),
+            files: Vec::new(),
+        }
+    }
+    fn record(&self) -> Record {
+        Record {
+            task: self.task.clone(),
+            source: self.source.clone(),
+            path: self.path.clone(),
+            branch: self.branch.clone(),
+            kind: self.kind.clone(),
+            base: self.base.clone(),
+            subdir: self.subdir.clone(),
+            created_at: self.created_at.clone(),
+        }
+    }
+    /// Record yang ada wajib persis yang dicatat journal; kalau
+    /// tidak, state sudah diubah pihak lain dan recovery menolak.
+    fn matches(&self, record: &Record) -> bool {
+        record.task == self.task
+            && record.kind == self.kind
+            && record.source == self.source
+            && record.path == self.path
+            && record.branch == self.branch
+            && record.subdir == self.subdir
+    }
+}
+
+fn journal_path(home: &Path) -> PathBuf {
+    home.join("worktrees.journal.toml")
+}
+
+fn write_journal(home: &Path, journal: &Journal) -> CliResult<()> {
+    let mut out = String::from(
+        "# LOCUS worktree crash journal — operasi belum selesai; perintah\n\
+         # worktree berikutnya memulihkannya. Jangan edit tangan.\nversion = 1\n",
+    );
+    for (key, value) in [
+        ("op", journal.op.as_str()),
+        ("phase", journal.phase.as_str()),
+        ("task", journal.task.as_str()),
+        ("kind", journal.kind.as_str()),
+        ("source", &journal.source.to_string_lossy()),
+        ("path", &journal.path.to_string_lossy()),
+        ("branch", journal.branch.as_str()),
+        ("base", journal.base.as_str()),
+        ("subdir", journal.subdir.as_str()),
+        ("created_at", journal.created_at.as_str()),
+        ("source_head", journal.source_head.as_str()),
+        ("result", journal.result.as_str()),
+    ] {
+        out.push_str(&format!("{key} = {}\n", toml_quote(value)));
+    }
+    out.push_str(&format!("force = {}\n", journal.force));
+    if !journal.files.is_empty() {
+        let items: Vec<String> = journal.files.iter().map(|f| toml_quote(f)).collect();
+        out.push_str(&format!("files = [{}]\n", items.join(", ")));
+    }
+    atomic_write(&journal_path(home), &out)?;
+    sync_dir(home);
+    Ok(())
+}
+
+/// Fsync direktori (unix, best-effort): atomic_write menyinkronkan
+/// file journal, tapi rename-nya sendiri baru tahan power-loss
+/// setelah direktori home disinkronkan.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(f) = std::fs::File::open(dir) {
+            let _ = f.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+/// Mulai journal sebelum langkah destruktif. Journal yang sudah
+/// ada berarti operasi lain belum pulih: tolak, jangan timpa.
+fn begin_journal(home: &Path, journal: &Journal) -> CliResult<()> {
+    if journal_path(home).exists() {
+        return Err(CliError::runtime(format!(
+            "worktree journal {} already exists (an earlier operation did not finish); run `locus worktree list` to recover it before starting another operation",
+            journal_path(home).display()
+        )));
+    }
+    write_journal(home, journal)
+}
+
+/// Perbarui phase (best-effort: recovery menangani phase lama
+/// maupun baru, jadi kegagalan tulis di sini tidak membatalkan
+/// operasi yang sudah terlanjur jalan).
+fn update_journal(home: &Path, journal: &mut Journal, phase: &str) {
+    journal.phase = phase.to_string();
+    if let Err(e) = write_journal(home, journal) {
+        eprintln!(
+            "locus: warning: could not update worktree journal phase: {}",
+            e.message
+        );
+    }
+}
+
+/// Hapus journal setelah operasi selesai. Gagal hapus bukan gagal
+/// operasi: recovery berikutnya akan roll-forward dan menghapusnya.
+fn clear_journal(home: &Path) {
+    match std::fs::remove_file(journal_path(home)) {
+        Ok(()) => sync_dir(home),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                "locus: warning: could not remove worktree journal {}: {e}; the next worktree command will recover and clear it",
+                journal_path(home).display()
+            );
+            }
+        }
+    }
+}
+
+fn load_journal(home: &Path) -> CliResult<Option<Journal>> {
+    let path = journal_path(home);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let corrupt = |why: String| {
+        CliError::runtime(format!(
+            "{}: corrupt: {why} — journal left untouched; worktree operations are refused until it is reconciled (fix the state, then re-run a worktree command, or remove the journal manually only if you have reconciled the state yourself)",
+            path.display()
+        ))
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| io_err(&format!("read {}", path.display()), e))?;
+    let root = crate::parse_toml(&text).map_err(|e| corrupt(e.to_string()))?;
+    match root.get("version") {
+        Some(TomlValue::Integer(1)) => {}
+        _ => return Err(corrupt("unknown journal version".to_string())),
+    }
+    let req = |key: &str| -> CliResult<String> {
+        table_str(&root, key, &path, "journal")?
+            .ok_or_else(|| corrupt(format!("journal missing {key:?}")))
+    };
+    let opt = |key: &str| -> CliResult<String> {
+        Ok(table_str(&root, key, &path, "journal")?.unwrap_or_default())
+    };
+    let op = req("op")?;
+    let phase = req("phase")?;
+    let phase_ok = match op.as_str() {
+        "create" => matches!(phase.as_str(), "prepared" | "recorded"),
+        "merge" => matches!(phase.as_str(), "prepared" | "merged" | "applied"),
+        "remove" => matches!(phase.as_str(), "prepared" | "artifacts-removed"),
+        _ => return Err(corrupt(format!("unknown journal op {op:?}"))),
+    };
+    if !phase_ok {
+        return Err(corrupt(format!(
+            "unknown journal phase {phase:?} for op {op:?}"
+        )));
+    }
+    let kind = req("kind")?;
+    if kind != "git" && kind != "snapshot" {
+        return Err(corrupt(format!("journal kind {kind:?} (git|snapshot)")));
+    }
+    let task = validate_task_id(&req("task")?)
+        .map_err(|_| corrupt("invalid task id in journal".to_string()))?;
+    let force = match root.get("force") {
+        None => false,
+        Some(TomlValue::Bool(b)) => *b,
+        Some(_) => return Err(corrupt("journal force must be a boolean".to_string())),
+    };
+    let files = match root.get("files") {
+        None => Vec::new(),
+        Some(TomlValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    TomlValue::String(s) => out.push(s.clone()),
+                    _ => return Err(corrupt("journal files must be strings".to_string())),
+                }
+            }
+            out
+        }
+        Some(_) => return Err(corrupt("journal files must be an array".to_string())),
+    };
+    let journal = Journal {
+        op,
+        phase,
+        task,
+        kind,
+        source: PathBuf::from(req("source")?),
+        path: PathBuf::from(req("path")?),
+        branch: req("branch")?,
+        base: req("base")?,
+        subdir: req("subdir")?,
+        created_at: req("created_at")?,
+        force,
+        source_head: opt("source_head")?,
+        result: opt("result")?,
+        files,
+    };
+    // Journal adalah data, bukan otoritas (sama seperti record):
+    // path/branch wajib persis yang dibuat create, supaya journal
+    // hasil edit tangan tidak mengarahkan penghapusan ke mana-mana.
+    validate_record(home, &journal.record()).map_err(corrupt)?;
+    Ok(Some(journal))
+}
+
+/// Pulihkan journal bila ada. Pemanggil memegang home lock.
+/// Sukses: journal dihapus dan pemulihan dilaporkan. Gagal:
+/// journal dipertahankan dan error menjelaskan penolakannya.
+fn recover_journal(home: &Path) -> CliResult<()> {
+    let Some(journal) = load_journal(home)? else {
+        return Ok(());
+    };
+    let outcome = match journal.op.as_str() {
+        "create" => recover_create(home, &journal),
+        "merge" => recover_merge(home, &journal),
+        "remove" => recover_remove(home, &journal),
+        _ => unreachable!("load_journal validates op"),
+    };
+    match outcome {
+        Ok(msg) => {
+            clear_journal(home);
+            println!("worktree journal recovered: {msg}");
+            Ok(())
+        }
+        Err(e) => Err(CliError::runtime(format!(
+            "worktree journal recovery failed for {} task {} (phase {}): {}; journal kept at {} and worktree operations are refused until this is resolved — fix the state above, then re-run any `locus worktree` command to retry recovery",
+            journal.op,
+            journal.task,
+            journal.phase,
+            e.message,
+            journal_path(home).display()
+        ))),
+    }
+}
+
+/// Recovery sebelum perintah worktree: hanya mengambil lock bila
+/// journal benar-benar ada, supaya list/status biasa tetap
+/// read-only tanpa lock.
+fn recover_before_command(home: &Path) -> CliResult<()> {
+    if journal_path(home).exists() {
+        let _lock = acquire_home_lock(home)?;
+        recover_journal(home)?;
+    }
+    Ok(())
+}
+
+fn recover_create(home: &Path, journal: &Journal) -> CliResult<String> {
+    let records = load_records(home)?;
+    if let Some(record) = records.iter().find(|r| r.task == journal.task) {
+        // Crash setelah record tersimpan: roll forward.
+        if journal.matches(record) && record.base == journal.base {
+            return Ok(format!(
+                "create task {} was already recorded at {}; journal cleared",
+                journal.task,
+                record.path.display()
+            ));
+        }
+        return Err(CliError::runtime(format!(
+            "record for task {} at {} does not match the create journal; refusing to guess which is right",
+            journal.task,
+            record.path.display()
+        )));
+    }
+    // Record belum tersimpan: roll back artefak create ini.
+    if is_symlink(&journal.path) {
+        return Err(CliError::runtime(format!(
+            "isolation path {} is a symlink; refusing to remove through it (remove the symlink manually, then retry)",
+            journal.path.display()
+        )));
+    }
+    if journal.kind == "git" {
+        if journal.path.exists() {
+            if !journal.source.is_dir() {
+                return Err(CliError::runtime(format!(
+                    "source repo {} is gone but worktree {} remains; refusing to delete it without verifying ownership",
+                    journal.source.display(),
+                    journal.path.display()
+                )));
+            }
+            validate_git_source(&journal.record())?;
+            let out = git(
+                &journal.source,
+                &[
+                    "worktree",
+                    "remove",
+                    "--force",
+                    &journal.path.to_string_lossy(),
+                ],
+            )?;
+            if !out.status.success() {
+                return Err(CliError::runtime(format!(
+                    "git worktree remove {} failed: {}",
+                    journal.path.display(),
+                    clean(String::from_utf8_lossy(&out.stderr).trim())
+                )));
+            }
+        }
+        if journal.source.is_dir() {
+            let _ = git(&journal.source, &["worktree", "prune"]);
+            let branch_exists = git(
+                &journal.source,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{}", journal.branch),
+                ],
+            )?
+            .status
+            .success();
+            if branch_exists {
+                let tip = git_ok(
+                    &journal.source,
+                    &["rev-parse", &journal.branch],
+                    "journal branch tip",
+                )?;
+                if tip != journal.base {
+                    return Err(CliError::runtime(format!(
+                        "branch {} has moved from the create base {} to {}; refusing to delete work that may not be from the crashed create (merge or delete it manually, then retry)",
+                        journal.branch,
+                        &journal.base[..journal.base.len().min(12)],
+                        &tip[..tip.len().min(12)]
+                    )));
+                }
+                let out = git(&journal.source, &["branch", "-D", &journal.branch])?;
+                if !out.status.success() {
+                    return Err(CliError::runtime(format!(
+                        "deleting branch {} failed: {}",
+                        journal.branch,
+                        clean(String::from_utf8_lossy(&out.stderr).trim())
+                    )));
+                }
+            }
+        }
+    } else {
+        if journal.path.exists() {
+            std::fs::remove_dir_all(&journal.path)
+                .map_err(|e| io_err(&format!("remove {}", journal.path.display()), e))?;
+        }
+        let _ = std::fs::remove_file(manifest_path(home, &journal.task));
+    }
+    Ok(format!(
+        "create task {} rolled back ({} removed, no record was saved); re-run create to retry",
+        journal.task,
+        journal.path.display()
+    ))
+}
+
+fn recover_merge(home: &Path, journal: &Journal) -> CliResult<String> {
+    let records = load_records(home)?;
+    let record = records
+        .iter()
+        .find(|r| r.task == journal.task)
+        .ok_or_else(|| {
+            CliError::runtime(format!(
+                "no record for task {} but a merge journal exists; refusing to guess",
+                journal.task
+            ))
+        })?;
+    if !journal.matches(record) {
+        return Err(CliError::runtime(format!(
+            "record for task {} does not match the merge journal; refusing to guess which is right",
+            journal.task
+        )));
+    }
+    if journal.kind == "snapshot" {
+        return recover_merge_snapshot(home, journal, record);
+    }
+    // Merge git.
+    if journal.phase == "merged" && !journal.result.is_empty() {
+        let mut records = records;
+        if let Some(r) = records.iter_mut().find(|r| r.task == journal.task) {
+            r.base = journal.result.clone();
+        }
+        save_records(home, &records)?;
+        return Ok(format!(
+            "merge task {} was already applied ({}); record base updated",
+            journal.task,
+            &journal.result[..journal.result.len().min(12)]
+        ));
+    }
+    if !journal.source.is_dir() {
+        return Err(CliError::runtime(format!(
+            "source repo {} is gone; cannot tell whether the merge happened",
+            journal.source.display()
+        )));
+    }
+    let merge_in_progress = git(
+        &journal.source,
+        &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+    )?
+    .status
+    .success();
+    if merge_in_progress {
+        let out = git(&journal.source, &["merge", "--abort"])?;
+        if !out.status.success() {
+            return Err(CliError::runtime(format!(
+                "git merge --abort in {} failed: {} (resolve the in-progress merge manually, then retry)",
+                journal.source.display(),
+                clean(String::from_utf8_lossy(&out.stderr).trim())
+            )));
+        }
+        return Ok(format!(
+            "merge task {} was interrupted mid-merge and aborted; source restored, re-run merge to retry",
+            journal.task
+        ));
+    }
+    let head = git_ok(&journal.source, &["rev-parse", "HEAD"], "source HEAD")?;
+    let already = git(
+        &journal.source,
+        &["merge-base", "--is-ancestor", &journal.branch, "HEAD"],
+    )?
+    .status
+    .success();
+    if already && head != journal.source_head {
+        // Merge commit sudah ada, record basi: roll forward.
+        let mut records = records;
+        if let Some(r) = records.iter_mut().find(|r| r.task == journal.task) {
+            r.base = head.clone();
+        }
+        save_records(home, &records)?;
+        return Ok(format!(
+            "merge task {} was already applied ({}); record base updated",
+            journal.task,
+            &head[..head.len().min(12)]
+        ));
+    }
+    Ok(format!(
+        "merge task {} had not been applied; journal cleared, re-run merge to retry",
+        journal.task
+    ))
+}
+
+fn recover_merge_snapshot(home: &Path, journal: &Journal, record: &Record) -> CliResult<String> {
+    if !record.path.is_dir() || !record.source.is_dir() {
+        return Err(CliError::runtime(format!(
+            "snapshot {} or source {} is gone; cannot finish the interrupted merge",
+            record.path.display(),
+            record.source.display()
+        )));
+    }
+    if is_symlink(&record.path) || is_symlink(&record.source) {
+        return Err(CliError::runtime(
+            "snapshot or source is a symlink; refusing to merge through it",
+        ));
+    }
+    validate_snapshot_source(home, record)?;
+    let orig = load_manifest(home, &record.task)?;
+    // Klasifikasi ulang hanya file journal SEBELUM menulis apa pun.
+    let mut copies: Vec<(String, String, Option<u32>)> = Vec::new(); // rel, hash, mode
+    let mut deletes: Vec<String> = Vec::new();
+    for entry in &journal.files {
+        if let Some(rest) = entry.strip_prefix("copy ") {
+            let mut parts = rest.splitn(3, ' ');
+            let (hash, mode_raw, rel) = match (parts.next(), parts.next(), parts.next()) {
+                (Some(h), Some(m), Some(r)) => (h.to_string(), m.to_string(), r.to_string()),
+                _ => {
+                    return Err(CliError::runtime(format!(
+                        "malformed journal copy entry {entry:?}"
+                    )))
+                }
+            };
+            if !manifest_rel_ok(&rel)
+                || hash.len() != 64
+                || !hash.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(CliError::runtime(format!(
+                    "malformed journal copy entry {entry:?}"
+                )));
+            }
+            let mode: Option<u32> = match mode_raw.parse::<i64>() {
+                Ok(-1) => None,
+                Ok(m) if (0..=0o7777).contains(&m) => Some(m as u32),
+                _ => {
+                    return Err(CliError::runtime(format!(
+                        "malformed journal copy entry {entry:?}"
+                    )))
+                }
+            };
+            if symlinked_parent(&record.source, &rel).is_some()
+                || symlinked_parent(&record.path, &rel).is_some()
+                || is_symlink(&record.path.join(&rel))
+            {
+                return Err(CliError::runtime(format!(
+                    "{rel}: symlink in the way; refusing to finish the interrupted merge through it"
+                )));
+            }
+            let snap_path = record.path.join(&rel);
+            if !snap_path.is_file() || hash_file(&snap_path)? != hash {
+                return Err(CliError::runtime(format!(
+                    "{rel}: snapshot content changed since the interrupted merge was approved; refusing to copy unapproved content (reconcile manually, then retry)"
+                )));
+            }
+            let source_path = record.source.join(&rel);
+            let source_hash = match std::fs::symlink_metadata(&source_path) {
+                Err(_) => None,
+                Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                    return Err(CliError::runtime(format!(
+                        "{rel}: source path is a symlink/non-file; refusing"
+                    )))
+                }
+                Ok(_) => Some(hash_file(&source_path)?),
+            };
+            let orig_file = orig.files.get(&rel);
+            if source_hash.as_deref() == Some(hash.as_str()) {
+                // Isi sudah ter-copy; mode saja mungkin tertinggal.
+                let source_mode = file_mode(&source_path);
+                if mode.is_some() && source_mode != mode {
+                    if orig_file.and_then(|o| o.mode) == source_mode {
+                        copies.push((rel, hash, mode));
+                    } else {
+                        return Err(CliError::runtime(format!(
+                            "{rel}: mode changed on both sides since the interrupted merge; refusing"
+                        )));
+                    }
+                }
+            } else if source_hash.as_deref() == orig_file.map(|o| o.hash.as_str()) {
+                copies.push((rel, hash, mode));
+            } else {
+                return Err(CliError::runtime(format!(
+                    "{rel}: changed in both source and snapshot since the interrupted merge; refusing to overwrite (reconcile manually, then retry)"
+                )));
+            }
+        } else if let Some(rel) = entry.strip_prefix("delete ") {
+            let rel = rel.to_string();
+            if !manifest_rel_ok(&rel) {
+                return Err(CliError::runtime(format!(
+                    "malformed journal delete entry {entry:?}"
+                )));
+            }
+            if symlinked_parent(&record.source, &rel).is_some() {
+                return Err(CliError::runtime(format!(
+                    "{rel}: source parent is a symlink; refusing to delete through it"
+                )));
+            }
+            if record.path.join(&rel).exists() || is_symlink(&record.path.join(&rel)) {
+                return Err(CliError::runtime(format!(
+                    "{rel}: reappeared in the snapshot since the interrupted merge was approved; refusing to delete (reconcile manually, then retry)"
+                )));
+            }
+            let source_path = record.source.join(&rel);
+            match std::fs::symlink_metadata(&source_path) {
+                Err(_) => {} // sudah terhapus
+                Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                    return Err(CliError::runtime(format!(
+                        "{rel}: source path is a symlink/non-file; refusing to delete it"
+                    )))
+                }
+                Ok(_) => {
+                    let orig_hash = orig.files.get(&rel).map(|o| o.hash.as_str());
+                    if Some(hash_file(&source_path)?.as_str()) == orig_hash {
+                        deletes.push(rel);
+                    } else {
+                        return Err(CliError::runtime(format!(
+                            "{rel}: source changed since the interrupted merge; refusing to delete (reconcile manually, then retry)"
+                        )));
+                    }
+                }
+            }
+        } else {
+            return Err(CliError::runtime(format!(
+                "malformed journal file entry {entry:?}"
+            )));
+        }
+    }
+    // Terapkan sisa yang belum jalan (idempoten).
+    let source_canon = record
+        .source
+        .canonicalize()
+        .map_err(|e| io_err(&format!("resolve {}", record.source.display()), e))?;
+    let snapshot_canon = record
+        .path
+        .canonicalize()
+        .map_err(|e| io_err(&format!("resolve {}", record.path.display()), e))?;
+    for (rel, _, _) in &copies {
+        let (parent_rel, file_name) = match rel.rsplit_once('/') {
+            Some((p, f)) => (p, f),
+            None => ("", rel.as_str()),
+        };
+        ensure_real_parent(&record.path, &snapshot_canon, parent_rel)?;
+        let dest_dir = ensure_real_parent(&record.source, &source_canon, parent_rel)?;
+        if is_symlink(&dest_dir.join(file_name)) {
+            return Err(CliError::runtime(format!(
+                "{rel}: source path became a symlink; refusing"
+            )));
+        }
+        copy_via_temp_rename(&record.path.join(rel), &dest_dir, file_name)?;
+    }
+    for rel in &deletes {
+        let (parent_rel, file_name) = match rel.rsplit_once('/') {
+            Some((p, f)) => (p, f),
+            None => ("", rel.as_str()),
+        };
+        let dest_dir = ensure_real_parent(&record.source, &source_canon, parent_rel)?;
+        let to = dest_dir.join(file_name);
+        if is_symlink(&to) {
+            return Err(CliError::runtime(format!(
+                "{rel}: source path became a symlink; refusing to delete it"
+            )));
+        }
+        std::fs::remove_file(&to).map_err(|e| io_err(&format!("delete {}", to.display()), e))?;
+    }
+    // Tambal manifest hanya untuk file journal; entri lain tetap
+    // asli, supaya kerja snapshot setelah crash tetap terlihat
+    // sebagai belum ter-merge.
+    let mut entries: BTreeMap<String, ManifestEntry> = orig
+        .files
+        .iter()
+        .map(|(rel, o)| (rel.clone(), (rel.clone(), o.hash.clone(), o.size, o.mode)))
+        .collect();
+    for entry in &journal.files {
+        if let Some(rest) = entry.strip_prefix("copy ") {
+            let mut parts = rest.splitn(3, ' ');
+            if let (Some(hash), Some(mode_raw), Some(rel)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                let size = std::fs::metadata(record.path.join(rel))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let mode = mode_raw.parse::<i64>().ok().and_then(|m| {
+                    if m < 0 {
+                        None
+                    } else {
+                        Some(m as u32)
+                    }
+                });
+                entries.insert(
+                    rel.to_string(),
+                    (rel.to_string(), hash.to_string(), size, mode),
+                );
+            }
+        } else if let Some(rel) = entry.strip_prefix("delete ") {
+            entries.remove(rel);
+        }
+    }
+    let walk = walk_snapshot(&record.path, SNAPSHOT_WALK_MAX_FILES)?;
+    let manifest: Vec<ManifestEntry> = entries.into_values().collect();
+    save_manifest(home, &record.task, &manifest, &walk.dirs)?;
+    Ok(format!(
+        "merge task {} snapshot finished ({} file(s) in journal applied/verified, manifest updated)",
+        journal.task,
+        journal.files.len()
+    ))
+}
+
+fn recover_remove(home: &Path, journal: &Journal) -> CliResult<String> {
+    let records = load_records(home)?;
+    if let Some(record) = records.iter().find(|r| r.task == journal.task) {
+        if !journal.matches(record) {
+            return Err(CliError::runtime(format!(
+                "record for task {} does not match the remove journal; refusing to guess which is right",
+                journal.task
+            )));
+        }
+    }
+    if is_symlink(&journal.path) {
+        return Err(CliError::runtime(format!(
+            "isolation path {} is a symlink; refusing to remove through it (remove the symlink manually, then retry)",
+            journal.path.display()
+        )));
+    }
+    // Selesaikan penghapusan yang sudah disetujui; pemeriksaan
+    // dirty/unmerged tidak diulang (penghancuran mungkin separuh).
+    if journal.kind == "git" {
+        let path_missing = !journal.path.is_dir();
+        let source_ok = journal.source.is_dir()
+            && git(&journal.source, &["rev-parse", "--git-dir"])
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        if source_ok {
+            let verified_owner = if path_missing {
+                git_ok(
+                    &journal.source,
+                    &["worktree", "list", "--porcelain"],
+                    "git worktree list",
+                )
+                .map(|out| {
+                    out.lines().any(|l| {
+                        l.strip_prefix("worktree ") == Some(journal.path.to_string_lossy().as_ref())
+                    })
+                })
+                .unwrap_or(false)
+            } else {
+                validate_git_source(&journal.record())?;
+                true
+            };
+            if path_missing {
+                let _ = git(&journal.source, &["worktree", "prune"]);
+            } else {
+                let mut args = vec!["worktree", "remove"];
+                if journal.force {
+                    args.push("--force");
+                }
+                let path_s = journal.path.to_string_lossy().into_owned();
+                args.push(&path_s);
+                let out = git(&journal.source, &args)?;
+                if !out.status.success() {
+                    return Err(CliError::runtime(format!(
+                        "git worktree remove {} failed: {} (if it became dirty after the interrupted remove, commit/move that work or remove it manually, then retry)",
+                        journal.path.display(),
+                        clean(String::from_utf8_lossy(&out.stderr).trim())
+                    )));
+                }
+            }
+            let branch_exists = git(
+                &journal.source,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{}", journal.branch),
+                ],
+            )?
+            .status
+            .success();
+            if branch_exists {
+                let flag = if journal.force && verified_owner {
+                    "-D"
+                } else {
+                    "-d"
+                };
+                let out = git(&journal.source, &["branch", flag, &journal.branch])?;
+                if !out.status.success() {
+                    return Err(CliError::runtime(format!(
+                        "deleting branch {} failed: {} (branch may have become unmerged since the interrupted remove; merge it or delete it manually, then retry)",
+                        journal.branch,
+                        clean(String::from_utf8_lossy(&out.stderr).trim())
+                    )));
+                }
+            }
+        } else if journal.force {
+            if !path_missing {
+                std::fs::remove_dir_all(&journal.path)
+                    .map_err(|e| io_err(&format!("remove {}", journal.path.display()), e))?;
+            }
+        } else {
+            return Err(CliError::runtime(format!(
+                "source repo {} is unavailable; cannot finish the interrupted remove without it (restore it, then retry)",
+                journal.source.display()
+            )));
+        }
+    } else {
+        if journal.path.is_dir() {
+            std::fs::remove_dir_all(&journal.path)
+                .map_err(|e| io_err(&format!("remove {}", journal.path.display()), e))?;
+        }
+        let _ = std::fs::remove_file(manifest_path(home, &journal.task));
+    }
+    let mut records = load_records(home)?;
+    records.retain(|r| r.task != journal.task);
+    save_records(home, &records)?;
+    Ok(format!(
+        "remove task {} finished ({} and its record are gone)",
+        journal.task,
+        journal.path.display()
+    ))
+}
+
 // ------------------------------------------------------------ snapshot
 
 /// SHA-256 kecil mandiri (zero dependency) untuk manifest snapshot,
@@ -684,6 +1527,9 @@ fn file_mode(path: &Path) -> Option<u32> {
 
 struct OrigFile {
     hash: String,
+    /// Ukuran asli (0 pada manifest lama tanpa field size); hanya
+    /// untuk menulis ulang manifest saat recovery merge snapshot.
+    size: u64,
     /// None pada manifest format lama (sebelum QA3 P2-7): perubahan
     /// mode saja tidak terdeteksi untuk snapshot lama — residual
     /// terdokumentasi, manifest baru selalu menulis mode.
@@ -768,7 +1614,14 @@ fn load_manifest(home: &Path, task: &str) -> CliResult<Manifest> {
                     )))
                 }
             };
-            if files.insert(rel.clone(), OrigFile { hash, mode }).is_some() {
+            let size = match t.get("size") {
+                Some(TomlValue::Integer(i)) if *i >= 0 => *i as u64,
+                _ => 0,
+            };
+            if files
+                .insert(rel.clone(), OrigFile { hash, size, mode })
+                .is_some()
+            {
                 return Err(corrupt(format!("duplicate file entry {rel:?}")));
             }
         }
@@ -1111,17 +1964,6 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
                 std::fs::create_dir_all(parent)
                     .map_err(|e| io_err(&format!("create {}", parent.display()), e))?;
             }
-            let dest_s = dest.to_string_lossy().into_owned();
-            let out = git(
-                &root,
-                &["worktree", "add", "-b", &branch, &dest_s, &base_commit],
-            )?;
-            if !out.status.success() {
-                return Err(CliError::runtime(format!(
-                    "git worktree add failed: {}",
-                    clean(String::from_utf8_lossy(&out.stderr).trim())
-                )));
-            }
             let record = Record {
                 task: task.to_string(),
                 source: root,
@@ -1132,22 +1974,65 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
                 subdir,
                 created_at,
             };
+            // Journal sebelum langkah destruktif pertama: crash
+            // setelah ini dipulihkan perintah berikutnya (roll
+            // back bila record belum tersimpan).
+            let mut journal = Journal::from_record("create", "prepared", &record);
+            begin_journal(home, &journal)?;
+            let dest_s = record.path.to_string_lossy().into_owned();
+            let add = git(
+                &record.source,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &record.branch,
+                    &dest_s,
+                    &record.base,
+                ],
+            );
+            let add_failed = match &add {
+                Ok(out) if out.status.success() => None,
+                Ok(out) => Some(format!(
+                    "git worktree add failed: {}",
+                    clean(String::from_utf8_lossy(&out.stderr).trim())
+                )),
+                Err(e) => Some(e.message.clone()),
+            };
+            if let Some(msg) = add_failed {
+                // Roll back artefak parsial sekarang; bila rollback
+                // gagal journal dipertahankan untuk recovery.
+                return Err(match recover_create(home, &journal) {
+                    Ok(_) => {
+                        clear_journal(home);
+                        CliError::runtime(msg)
+                    }
+                    Err(re) => CliError::runtime(format!(
+                        "{msg}; rollback incomplete ({}) — journal kept at {}, the next worktree command will retry recovery",
+                        re.message,
+                        journal_path(home).display()
+                    )),
+                });
+            }
             let mut records = load_records(home)?;
             records.push(record.clone());
             if let Err(e) = save_records(home, &records) {
                 // Rollback: jangan tinggalkan worktree tanpa metadata.
-                let _ = git(
-                    &record.source,
-                    &[
-                        "worktree",
-                        "remove",
-                        "--force",
-                        &record.path.to_string_lossy(),
-                    ],
-                );
-                let _ = git(&record.source, &["branch", "-D", &record.branch]);
-                return Err(e);
+                return Err(match recover_create(home, &journal) {
+                    Ok(_) => {
+                        clear_journal(home);
+                        e
+                    }
+                    Err(re) => CliError::runtime(format!(
+                        "{}; rollback incomplete ({}) — journal kept at {}, the next worktree command will retry recovery",
+                        e.message,
+                        re.message,
+                        journal_path(home).display()
+                    )),
+                });
             }
+            update_journal(home, &mut journal, "recorded");
+            clear_journal(home);
             println!(
                 "worktree created: task={} kind=git path={} branch={} base={} source={}",
                 record.task,
@@ -1183,6 +2068,19 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
                     SNAPSHOT_EXCLUDED.join(", ")
                 )));
             }
+            let record = Record {
+                task: task.to_string(),
+                source: cwd.clone(),
+                path: dest.clone(),
+                branch: String::new(),
+                kind: "snapshot".to_string(),
+                base: String::new(),
+                subdir: String::new(),
+                created_at: created_at.clone(),
+            };
+            // Journal sebelum copy pertama (lihat create git).
+            let mut journal = Journal::from_record("create", "prepared", &record);
+            begin_journal(home, &journal)?;
             let copy = (|| -> CliResult<Vec<ManifestEntry>> {
                 std::fs::create_dir_all(&dest)
                     .map_err(|e| io_err(&format!("create {}", dest.display()), e))?;
@@ -1204,19 +2102,19 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
             let manifest = match copy {
                 Ok(m) => m,
                 Err(e) => {
-                    let _ = std::fs::remove_dir_all(&dest);
-                    return Err(e);
+                    return Err(match recover_create(home, &journal) {
+                        Ok(_) => {
+                            clear_journal(home);
+                            e
+                        }
+                        Err(re) => CliError::runtime(format!(
+                            "{}; rollback incomplete ({}) — journal kept at {}, the next worktree command will retry recovery",
+                            e.message,
+                            re.message,
+                            journal_path(home).display()
+                        )),
+                    });
                 }
-            };
-            let record = Record {
-                task: task.to_string(),
-                source: cwd,
-                path: dest,
-                branch: String::new(),
-                kind: "snapshot".to_string(),
-                base: String::new(),
-                subdir: String::new(),
-                created_at,
             };
             let persist = (|| -> CliResult<()> {
                 save_manifest(home, task, &manifest, &walk.dirs)?;
@@ -1225,10 +2123,21 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
                 save_records(home, &records)
             })();
             if let Err(e) = persist {
-                let _ = std::fs::remove_dir_all(&record.path);
-                let _ = std::fs::remove_file(manifest_path(home, task));
-                return Err(e);
+                return Err(match recover_create(home, &journal) {
+                    Ok(_) => {
+                        clear_journal(home);
+                        e
+                    }
+                    Err(re) => CliError::runtime(format!(
+                        "{}; rollback incomplete ({}) — journal kept at {}, the next worktree command will retry recovery",
+                        e.message,
+                        re.message,
+                        journal_path(home).display()
+                    )),
+                });
             }
+            update_journal(home, &mut journal, "recorded");
+            clear_journal(home);
             println!(
                 "snapshot created: task={} kind=snapshot path={} source={} files={} bytes={} skipped_symlinks={} skipped_other={} excluded={} excluded_files={}{}",
                 record.task,
@@ -1309,6 +2218,14 @@ fn check_existing_matches(home: &Path, record: &Record, cwd: &Path) -> CliResult
 /// path yang ditampilkan harus path yang benar-benar dipakai).
 pub(crate) fn plan_isolation(home: &Path, task: &str, cwd: &Path) -> CliResult<IsolationPlan> {
     let task = validate_task_id(task)?;
+    // Plan read-only tidak memulihkan journal; state isolasi bisa
+    // berubah oleh recovery, jadi tolak sampai dipulihkan.
+    if journal_path(home).exists() {
+        return Err(CliError::runtime(format!(
+            "worktree journal {} exists (an earlier operation did not finish); run `locus worktree list` to recover it before launching with isolation",
+            journal_path(home).display()
+        )));
+    }
     let records = load_records(home)?;
     if let Some(record) = records.iter().find(|r| r.task == task) {
         check_existing_matches(home, record, cwd)?;
@@ -1369,6 +2286,7 @@ pub(crate) fn plan_isolation(home: &Path, task: &str, cwd: &Path) -> CliResult<I
 pub(crate) fn ensure_isolation(home: &Path, task: &str, cwd: &Path) -> CliResult<PathBuf> {
     let task = validate_task_id(task)?;
     let _lock = acquire_home_lock(home)?;
+    recover_journal(home)?;
     let records = load_records(home)?;
     if let Some(record) = records.iter().find(|r| r.task == task) {
         check_existing_matches(home, record, cwd)?;
@@ -1593,6 +2511,11 @@ fn merge_git(home: &Path, record: &Record, approve: bool) -> CliResult<()> {
             )));
         }
     }
+    // Journal setelah semua pemeriksaan (approve, dirty, konflik)
+    // dan sebelum merge menyentuh source.
+    let mut journal = Journal::from_record("merge", "prepared", record);
+    journal.source_head = source_head.clone();
+    begin_journal(home, &journal)?;
     let msg = format!("merge {} (locus task {})", record.branch, record.task);
     let out = git(
         &record.source,
@@ -1600,10 +2523,23 @@ fn merge_git(home: &Path, record: &Record, approve: bool) -> CliResult<()> {
     )?;
     if !out.status.success() {
         // merge-tree bilang bersih tapi merge gagal (mis. identitas
-        // git belum diset): batalkan sisa merge bila ada.
+        // git belum diset): batalkan sisa merge bila ada. Journal
+        // hanya dibuang bila source terbukti kembali utuh.
         let _ = git(&record.source, &["merge", "--abort"]);
+        let restored = git_ok(&record.source, &["rev-parse", "HEAD"], "source HEAD")
+            .map(|head| head == source_head)
+            .unwrap_or(false)
+            && !git(
+                &record.source,
+                &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+            )
+            .map(|o| o.status.success())
+            .unwrap_or(true);
+        if restored {
+            clear_journal(home);
+        }
         return Err(CliError::runtime(format!(
-            "git merge failed: {}",
+            "git merge failed: {}{}",
             clean(
                 format!(
                     "{}{}",
@@ -1611,20 +2547,32 @@ fn merge_git(home: &Path, record: &Record, approve: bool) -> CliResult<()> {
                     String::from_utf8_lossy(&out.stderr)
                 )
                 .trim()
-            )
+            ),
+            if restored {
+                String::new()
+            } else {
+                format!(
+                    "; journal kept at {}, the next worktree command will recover",
+                    journal_path(home).display()
+                )
+            }
         )));
     }
     let result = git_ok(&record.source, &["rev-parse", "HEAD"], "resulting commit")?;
+    journal.result = result.clone();
+    update_journal(home, &mut journal, "merged");
     let mut records = load_records(home)?;
     if let Some(r) = records.iter_mut().find(|r| r.task == record.task) {
         r.base = result.clone();
     }
     save_records(home, &records).map_err(|e| {
         CliError::runtime(format!(
-            "merge succeeded ({result}) but updating worktrees.toml failed: {}",
-            e.message
+            "merge succeeded ({result}) but updating worktrees.toml failed: {}; journal kept at {}, the next worktree command will finish updating the record",
+            e.message,
+            journal_path(home).display()
         ))
     })?;
+    clear_journal(home);
     println!(
         "merged: task={} branch={} into {} ({}) resulting commit {}",
         record.task,
@@ -1767,6 +2715,24 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
         println!("  result: snapshot unchanged from originals; nothing to do");
         return Ok(());
     }
+    // Journal setelah klasifikasi/approve/konflik dan sebelum copy
+    // pertama: daftar file+hash yang disetujui, supaya recovery
+    // hanya menerapkan persis itu.
+    let mut journal = Journal::from_record("merge", "prepared", record);
+    journal.files = copies
+        .iter()
+        .map(|rel| {
+            let snap = current.get(rel);
+            format!(
+                "copy {} {} {}",
+                snap.map(|s| s.hash.as_str()).unwrap_or_default(),
+                snap.and_then(|s| s.mode).map(|m| m as i64).unwrap_or(-1),
+                rel
+            )
+        })
+        .chain(deletes.iter().map(|rel| format!("delete {rel}")))
+        .collect();
+    begin_journal(home, &journal)?;
     let mut applied: Vec<String> = Vec::new();
     let apply = (|| -> CliResult<()> {
         // Pemeriksaan ulang saat apply (bukan hanya klasifikasi):
@@ -1843,16 +2809,20 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
         Ok(())
     })();
     if let Err(e) = apply {
+        // Journal dipertahankan: perintah berikutnya menerapkan
+        // sisa file journal secara idempoten atau menolak presisi.
         return Err(CliError::runtime(format!(
-            "snapshot merge failed partway (applied: {}); manifest not updated: {}",
+            "snapshot merge failed partway (applied: {}); manifest not updated: {}; journal kept at {}, the next worktree command will finish or precisely refuse the remaining files",
             if applied.is_empty() {
                 "none".to_string()
             } else {
                 applied.join(", ")
             },
-            e.message
+            e.message,
+            journal_path(home).display()
         )));
     }
+    update_journal(home, &mut journal, "applied");
     // Manifest baru = keadaan snapshot sekarang, supaya merge
     // berikutnya membandingkan dari titik ini.
     let walk = walk_snapshot(&record.path, SNAPSHOT_WALK_MAX_FILES)?;
@@ -1871,11 +2841,13 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
         .collect();
     save_manifest(home, &record.task, &manifest, &walk.dirs).map_err(|e| {
         CliError::runtime(format!(
-            "snapshot merge applied ({}) but updating manifest failed: {}",
+            "snapshot merge applied ({}) but updating manifest failed: {}; journal kept at {}, the next worktree command will finish updating the manifest",
             applied.join(", "),
-            e.message
+            e.message,
+            journal_path(home).display()
         ))
     })?;
+    clear_journal(home);
     println!(
         "merged: task={} snapshot into {} ({} file(s) applied)",
         record.task,
@@ -1894,6 +2866,20 @@ fn remove_record(home: &Path, task: &str) -> CliResult<()> {
 }
 
 fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> {
+    // Journal dimulai tepat sebelum langkah destruktif pertama
+    // (setelah semua pemeriksaan penolakan), jadi penolakan biasa
+    // tidak meninggalkan journal dan recovery tidak melewati
+    // pemeriksaan yang belum pernah lolos.
+    let mut journal: Option<Journal> = None;
+    let begin_remove = |journal: &mut Option<Journal>| -> CliResult<()> {
+        if journal.is_none() {
+            let mut j = Journal::from_record("remove", "prepared", record);
+            j.force = force;
+            begin_journal(home, &j)?;
+            *journal = Some(j);
+        }
+        Ok(())
+    };
     if is_symlink(&record.path) {
         return Err(CliError::runtime(format!(
             "isolation path {} is a symlink; refusing to remove through it (remove the symlink manually, then re-run)",
@@ -1957,6 +2943,7 @@ fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> 
                     record.branch
                 )));
             }
+            begin_remove(&mut journal)?;
             if path_missing {
                 let _ = git(&record.source, &["worktree", "prune"]);
             } else {
@@ -1990,13 +2977,14 @@ fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> 
                 let out = git(&record.source, &["branch", flag, &record.branch])?;
                 if !out.status.success() {
                     return Err(CliError::runtime(format!(
-                        "worktree removed but deleting branch {} failed: {} (record kept; fix and re-run remove)",
+                        "worktree removed but deleting branch {} failed: {} (record and journal kept; fix and re-run any worktree command to finish the remove)",
                         record.branch,
                         clean(String::from_utf8_lossy(&out.stderr).trim())
                     )));
                 }
             }
         } else if force {
+            begin_remove(&mut journal)?;
             if !path_missing {
                 std::fs::remove_dir_all(&record.path)
                     .map_err(|e| io_err(&format!("remove {}", record.path.display()), e))?;
@@ -2029,13 +3017,18 @@ fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> 
                 )));
             }
         }
+        begin_remove(&mut journal)?;
         if record.path.is_dir() {
             std::fs::remove_dir_all(&record.path)
                 .map_err(|e| io_err(&format!("remove {}", record.path.display()), e))?;
         }
         let _ = std::fs::remove_file(manifest_path(home, &record.task));
     }
+    if let Some(journal) = &mut journal {
+        update_journal(home, journal, "artifacts-removed");
+    }
     remove_record(home, &record.task)?;
+    clear_journal(home);
     println!(
         "removed: task={} kind={} path={}{}",
         record.task,
@@ -2073,6 +3066,12 @@ listed; dirty worktree/source is refused; success is a --no-ff merge
 commit into the source's current branch. Snapshot: changed files
 copy back only where the source is unchanged from the original;
 changed on both sides = conflict, refused before writing.
+If a create/merge/remove is interrupted (crash/kill), a journal at
+<home>/worktrees.journal.toml records the operation before its
+first destructive step; the next worktree command recovers it
+(create rolls back if no record was saved, merge/remove roll
+forward idempotently) or refuses precisely with the journal kept
+until the state is reconciled.
 remove refuses dirty/unmerged isolation unless --force discards it;
 ignored files (git), excluded-dir contents, new empty dirs and
 mode-only changes (snapshot) also block remove and are counted in
@@ -2095,6 +3094,7 @@ pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "create" => {
+            recover_before_command(home)?;
             let args = parse_args(&tail, &["task", "cwd", "base"], &[])?;
             if args.help() {
                 println!("{WORKTREE_HELP}");
@@ -2122,6 +3122,7 @@ pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "list" => {
+            recover_before_command(home)?;
             let args = parse_args(&tail, &[], &[])?;
             if args.help() {
                 println!("{WORKTREE_HELP}");
@@ -2140,6 +3141,7 @@ pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "status" => {
+            recover_before_command(home)?;
             let args = parse_args(&tail, &["task"], &[])?;
             if args.help() {
                 println!("{WORKTREE_HELP}");
@@ -2161,6 +3163,7 @@ pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "merge" => {
+            recover_before_command(home)?;
             let args = parse_args(&tail, &["task"], &["approve"])?;
             if args.help() {
                 println!("{WORKTREE_HELP}");
@@ -2182,6 +3185,7 @@ pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
             }
         }
         "remove" => {
+            recover_before_command(home)?;
             let args = parse_args(&tail, &["task"], &["force"])?;
             if args.help() {
                 println!("{WORKTREE_HELP}");
