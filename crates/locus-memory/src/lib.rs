@@ -1302,6 +1302,15 @@ impl MemoryStore {
             self.conn.pragma_update(None, "synchronous", "NORMAL")?;
         }
         self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        // QA-MEM-11: default cache 2MiB membuat search kata umum di
+        // korpus 100k membaca ulang halaman FTS/entries dari OS tiap
+        // query. 16MiB cache (tumbuh hanya saat dipakai) + mmap +
+        // sorter temp di RAM memangkas fase ranking ~8% terukur;
+        // mmap aman di sini karena restore menutup koneksi sebelum
+        // menukar file.
+        self.conn.pragma_update(None, "cache_size", -16000)?;
+        self.conn.pragma_update(None, "mmap_size", 268_435_456)?;
+        self.conn.pragma_update(None, "temp_store", "MEMORY")?;
         Ok(())
     }
 
@@ -1731,40 +1740,80 @@ impl MemoryStore {
         let Some(match_query) = sanitize_fts_query(query) else {
             return Ok(Vec::new());
         };
-        let limit = limit as i64;
+        // QA-MEM-11, dua fase dengan hasil identik query lama:
+        // fase 1 ranking saja (id + bm25). Query satu fase lama
+        // mengevaluasi snippet() dan memuat semua kolom entry untuk
+        // SETIAP match sebelum LIMIT — kata umum di 90k dari 100k
+        // entri berarti 90k snippet + row fetch untuk 50 hasil
+        // (terukur ~2,6x lebih lambat di korpus 100k). Fase 2
+        // mengambil entry + snippet hanya untuk top-k. ORDER BY dan
+        // bm25 persis sama, jadi set hasil dan urutan tidak berubah.
+        // SAVEPOINT menjaga kedua fase dalam satu snapshot baca
+        // (atomisitas yang dulu diberikan satu statement): penulis
+        // lain tidak bisa menghapus entry di antara fase.
+        self.conn.execute_batch("SAVEPOINT locus_search")?;
+        let result = self.search_phases(&match_query, namespaces, limit);
+        match result {
+            Ok(hits) => {
+                self.conn.execute_batch("RELEASE locus_search")?;
+                Ok(hits)
+            }
+            Err(e) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO locus_search; RELEASE locus_search");
+                Err(e)
+            }
+        }
+    }
+
+    fn search_phases(
+        &self,
+        match_query: &str,
+        namespaces: &[&str],
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
         let placeholders = vec!["?"; namespaces.len()].join(",");
         let sql = format!(
-            "SELECT {cols}, snippet(entries_fts, 1, '[', ']', '…', 16) AS snip,
-                    bm25(entries_fts, 10.0, 1.0) AS rank
+            "SELECT e.id, bm25(entries_fts, 10.0, 1.0) AS rank
              FROM entries_fts
              JOIN entries e ON e.id = entries_fts.rowid
              WHERE entries_fts MATCH ? AND e.namespace IN ({placeholders})
              ORDER BY rank ASC, e.updated_at DESC
-             LIMIT ?",
-            cols = ENTRY_COLS
-                .split(", ")
-                .map(|c| format!("e.{c}"))
-                .collect::<Vec<_>>()
-                .join(", ")
+             LIMIT ?"
         );
         let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(namespaces.len() + 2);
-        bind.push(match_query.into());
+        bind.push(match_query.to_string().into());
         for ns in namespaces {
             bind.push((*ns).to_string().into());
         }
-        bind.push(limit.into());
+        bind.push((limit as i64).into());
+        let ranked: Vec<(i64, f64)> = {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind), |row| {
-            Ok(SearchHit {
-                entry: entry_from_row(row)?,
-                snippet: row.get("snip")?,
-                rank: row.get("rank")?,
-            })
-        })?;
-        let mut hits = Vec::new();
-        for row in rows {
-            hits.push(row?);
+        let mut entry_stmt = self
+            .conn
+            .prepare(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"))?;
+        let mut snip_stmt = self.conn.prepare(
+            "SELECT snippet(entries_fts, 1, '[', ']', '…', 16)
+             FROM entries_fts WHERE entries_fts MATCH ?1 AND rowid = ?2",
+        )?;
+        let mut hits = Vec::with_capacity(ranked.len());
+        for (id, rank) in ranked {
+            // Satu snapshot dengan fase 1: entry pasti masih ada.
+            let entry = entry_stmt.query_row(params![id], entry_from_row)?;
+            let snippet: String =
+                snip_stmt.query_row(params![match_query, id], |row| row.get(0))?;
+            hits.push(SearchHit {
+                entry,
+                snippet,
+                rank,
+            });
         }
         Ok(hits)
     }
@@ -3093,6 +3142,99 @@ mod tests {
     }
 
     #[test]
+    fn search_two_phase_identical_to_single_phase_reference() {
+        // QA-MEM-11: search dua fase harus identik (set, urutan,
+        // rank, snippet) dengan query satu fase lama sebagai
+        // referensi brute-force, termasuk tie rank + updated_at.
+        let store = MemoryStore::open_in_memory().unwrap();
+        let nss = ["global", "shared", "agent:michie", "agent:lain"];
+        for i in 0..120 {
+            let ns = nss[i % nss.len()];
+            // Variasi tf kata umum, panjang body, dan match di title.
+            let mut body = "common ".repeat(i % 4);
+            body.push_str(&"filler ".repeat(i % 17));
+            if i % 5 == 0 {
+                body.push_str("zebra ");
+            }
+            if body.trim().is_empty() {
+                body = "tanpa kata umum sama sekali".into();
+            }
+            let title = if i % 7 == 0 {
+                format!("common title {i}")
+            } else {
+                format!("note {i}")
+            };
+            store.add(&entry(ns, &title, &body)).unwrap();
+        }
+        // Paksa tie updated_at persis untuk sebagian besar entri.
+        store
+            .conn
+            .execute_batch(
+                "UPDATE entries SET updated_at = 1700000000 WHERE id % 3 != 0;
+                 UPDATE entries SET updated_at = 1700001000 + id WHERE id % 3 = 0;",
+            )
+            .unwrap();
+
+        let reference = |query: &str, namespaces: &[&str], limit: usize| {
+            let match_query = sanitize_fts_query(query).unwrap();
+            let placeholders = vec!["?"; namespaces.len()].join(",");
+            let cols = ENTRY_COLS
+                .split(", ")
+                .map(|c| format!("e.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT {cols}, snippet(entries_fts, 1, '[', ']', '…', 16) AS snip,
+                        bm25(entries_fts, 10.0, 1.0) AS rank
+                 FROM entries_fts
+                 JOIN entries e ON e.id = entries_fts.rowid
+                 WHERE entries_fts MATCH ? AND e.namespace IN ({placeholders})
+                 ORDER BY rank ASC, e.updated_at DESC
+                 LIMIT ?"
+            );
+            let mut bind: Vec<rusqlite::types::Value> = vec![match_query.into()];
+            bind.extend(namespaces.iter().map(|ns| (*ns).to_string().into()));
+            bind.push((limit as i64).into());
+            let mut stmt = store.conn.prepare(&sql).unwrap();
+            let rows = stmt
+                .query_map(params_from_iter(bind), |row| {
+                    Ok((
+                        row.get::<_, i64>("id")?,
+                        row.get::<_, f64>("rank")?,
+                        row.get::<_, String>("snip")?,
+                    ))
+                })
+                .unwrap();
+            rows.collect::<std::result::Result<Vec<_>, _>>().unwrap()
+        };
+
+        for (query, namespaces, limit) in [
+            ("common", &["global", "shared", "agent:michie"][..], 50),
+            ("common", &["global"][..], 10),
+            (
+                "common zebra",
+                &["global", "shared", "agent:michie"][..],
+                50,
+            ),
+            ("zebra", &["shared", "agent:lain"][..], 5),
+            ("common", &["agent:lain"][..], 50),
+            ("filler", &["global", "shared"][..], 1),
+        ] {
+            let expected = reference(query, namespaces, limit);
+            let hits = store.search(query, namespaces, limit).unwrap();
+            let actual: Vec<(i64, f64, String)> = hits
+                .iter()
+                .map(|h| (h.entry.id, h.rank, h.snippet.clone()))
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "query {query:?} ns {namespaces:?} limit {limit}"
+            );
+            assert!(!actual.is_empty());
+        }
+    }
+
+    #[test]
     fn retrieve_budgets_respected_and_core_first() {
         let store = MemoryStore::open_in_memory().unwrap();
         // Pinned core, ~96 tokens per item including title/overhead:
@@ -4089,5 +4231,139 @@ mod tests {
         assert_eq!(journal.to_lowercase(), "wal");
         assert_eq!(synchronous, 1, "1 = NORMAL (bukan FULL=2, bukan OFF=0)");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Bench QA-MEM-11: korpus 100k deterministik, kata umum di 90%
+    /// entri. Jalankan manual release:
+    /// `cargo test --release -p locus-memory bench_search_100k -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench manual 100k, bukan gate CI"]
+    fn bench_search_100k() {
+        let dir = temp_dir("bench100k");
+        let db = dir.join("memory.db");
+        let store = MemoryStore::open(&db).unwrap();
+        // LCG deterministik; vocab 3000 kata.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let nss = ["global", "shared", "agent:michie"];
+        let t0 = std::time::Instant::now();
+        for chunk in 0..100 {
+            let mut batch = Vec::with_capacity(1000);
+            for j in 0..1000 {
+                let i = chunk * 1000 + j;
+                let mut body: Vec<String> =
+                    (0..32).map(|_| format!("word{}", next() % 3000)).collect();
+                if i % 10 != 0 {
+                    body.push("common".into());
+                    if i % 3 == 0 {
+                        body.push("common".into());
+                    }
+                }
+                if i == 50_000 {
+                    body.push("zqxunique".into());
+                }
+                batch.push(entry(
+                    nss[i % 3],
+                    &format!("entry {i} word{} word{}", next() % 3000, next() % 3000),
+                    &body.join(" "),
+                ));
+            }
+            store.add_batch(&batch).unwrap();
+        }
+        println!("insert 100k: {:?}", t0.elapsed());
+        let bytes = std::fs::metadata(&db).unwrap().len();
+        println!("db {bytes}B = {}B/entry", bytes / 100_000);
+        let bench = |name: &str, mut f: Box<dyn FnMut() -> usize>| {
+            assert!(f() > 0, "{name} kosong");
+            let mut ts: Vec<f64> = (0..21)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(f());
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("{name}: p50={:.2}ms min={:.2}ms", ts[10], ts[0]);
+        };
+        bench(
+            "search common",
+            Box::new(|| store.search("common", &nss, 50).unwrap().len()),
+        );
+        // A/B: query satu fase lama (snippet + semua kolom untuk
+        // setiap match) di proses/korpus yang sama.
+        bench(
+            "search common SQL-lama",
+            Box::new(|| {
+                let cols = ENTRY_COLS
+                    .split(", ")
+                    .map(|c| format!("e.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT {cols}, snippet(entries_fts, 1, '[', ']', '…', 16) AS snip,
+                            bm25(entries_fts, 10.0, 1.0) AS rank
+                     FROM entries_fts
+                     JOIN entries e ON e.id = entries_fts.rowid
+                     WHERE entries_fts MATCH ? AND e.namespace IN (?,?,?)
+                     ORDER BY rank ASC, e.updated_at DESC
+                     LIMIT ?"
+                );
+                let mut stmt = store.conn.prepare(&sql).unwrap();
+                let rows = stmt
+                    .query_map(
+                        params!["\"common\"", "global", "shared", "agent:michie", 50],
+                        |row| Ok((entry_from_row(row)?, row.get::<_, String>("snip")?)),
+                    )
+                    .unwrap();
+                rows.count()
+            }),
+        );
+        bench(
+            "search common 1ns",
+            Box::new(|| store.search("common", &["global"], 50).unwrap().len()),
+        );
+        bench(
+            "search unique",
+            Box::new(|| store.search("zqxunique", &nss, 50).unwrap().len()),
+        );
+        bench(
+            "fts-only ranked fetch-all",
+            Box::new(|| {
+                let mut stmt = store
+                    .conn
+                    .prepare(
+                        "SELECT rowid, bm25(entries_fts, 10.0, 1.0) AS rank
+                         FROM entries_fts WHERE entries_fts MATCH ?
+                         ORDER BY rank ASC",
+                    )
+                    .unwrap();
+                let rows = stmt
+                    .query_map(params!["\"common\""], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+                    })
+                    .unwrap();
+                rows.count()
+            }),
+        );
+        bench(
+            "retrieve_for common",
+            Box::new(|| {
+                store
+                    .retrieve_for("michie", "common", 6144)
+                    .unwrap()
+                    .items
+                    .len()
+            }),
+        );
+        if std::env::var_os("LOCUS_BENCH_KEEP").is_some() {
+            println!("db kept at {}", db.display());
+        } else {
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }
