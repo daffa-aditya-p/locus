@@ -365,7 +365,7 @@ fn config_round_trips_with_hostile_strings() {
     for case in 0..300 {
         let mut cfg = Config::default_locus();
         cfg.workspace_name = gen_string(&mut rng);
-        cfg.max_concurrent_workers = 1 + rng.below(8);
+        cfg.max_concurrent_workers = 1 + rng.below(2); // cap keras 1..=2 (QA-SEC-03)
         cfg.memory.core_tokens = 1 + rng.below(8192);
         cfg.memory.retrieved_tokens = 1 + rng.below(8192);
         cfg.max_messages_per_task = rng.below(500);
