@@ -35,7 +35,7 @@
 //! here as [`estimate_tokens`] so existing callers keep working and
 //! budgets mean the same thing in every crate.
 
-use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -81,6 +81,10 @@ pub enum MemoryError {
     /// `PRAGMA integrity_check` on the restore source did not return `ok`,
     /// or the source is not a locus-memory database. Nothing was replaced.
     IntegrityCheckFailed(String),
+    /// Another connection holds the destination database (active read or
+    /// write transaction), so `restore_from` refused to replace the file
+    /// under it. Nothing was replaced; retry when it is idle/closed.
+    RestoreDestBusy(PathBuf),
     Sql(rusqlite::Error),
     Io(std::io::Error),
 }
@@ -113,6 +117,13 @@ impl fmt::Display for MemoryError {
             }
             MemoryError::IntegrityCheckFailed(msg) => {
                 write!(f, "integrity check failed: {msg}")
+            }
+            MemoryError::RestoreDestBusy(p) => {
+                write!(
+                    f,
+                    "restore destination is in use by another connection: {}",
+                    p.display()
+                )
             }
             MemoryError::Sql(e) => write!(f, "sqlite error: {e}"),
             MemoryError::Io(e) => write!(f, "io error: {e}"),
@@ -2219,83 +2230,142 @@ impl MemoryStore {
         result
     }
 
-    /// Replace this store's database file with `path` after verifying the
-    /// source passes `integrity_check` and is a locus-memory DB. On any
-    /// failure the current database is left untouched. Requires a
-    /// file-backed store.
+    /// Replace this store's database file with `path`, after verifying
+    /// the source is a sound locus-memory DB. On any failure before the
+    /// rename the current database is left untouched. Requires a
+    /// file-backed store. The restored file is owner-only (`0600` on
+    /// unix), inherited from the temp copy.
+    ///
+    /// Hardening, in order:
+    /// 1. The source is never opened (opening a WAL database can
+    ///    checkpoint it and delete its `-wal`/`-shm`, mutating the
+    ///    backup). Instead the main file plus any `-wal`/`-journal`
+    ///    sidecar is copied to a `0600` sibling temp — so uncheckpointed
+    ///    WAL data is restored, not silently dropped — and the *copy*
+    ///    is checkpointed and validated (integrity, schema, no active
+    ///    SQL). Validating the copy, not the source, closes the TOCTOU
+    ///    where the source is swapped between check and copy: what was
+    ///    validated is byte-for-byte what gets renamed into place. If
+    ///    the source changes size/mtime/inode during the copy (active
+    ///    writer), the copy is retried and then refused; quiesce the
+    ///    source writer for a guaranteed snapshot.
+    /// 2. Destination concurrency gate: a `wal_checkpoint(TRUNCATE)` on
+    ///    this connection must not report busy (an active reader or
+    ///    writer on another connection makes it busy), and a probe
+    ///    connection must take `BEGIN EXCLUSIVE` with `busy_timeout=0`
+    ///    (fails against another connection's write transaction). Either
+    ///    failure is [`MemoryError::RestoreDestBusy`] with the live DB
+    ///    intact. On unix the probe lock is held across the swap so no
+    ///    new writer can start mid-replace; on Windows the probe is
+    ///    dropped first because rename cannot replace an open file.
+    /// 3. This connection is closed, destination `-wal`/`-journal`/
+    ///    `-shm` are removed (checked, not ignored: a leftover WAL with
+    ///    frames would be replayed into the restored file and resurrect
+    ///    old data — only a provably empty sidecar may be left behind),
+    ///    the validated temp is renamed over the destination, the
+    ///    directory is fsynced (unix), and the store reopens.
+    ///
+    /// Residual race, honestly: in WAL mode an *idle* open connection
+    /// holds no lock, so another idle `MemoryStore`/process on the
+    /// destination cannot be detected by the gate. On unix it keeps the
+    /// old inode after the rename — its later writes diverge from (are
+    /// lost relative to) the restored database, but cannot corrupt the
+    /// new file; a writer blocked by the probe lock likewise proceeds
+    /// on the old inode once the probe drops. On Windows the rename
+    /// itself fails while another handle is open, and the old database
+    /// is reopened. Close other stores on the destination before
+    /// restoring if their view must stay coherent.
     pub fn restore_from(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let src = path.as_ref();
-        let dest = self.path.clone().ok_or(MemoryError::RestoreRequiresFileDb)?;
-        if same_file(src, &dest) {
+        let dest = self
+            .path
+            .clone()
+            .ok_or(MemoryError::RestoreRequiresFileDb)?;
+        if same_file(src, &dest)
+            || ["-wal", "-shm", "-journal"]
+                .iter()
+                .any(|suffix| same_file(src, &sidecar_path(&dest, suffix)))
+        {
             return Err(MemoryError::Invalid(
-                "restore source is the current database".into(),
+                "restore source is the current database or its sidecar".into(),
             ));
         }
-        // Verify before touching anything.
-        {
-            let check = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
-            check_integrity(&check)?;
-            // QA-MEM-03/QA-REV-04: a table merely named `entries`
-            // is not a locus-memory DB, and a planted expression
-            // index / generated column would bloat the DB on every
-            // insert after restore. Validate the whole schema
-            // against what init_schema creates, before touching the
-            // live file.
-            validate_restore_schema(&check)?;
-            // QA-SEC-09: a backup carrying its own triggers/views would
-            // keep executing attacker SQL inside the live store after
-            // restore (e.g. a trigger rewriting bodies on insert).
-            // Reject any view, and any trigger that is not byte-for-byte
-            // (modulo whitespace/case) one of the three FTS sync
-            // triggers init_schema creates — a same-named trigger with
-            // a different body is rejected too.
-            let mut stmt = check
-                .prepare(
-                    "SELECT type, name, sql FROM sqlite_master \
-                     WHERE type IN ('trigger', 'view')",
-                )
-                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
-            let objects: Vec<(String, String, Option<String>)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?
-                .collect::<std::result::Result<_, _>>()
-                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
-            for (kind, name, sql) in &objects {
-                let legit = kind == "trigger"
-                    && sql
-                        .as_deref()
-                        .is_some_and(|sql| is_legit_fts_trigger(name, sql));
-                if !legit {
-                    return Err(MemoryError::IntegrityCheckFailed(format!(
-                        "source contains unexpected {kind} {name:?}; \
-                         refusing to restore active SQL from a backup"
-                    )));
-                }
-            }
+
+        // 1. Copy + validate the copy; destination untouched so far.
+        let mut tmp = temp_sibling(&dest);
+        while std::fs::symlink_metadata(&tmp).is_ok() {
+            tmp = temp_sibling(&dest);
+        }
+        if let Err(e) = prepare_restore_temp(src, &tmp) {
+            cleanup_temp_db(&tmp);
+            return Err(e);
         }
 
-        // Close current connection, swap files, reopen.
+        // 2. Concurrency gate on the destination.
+        let gate = (|| -> Result<Connection> {
+            let (busy, _, _): (i64, i64, i64) =
+                self.conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+            if busy != 0 {
+                return Err(MemoryError::RestoreDestBusy(dest.clone()));
+            }
+            let probe = Connection::open(&dest)?;
+            probe.busy_timeout(Duration::ZERO)?;
+            probe.execute_batch("BEGIN EXCLUSIVE").map_err(|e| {
+                if is_busy_error(&e) {
+                    MemoryError::RestoreDestBusy(dest.clone())
+                } else {
+                    MemoryError::Sql(e)
+                }
+            })?;
+            Ok(probe)
+        })();
+        let probe = match gate {
+            Ok(probe) => probe,
+            Err(e) => {
+                cleanup_temp_db(&tmp);
+                return Err(e);
+            }
+        };
+
+        // 3. Swap. Windows cannot rename over a file the probe (or any
+        // other handle) holds open, so the probe drops first there;
+        // the wider race is documented above.
+        #[cfg(windows)]
+        drop(probe);
         let placeholder = Connection::open_in_memory()?;
         let old = std::mem::replace(&mut self.conn, placeholder);
         drop(old);
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
-            let _ = std::fs::remove_file(sidecar);
+        let swap = (|| -> Result<()> {
+            remove_sidecar_checked(&dest, "-wal")?;
+            remove_sidecar_checked(&dest, "-journal")?;
+            remove_sidecar_checked(&dest, "-shm")?;
+            rename_with_retry(&tmp, &dest)?;
+            fsync_parent_dir(&dest);
+            Ok(())
+        })();
+        #[cfg(not(windows))]
+        drop(probe);
+        if let Err(e) = swap {
+            cleanup_temp_db(&tmp);
+            // Rename did not complete (or a sidecar could not be
+            // removed): the checkpointed old database is still at
+            // `dest`, so reopen it — sidecar removal lost nothing
+            // because the gate checkpoint folded the WAL into main.
+            let _ = self.reopen_dest(&dest);
+            return Err(e);
         }
-        // Copy to a sibling temp file, then rename over dest: a failed
-        // copy never truncates the live database.
-        let tmp = temp_sibling(&dest);
-        let copy_result = std::fs::copy(src, &tmp).and_then(|_| rename_with_retry(&tmp, &dest));
-        if copy_result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        let conn = Connection::open(&dest)?;
+        self.reopen_dest(&dest)?;
+        self.integrity_check()
+    }
+
+    fn reopen_dest(&mut self, dest: &Path) -> Result<()> {
+        let conn = Connection::open(dest)?;
         self.conn = conn;
         self.configure(true)?;
-        self.init_schema()?;
-        copy_result?;
-        self.integrity_check()
+        self.init_schema()
     }
 
     /// Passphrase-encrypted backup via the `age` CLI. Returns
@@ -2398,6 +2468,246 @@ impl MemoryStore {
         let _ = std::fs::remove_file(&tmp);
         result
     }
+}
+
+fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", db.display()))
+}
+
+fn is_busy_error(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _)
+            if matches!(
+                f.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+/// (len, mtime, inode) of main + `-wal` + `-journal`; `None` = absent.
+/// Used to detect a source that changes while it is being copied.
+type SourceStamp = [Option<(u64, Option<SystemTime>, u64)>; 3];
+
+fn source_stamp(src: &Path) -> Result<SourceStamp> {
+    fn stamp(path: &Path) -> std::io::Result<Option<(u64, Option<SystemTime>, u64)>> {
+        match std::fs::metadata(path) {
+            Ok(m) => {
+                #[cfg(unix)]
+                let ino = {
+                    use std::os::unix::fs::MetadataExt;
+                    m.ino()
+                };
+                #[cfg(not(unix))]
+                let ino = 0;
+                Ok(Some((m.len(), m.modified().ok(), ino)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    let main = stamp(src)?.ok_or_else(|| {
+        MemoryError::IntegrityCheckFailed(format!("restore source not found: {}", src.display()))
+    })?;
+    Ok([
+        Some(main),
+        stamp(&sidecar_path(src, "-wal"))?,
+        stamp(&sidecar_path(src, "-journal"))?,
+    ])
+}
+
+/// Copy `src` to a freshly created owner-only `dst` (`create_new`, so a
+/// pre-planted symlink at `dst` is never followed) and fsync it.
+fn copy_file_0600(src: &Path, dst: &Path) -> Result<()> {
+    let mut input = std::fs::File::open(src)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut output = opts.open(dst)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    Ok(())
+}
+
+fn cleanup_temp_db(tmp: &Path) {
+    let _ = std::fs::remove_file(tmp);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(sidecar_path(tmp, suffix));
+    }
+}
+
+/// Copy the restore source (main + `-wal`/`-journal`) to `tmp`,
+/// checkpoint the copy into a single file, validate it, and fsync it.
+/// The source itself is never opened, so its sidecars are not
+/// checkpointed away or otherwise mutated.
+fn prepare_restore_temp(src: &Path, tmp: &Path) -> Result<()> {
+    // Copy, refusing a source that changes under us (active writer):
+    // main/WAL copied at different instants could otherwise mix page
+    // generations. A torn copy that still passes integrity_check is
+    // the residual risk if a writer mutates in place without changing
+    // size/mtime/inode — quiesce the writer for a guaranteed snapshot.
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let before = source_stamp(src)?;
+        let copy = (|| -> Result<()> {
+            copy_file_0600(src, tmp)?;
+            for suffix in ["-wal", "-journal"] {
+                let sidecar = sidecar_path(src, suffix);
+                if sidecar.exists() {
+                    copy_file_0600(&sidecar, &sidecar_path(tmp, suffix))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = copy {
+            cleanup_temp_db(tmp);
+            return Err(e);
+        }
+        if source_stamp(src)? == before {
+            break;
+        }
+        cleanup_temp_db(tmp);
+        if attempt >= 3 {
+            return Err(MemoryError::Invalid(
+                "restore source changed while copying (active writer?); \
+                 retry when it is idle"
+                    .into(),
+            ));
+        }
+    }
+
+    // Checkpoint + validate the COPY (read-write open is safe here:
+    // it is our temp file, and recovery folds the copied WAL/journal
+    // into it). `-shm` is deliberately not copied; SQLite rebuilds it.
+    {
+        let check =
+            Connection::open(tmp).map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
+        let (busy, _, _): (i64, i64, i64) = check
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
+        if busy != 0 {
+            return Err(MemoryError::IntegrityCheckFailed(
+                "could not checkpoint restore copy".into(),
+            ));
+        }
+        validate_restore_db(&check)?;
+    }
+    // The temp must travel as one file: a leftover non-empty temp WAL
+    // would mean frames the rename leaves behind.
+    for suffix in ["-wal", "-journal", "-shm"] {
+        let sidecar = sidecar_path(tmp, suffix);
+        match std::fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let empty = std::fs::metadata(&sidecar)
+                    .map(|m| m.len() == 0)
+                    .unwrap_or(false);
+                if suffix != "-shm" && !empty {
+                    return Err(MemoryError::Io(e));
+                }
+            }
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(tmp)?
+        .sync_all()?;
+    Ok(())
+}
+
+/// Integrity + schema + no-active-SQL validation of a restore
+/// candidate (the copied temp, never the source file).
+fn validate_restore_db(check: &Connection) -> Result<()> {
+    check_integrity(check)?;
+    // QA-MEM-03/QA-REV-04: a table merely named `entries` is not a
+    // locus-memory DB, and a planted expression index / generated
+    // column would bloat the DB on every insert after restore.
+    // Validate the whole schema against what init_schema creates.
+    validate_restore_schema(check)?;
+    // QA-SEC-09: a backup carrying its own triggers/views would keep
+    // executing attacker SQL inside the live store after restore
+    // (e.g. a trigger rewriting bodies on insert). Reject any view,
+    // and any trigger that is not byte-for-byte (modulo
+    // whitespace/case) one of the three FTS sync triggers init_schema
+    // creates — a same-named trigger with a different body is
+    // rejected too.
+    let mut stmt = check
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master \
+             WHERE type IN ('trigger', 'view')",
+        )
+        .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
+    let objects: Vec<(String, String, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
+    for (kind, name, sql) in &objects {
+        let legit = kind == "trigger"
+            && sql
+                .as_deref()
+                .is_some_and(|sql| is_legit_fts_trigger(name, sql));
+        if !legit {
+            return Err(MemoryError::IntegrityCheckFailed(format!(
+                "source contains unexpected {kind} {name:?}; \
+                 refusing to restore active SQL from a backup"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Remove a destination sidecar before the rename, checked: a leftover
+/// `-wal`/`-journal` with frames would be replayed into the restored
+/// file. Only provably harmless leftovers may stay (empty WAL/journal
+/// after the gate checkpoint, or `-shm` with no WAL frames — e.g.
+/// locked by another handle on Windows).
+fn remove_sidecar_checked(dest: &Path, suffix: &str) -> Result<()> {
+    let sidecar = sidecar_path(dest, suffix);
+    match std::fs::remove_file(&sidecar) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            let harmless = match suffix {
+                "-shm" => std::fs::metadata(sidecar_path(dest, "-wal"))
+                    .map(|m| m.len() == 0)
+                    .unwrap_or(true),
+                _ => std::fs::metadata(&sidecar)
+                    .map(|m| m.len() == 0)
+                    .unwrap_or(false),
+            };
+            if harmless {
+                Ok(())
+            } else {
+                Err(MemoryError::Io(e))
+            }
+        }
+    }
+}
+
+/// Best-effort fsync of the destination's parent directory so the
+/// rename itself is durable (unix; no-op elsewhere).
+fn fsync_parent_dir(dest: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = match dest.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dest;
 }
 
 /// Restrict a plaintext temp DB to owner-only (unix).
@@ -3543,6 +3853,137 @@ mod tests {
             mem.restore_from(&backup),
             Err(MemoryError::RestoreRequiresFileDb)
         ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_includes_uncheckpointed_source_wal() {
+        // Source store stays OPEN with data only in its -wal (no
+        // checkpoint): restore must copy main+wal, not drop the WAL
+        // data, and must not checkpoint/mutate the source.
+        let dir = temp_dir("restore-wal-src");
+        let src_db = dir.join("source.db");
+        let src = MemoryStore::open(&src_db).unwrap();
+        src.conn
+            .execute_batch("PRAGMA wal_autocheckpoint = 0")
+            .unwrap();
+        src.add(&entry("global", "Dari WAL", "walrus belum checkpoint"))
+            .unwrap();
+        let src_wal = sidecar_path(&src_db, "-wal");
+        assert!(
+            std::fs::metadata(&src_wal).map(|m| m.len()).unwrap_or(0) > 0,
+            "precondition: source data lives in a non-empty -wal"
+        );
+
+        let dest_db = dir.join("dest.db");
+        let mut dest = MemoryStore::open(&dest_db).unwrap();
+        dest.add(&entry("global", "Lama", "data lama dest"))
+            .unwrap();
+        dest.restore_from(&src_db).unwrap();
+        assert_eq!(dest.count(None).unwrap(), 1);
+        assert_eq!(dest.search("walrus", &["global"], 10).unwrap().len(), 1);
+        assert!(dest.search("lama", &["global"], 10).unwrap().is_empty());
+        // Source untouched: wal still there, store still coherent.
+        assert!(
+            std::fs::metadata(&src_wal).map(|m| m.len()).unwrap_or(0) > 0,
+            "restore must not checkpoint away the source -wal"
+        );
+        assert_eq!(src.count(None).unwrap(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest_db).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "restored file is owner-only");
+        }
+        // Restoring from the destination's own sidecar is refused.
+        let dest_wal = sidecar_path(&dest_db, "-wal");
+        if dest_wal.exists() {
+            assert!(matches!(
+                dest.restore_from(&dest_wal),
+                Err(MemoryError::Invalid(_))
+            ));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_refused_while_other_connection_writes() {
+        let dir = temp_dir("restore-busy");
+        let backup = dir.join("backup.db");
+        {
+            let b = MemoryStore::open(&backup).unwrap();
+            b.add(&entry("global", "Backup", "isi backup walrus"))
+                .unwrap();
+        }
+        let db = dir.join("memory.db");
+        let mut store = MemoryStore::open(&db).unwrap();
+        store
+            .add(&entry("global", "Live", "data live penting"))
+            .unwrap();
+        // Second store on the same file, holding a write transaction.
+        let other = MemoryStore::open(&db).unwrap();
+        other
+            .conn
+            .execute_batch(
+                "BEGIN IMMEDIATE; \
+                 UPDATE entries SET body = 'sedang ditulis' WHERE title = 'Live'",
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                store.restore_from(&backup),
+                Err(MemoryError::RestoreDestBusy(_))
+            ),
+            "restore under another writer must be refused"
+        );
+        // Destination intact (still the live DB, writer's txn unseen).
+        assert_eq!(store.count(None).unwrap(), 1);
+        assert_eq!(store.search("penting", &["global"], 10).unwrap().len(), 1);
+        other.conn.execute_batch("ROLLBACK").unwrap();
+        drop(other);
+        // Once idle/closed, restore proceeds.
+        store.restore_from(&backup).unwrap();
+        assert_eq!(store.search("walrus", &["global"], 10).unwrap().len(), 1);
+        assert!(store.search("penting", &["global"], 10).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_leaves_no_stale_wal_resurrecting_old_data() {
+        // Destination has uncheckpointed WAL frames for the old data;
+        // after restore + reopen, old data must not come back.
+        let dir = temp_dir("restore-stale-wal");
+        let backup = dir.join("backup.db");
+        {
+            let b = MemoryStore::open(&backup).unwrap();
+            b.add(&entry("global", "Baru", "data baru pengganti"))
+                .unwrap();
+        }
+        let db = dir.join("memory.db");
+        let mut store = MemoryStore::open(&db).unwrap();
+        store
+            .conn
+            .execute_batch("PRAGMA wal_autocheckpoint = 0")
+            .unwrap();
+        store
+            .add(&entry("global", "Lama", "walrus lama jangan bangkit"))
+            .unwrap();
+        assert!(
+            std::fs::metadata(sidecar_path(&db, "-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0)
+                > 0,
+            "precondition: old data has live WAL frames"
+        );
+        store.restore_from(&backup).unwrap();
+        assert_eq!(store.count(None).unwrap(), 1);
+        assert!(store.search("bangkit", &["global"], 10).unwrap().is_empty());
+        drop(store);
+        let store = MemoryStore::open(&db).unwrap();
+        store.integrity_check().unwrap();
+        assert_eq!(store.count(None).unwrap(), 1);
+        assert!(store.search("bangkit", &["global"], 10).unwrap().is_empty());
+        assert_eq!(store.search("pengganti", &["global"], 10).unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
