@@ -148,16 +148,18 @@ Command names only — the CLI is being built and flags are not final:
 locus init     # create ~/.locus/, default config + profiles
 locus doctor   # probe Herdr stack + engine CLIs, report what is missing
 locus agents   # roster; check each agent's engine before launching
-locus launch   # start Michie on her configured engine chain
+locus launch --approve   # start Michie (launch always needs explicit --approve)
 ```
 
 `locus launch` does not open a Herdr workspace; it runs the agent's
-engine CLI directly. The default roster points at `agy` (fallback
+engine CLI directly. Every launch needs explicit `--approve`:
+without it, locus prints the agent/engine/cwd/sandbox that would
+run and spawns nothing. The default roster points at `agy` (fallback
 `claude`, which has no LOCUS adapter yet): if you only have e.g.
 `codex` installed, edit `engine` for the agents in
 `~/.locus/config.toml` first, or launch will report every engine
 unavailable. `locus doctor` exits 0 when components are merely
-missing — exit 1 means broken config/memory DB — so read its output
+missing — exit 1 means broken config/tasks/inbox/memory DB — so read its output
 instead of trusting `$?` alone. `locus init` is idempotent and never
 overwrites an existing config/tasks/inbox; running commands before
 `init` uses built-in defaults and says so.

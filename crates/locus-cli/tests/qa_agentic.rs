@@ -129,7 +129,7 @@ fn memory_unknown_agent_namespace_rejected() {
 fn memory_search_before_init_creates_nothing() {
     let h = TempHome::new("preinit");
     let home = h.0.join("belum-init");
-    let out = ok(&home, &["memory", "search", "apa"]);
+    let out = ok(&home, &["memory", "search", "apa", "--all-namespaces"]);
     assert!(out.contains("no matches"), "{out}");
     assert!(!home.exists(), "search created {}", home.display());
 }
@@ -179,7 +179,7 @@ fn launch_enforces_worker_cap_and_status_is_live() {
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
     let spawn_launch = |agent: &str| {
-        locus(&h.0, &["launch", "--agent", agent, "--headless", "--prompt", "kerja", "--timeout", "20"])
+        locus(&h.0, &["launch", "--agent", agent, "--approve", "--headless", "--prompt", "kerja", "--timeout", "20"])
             .env("PATH", &path_env)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -204,7 +204,7 @@ fn launch_enforces_worker_cap_and_status_is_live() {
     );
     let third = locus(
         &h.0,
-        &["launch", "--agent", "alexandra", "--headless", "--prompt", "kerja", "--timeout", "20"],
+        &["launch", "--agent", "alexandra", "--approve", "--headless", "--prompt", "kerja", "--timeout", "20"],
     )
     .env("PATH", &path_env)
     .output()
@@ -214,7 +214,7 @@ fn launch_enforces_worker_cap_and_status_is_live() {
     assert!(err.contains("worker"), "cap error unclear: {err}");
     let coord = locus(
         &h.0,
-        &["launch", "--agent", "michie", "--headless", "--prompt", "koordinasi", "--timeout", "20"],
+        &["launch", "--agent", "michie", "--approve", "--headless", "--prompt", "koordinasi", "--timeout", "20"],
     )
     .env("PATH", &path_env)
     .output()

@@ -159,7 +159,7 @@ fn corrupt_memory_db_is_broken_not_silently_reset() {
     let garbage = b"BUKAN SQLITE".repeat(200);
     std::fs::write(&db, &garbage).unwrap();
     assert_fails_cleanly(&home.0, &["doctor"], "BROKEN");
-    assert_fails_cleanly(&home.0, &["memory", "search", "zebra"], "memory");
+    assert_fails_cleanly(&home.0, &["memory", "search", "zebra", "--all-namespaces"], "memory");
     assert_eq!(
         std::fs::read(&db).unwrap(),
         garbage,
@@ -197,10 +197,10 @@ fn invalid_restore_never_touches_current_entries() {
     let good = std::fs::read(&backup).unwrap();
     std::fs::write(&truncated, &good[..good.len().min(2000)]).unwrap();
     for src in [&garbage, &truncated, &home.0.join("tidak-ada.db")] {
-        let out = run(&home.0, &["memory", "restore", src.to_str().unwrap()]);
+        let out = run(&home.0, &["memory", "restore", src.to_str().unwrap(), "--yes"]);
         assert!(!out.status.success(), "restore {src:?} must fail");
         assert!(
-            run_ok(&home.0, &["memory", "search", "wombat"]).contains("Jaga"),
+            run_ok(&home.0, &["memory", "search", "wombat", "--all-namespaces"]).contains("Jaga"),
             "current entries lost after invalid restore from {src:?}"
         );
     }
@@ -208,7 +208,7 @@ fn invalid_restore_never_touches_current_entries() {
     let self_db = home.0.join("memory.db");
     assert_fails_cleanly(
         &home.0,
-        &["memory", "restore", self_db.to_str().unwrap()],
+        &["memory", "restore", self_db.to_str().unwrap(), "--yes"],
         "current database",
     );
 }
@@ -251,7 +251,7 @@ fn empty_path_doctor_github_launch_degrade_gracefully() {
 
     let launch = locus(
         &home.0,
-        &["launch", "--agent", "sweet", "--headless", "--prompt", "halo"],
+        &["launch", "--agent", "sweet", "--approve", "--headless", "--prompt", "halo"],
     )
     .env("PATH", "")
     .output()
