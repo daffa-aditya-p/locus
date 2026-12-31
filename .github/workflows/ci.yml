@@ -70,7 +70,26 @@ jobs:
 
       - name: Test workspace
         # -j2 keeps memory bounded on the small standard runners.
-        run: cargo test --workspace -j2
+        # --no-fail-fast: one red binary must not hide failures in
+        # later binaries (windows memory tests sat behind an engine
+        # failure for a whole run). On failure, re-emit the failing
+        # test names and panic locations as ::error:: annotations:
+        # annotations are readable without log access, so a red run
+        # is diagnosable from the public API alone.
+        shell: bash
+        run: |
+          cargo test --workspace -j2 --no-fail-fast 2>&1 | tee test-output.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          fi
+          grep -E '^test .* FAILED$' test-output.log | head -n 10 | while IFS= read -r line; do
+            echo "::error::${line//%/%25}"
+          done || true
+          grep -E 'panicked at' test-output.log | head -n 10 | while IFS= read -r line; do
+            echo "::error::${line//%/%25}"
+          done || true
+          exit "$status"
 
       - name: Build release binary
         run: cargo build --release -p locus-cli -j2
