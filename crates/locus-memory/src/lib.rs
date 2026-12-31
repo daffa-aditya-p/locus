@@ -345,7 +345,7 @@ fn key_components(key: &str) -> Vec<String> {
         comps.push(normalized.to_string());
     }
     let mut comps = Vec::new();
-    for segment in key.split(|c| matches!(c, '_' | '-' | '.' | ' ')) {
+    for segment in key.split(['_', '-', '.', ' ']) {
         let chars: Vec<char> = segment.chars().collect();
         let mut start = 0;
         for i in 1..chars.len() {
@@ -2184,45 +2184,13 @@ impl MemoryStore {
             let check = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
             check_integrity(&check)?;
-            let has_entries: i64 = check
-                .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='entries'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
-            if has_entries == 0 {
-                return Err(MemoryError::IntegrityCheckFailed(
-                    "source has no `entries` table; not a locus-memory backup".into(),
-                ));
-            }
-            // A table merely named `entries` is not a locus-memory DB:
-            // require every column the store reads, before touching the
-            // live file. (QA-MEM-03: a fake-schema source used to pass,
-            // replace the live DB, then fail init_schema, destroying it.)
-            let mut stmt = check
-                .prepare("PRAGMA table_info(entries)")
-                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
-            let cols: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?
-                .collect::<std::result::Result<_, _>>()
-                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
-            const REQUIRED: &[&str] = &[
-                "id", "namespace", "agent_id", "kind", "title", "body", "source",
-                "provenance", "trust", "pinned", "flagged", "created_at", "updated_at",
-            ];
-            let missing: Vec<&str> = REQUIRED
-                .iter()
-                .filter(|c| !cols.iter().any(|x| x == *c))
-                .copied()
-                .collect();
-            if !missing.is_empty() {
-                return Err(MemoryError::IntegrityCheckFailed(format!(
-                    "source `entries` table is missing columns {missing:?}; \
-                     not a locus-memory backup"
-                )));
-            }
+            // QA-MEM-03/QA-REV-04: a table merely named `entries`
+            // is not a locus-memory DB, and a planted expression
+            // index / generated column would bloat the DB on every
+            // insert after restore. Validate the whole schema
+            // against what init_schema creates, before touching the
+            // live file.
+            validate_restore_schema(&check)?;
             // QA-SEC-09: a backup carrying its own triggers/views would
             // keep executing attacker SQL inside the live store after
             // restore (e.g. a trigger rewriting bodies on insert).
@@ -2426,6 +2394,383 @@ fn parse_markdown_sections(markdown: &str) -> Vec<(String, String)> {
     }
     sections.retain(|(title, _)| !title.is_empty());
     sections
+}
+
+/// Validate a restore source's schema against exactly what
+/// `init_schema` creates (QA-REV-04). A planted expression index
+/// (`CREATE INDEX … ON entries(zeroblob(…))`) or generated column
+/// (`… AS (zeroblob(…)) STORED`) passes `integrity_check` and then
+/// inflates the database on every insert, so anything outside the
+/// expected schema is rejected: unknown tables, extra/generated/
+/// mistyped `entries` columns, CHECK/FK/COLLATE/expression-default
+/// tampering, a non-standard FTS definition or shadow schema, and
+/// any index other than the two `init_schema` indexes, the
+/// `UNIQUE(namespace, title)` autoindex, and the FTS5 shadow
+/// autoindexes — each checked for origin, uniqueness, partiality,
+/// key columns, order, and collation, so an expression index hiding
+/// under a legit name is caught too. Missing `idx_entries_*`/FTS
+/// objects are fine (older backups; `init_schema` recreates them),
+/// as is a missing `pinned_by` (migration adds it).
+fn validate_restore_schema(conn: &Connection) -> Result<()> {
+    fn fail(msg: String) -> MemoryError {
+        MemoryError::IntegrityCheckFailed(msg)
+    }
+    fn sql_err(e: rusqlite::Error) -> MemoryError {
+        MemoryError::IntegrityCheckFailed(e.to_string())
+    }
+
+    // --- tables: only entries + the FTS5 virtual table and shadows ---
+    let tables: Vec<(String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(sql_err)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(sql_err)?
+    };
+    const ALLOWED_TABLES: &[&str] = &[
+        "entries",
+        "entries_fts",
+        "entries_fts_data",
+        "entries_fts_idx",
+        "entries_fts_docsize",
+        "entries_fts_config",
+    ];
+    for (name, _) in &tables {
+        if !ALLOWED_TABLES.contains(&name.as_str()) {
+            return Err(fail(format!(
+                "source contains unexpected table {name:?}; \
+                 not a locus-memory backup"
+            )));
+        }
+    }
+    if !tables.iter().any(|(n, _)| n == "entries") {
+        return Err(fail(
+            "source has no `entries` table; not a locus-memory backup".into(),
+        ));
+    }
+    // FTS objects are all-or-none: a partial set cannot be repaired
+    // by init_schema (CREATE VIRTUAL TABLE IF NOT EXISTS no-ops).
+    let fts_present = ALLOWED_TABLES[1..]
+        .iter()
+        .filter(|n| tables.iter().any(|(t, _)| t == *n))
+        .count();
+    if fts_present != 0 && fts_present != ALLOWED_TABLES.len() - 1 {
+        return Err(fail(
+            "source has a partial FTS5 schema; not a locus-memory backup".into(),
+        ));
+    }
+
+    // --- table SQL: no generated/CHECK/FK/COLLATE tampering, and the
+    // FTS virtual table must be the exact definition init_schema uses ---
+    for (name, sql) in &tables {
+        let Some(sql) = sql.as_deref() else {
+            return Err(fail(format!("source table {name:?} has no schema SQL")));
+        };
+        if name == "entries_fts" {
+            let normalized: String = sql
+                .chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, '\'' | '"' | '`' | '[' | ']'))
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if normalized
+                != "createvirtualtableentries_ftsusingfts5(title,body,\
+                    content=entries,content_rowid=id)"
+            {
+                return Err(fail(
+                    "source `entries_fts` is not the expected FTS5 table; \
+                     refusing to restore"
+                        .into(),
+                ));
+            }
+            continue;
+        }
+        let normalized = format!(
+            " {} ",
+            sql.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+        );
+        if !normalized.starts_with(" create table ")
+            || normalized.contains(" generated ")
+            || normalized.contains(" check")
+            || normalized.contains(" foreign key")
+            || normalized.contains(" references")
+            || normalized.contains(" collate")
+        {
+            return Err(fail(format!(
+                "source table {name:?} has a non-standard definition; \
+                 refusing to restore"
+            )));
+        }
+    }
+
+    // --- columns: exact set, types, PK, no generated columns ---
+    // (name, type, pk position, hidden flag, optional)
+    type ColumnSpec = (&'static str, &'static str, i64, i64, bool);
+    const ENTRIES_COLUMNS: &[ColumnSpec] = &[
+        ("id", "INTEGER", 1, 0, false),
+        ("namespace", "TEXT", 0, 0, false),
+        ("agent_id", "TEXT", 0, 0, false),
+        ("kind", "TEXT", 0, 0, false),
+        ("title", "TEXT", 0, 0, false),
+        ("body", "TEXT", 0, 0, false),
+        ("source", "TEXT", 0, 0, false),
+        ("provenance", "TEXT", 0, 0, false),
+        ("trust", "TEXT", 0, 0, false),
+        ("pinned", "INTEGER", 0, 0, false),
+        ("pinned_by", "TEXT", 0, 0, true),
+        ("flagged", "INTEGER", 0, 0, false),
+        ("created_at", "INTEGER", 0, 0, false),
+        ("updated_at", "INTEGER", 0, 0, false),
+    ];
+    const FTS_COLUMNS: &[(&str, &[ColumnSpec])] = &[
+        (
+            "entries_fts",
+            &[
+                ("title", "", 0, 0, false),
+                ("body", "", 0, 0, false),
+                ("entries_fts", "", 0, 1, false),
+                ("rank", "", 0, 1, false),
+            ],
+        ),
+        (
+            "entries_fts_data",
+            &[("id", "INTEGER", 1, 0, false), ("block", "BLOB", 0, 0, false)],
+        ),
+        (
+            "entries_fts_idx",
+            &[
+                ("segid", "", 1, 0, false),
+                ("term", "", 2, 0, false),
+                ("pgno", "", 0, 0, false),
+            ],
+        ),
+        (
+            "entries_fts_docsize",
+            &[("id", "INTEGER", 1, 0, false), ("sz", "BLOB", 0, 0, false)],
+        ),
+        (
+            "entries_fts_config",
+            &[("k", "", 1, 0, false), ("v", "", 0, 0, false)],
+        ),
+    ];
+    let validate_columns = |table: &str, expected: &[ColumnSpec]| -> Result<()> {
+        // table is always one of the internal constants above.
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_xinfo({table})"))
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(sql_err)?;
+        let cols: Vec<(String, String, Option<String>, i64, i64)> = rows
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql_err)?;
+        for (name, ty, dflt, pk, hidden) in &cols {
+            // hidden 2/3 = generated virtual/stored column: the
+            // zeroblob bloat vector, whatever it is named.
+            if *hidden == 2 || *hidden == 3 {
+                return Err(fail(format!(
+                    "source table {table:?} has generated column {name:?}; \
+                     refusing to restore"
+                )));
+            }
+            let Some(spec) = expected
+                .iter()
+                .find(|(n, ..)| n.eq_ignore_ascii_case(name))
+            else {
+                return Err(fail(format!(
+                    "source table {table:?} has unexpected column {name:?}; \
+                     not a locus-memory backup"
+                )));
+            };
+            if !ty.trim().eq_ignore_ascii_case(spec.1) || *pk != spec.2 || *hidden != spec.3 {
+                return Err(fail(format!(
+                    "source column {table}.{name} has non-standard type/pk; \
+                     refusing to restore"
+                )));
+            }
+            if let Some(dflt) = dflt {
+                // SQLite stores DEFAULT (zeroblob(…)) as `zeroblob(…)`
+                // in table_xinfo: a paren outside a string literal is
+                // an expression default.
+                let dflt = dflt.trim();
+                if !dflt.starts_with('\'') && dflt.contains('(') {
+                    return Err(fail(format!(
+                        "source column {table}.{name} has an expression default; \
+                         refusing to restore"
+                    )));
+                }
+            }
+        }
+        let missing: Vec<&str> = expected
+            .iter()
+            .filter(|(n, _, _, _, optional)| {
+                !optional && !cols.iter().any(|(c, ..)| c.eq_ignore_ascii_case(n))
+            })
+            .map(|(n, ..)| *n)
+            .collect();
+        if !missing.is_empty() {
+            return Err(fail(format!(
+                "source table {table:?} is missing columns {missing:?}; \
+                 not a locus-memory backup"
+            )));
+        }
+        Ok(())
+    };
+    validate_columns("entries", ENTRIES_COLUMNS)?;
+    if fts_present > 0 {
+        for (table, columns) in FTS_COLUMNS {
+            validate_columns(table, columns)?;
+        }
+    }
+
+    // --- indexes: only init_schema's, the UNIQUE autoindex, and the
+    // FTS5 shadow autoindexes, each with its exact shape ---
+    // (name, table, unique, origin, key columns, required)
+    type IndexSpec = (&'static str, &'static str, i64, &'static str, &'static [&'static str], bool);
+    const EXPECTED_INDEXES: &[IndexSpec] = &[
+        ("idx_entries_namespace", "entries", 0, "c", &["namespace"], false),
+        (
+            "idx_entries_pinned",
+            "entries",
+            0,
+            "c",
+            &["namespace", "pinned"],
+            false,
+        ),
+        (
+            "sqlite_autoindex_entries_1",
+            "entries",
+            1,
+            "u",
+            &["namespace", "title"],
+            true,
+        ),
+        (
+            "sqlite_autoindex_entries_fts_idx_1",
+            "entries_fts_idx",
+            1,
+            "pk",
+            &["segid", "term"],
+            false,
+        ),
+        (
+            "sqlite_autoindex_entries_fts_config_1",
+            "entries_fts_config",
+            1,
+            "pk",
+            &["k"],
+            false,
+        ),
+    ];
+    let indexes: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(sql_err)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(sql_err)?
+    };
+    for (name, tbl) in &indexes {
+        if !EXPECTED_INDEXES
+            .iter()
+            .any(|(n, t, ..)| *n == name && *t == tbl)
+        {
+            return Err(fail(format!(
+                "source contains unexpected index {name:?} on {tbl:?}; \
+                 refusing to restore non-standard indexes"
+            )));
+        }
+    }
+    for (name, tbl, unique, origin, keys, required) in EXPECTED_INDEXES {
+        if !indexes.iter().any(|(n, t)| n == name && t == tbl) {
+            if *required {
+                return Err(fail(
+                    "source is missing the UNIQUE(namespace, title) index; \
+                     not a locus-memory backup"
+                        .to_string(),
+                ));
+            }
+            continue;
+        }
+        // index_list/index_xinfo take internal constant names only.
+        let listed: Vec<(String, i64, String, i64)> = {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA index_list({tbl})"))
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .map_err(sql_err)?;
+            rows.collect::<std::result::Result<_, _>>()
+                .map_err(sql_err)?
+        };
+        let Some((_, got_unique, got_origin, partial)) =
+            listed.iter().find(|(n, ..)| n == name)
+        else {
+            return Err(fail(format!("source index {name:?} is malformed")));
+        };
+        if got_unique != unique || got_origin != origin || *partial != 0 {
+            return Err(fail(format!(
+                "source index {name:?} has a non-standard definition; \
+                 refusing to restore"
+            )));
+        }
+        let xinfo: Vec<(i64, Option<String>, i64, String, i64)> = {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA index_xinfo({name})"))
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })
+                .map_err(sql_err)?;
+            rows.collect::<std::result::Result<_, _>>()
+                .map_err(sql_err)?
+        };
+        // cid -2 marks an expression key (the zeroblob vector), even
+        // under a legit index name.
+        if xinfo.iter().any(|(cid, ..)| *cid == -2) {
+            return Err(fail(format!(
+                "source index {name:?} is an expression index; \
+                 refusing to restore"
+            )));
+        }
+        let key_cols: Vec<String> = xinfo
+            .iter()
+            .filter(|(.., key)| *key == 1)
+            .map(|(_, col, ..)| col.clone().unwrap_or_default().to_ascii_lowercase())
+            .collect();
+        let shape_ok = key_cols.len() == keys.len()
+            && key_cols
+                .iter()
+                .zip(keys.iter())
+                .all(|(got, want)| got == want)
+            && xinfo
+                .iter()
+                .filter(|(.., key)| *key == 1)
+                .all(|(_, _, desc, coll, _)| *desc == 0 && coll.eq_ignore_ascii_case("BINARY"));
+        if !shape_ok {
+            return Err(fail(format!(
+                "source index {name:?} has non-standard key columns; \
+                 refusing to restore"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The only triggers a locus-memory DB may contain: the FTS5 sync
@@ -3468,6 +3813,144 @@ mod tests {
         store.add(&entry("global", "Tambahan", "setelah backup")).unwrap();
         store.restore_from(&good).unwrap();
         assert_eq!(store.count(None).unwrap(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_rev04_rejects_expression_index_and_generated_column() {
+        // QA-REV-04: expression index / generated column zeroblob
+        // lolos integrity_check tapi membengkakkan DB tiap insert;
+        // restore harus menolaknya, DB aktif utuh, backup sah lolos.
+        let dir = temp_dir("rev04-restore");
+        let db = dir.join("memory.db");
+        let mut store = MemoryStore::open(&db).unwrap();
+        store.add(&entry("global", "Asli", "data asli penting")).unwrap();
+        let good = dir.join("good.db");
+        store.backup_to(&good).unwrap();
+
+        // Backup lama yang sah: tanpa pinned_by dan tanpa idx_*
+        // (init_schema membuat ulang keduanya) tetap restore.
+        let old = dir.join("old.db");
+        std::fs::copy(&good, &old).unwrap();
+        {
+            let conn = Connection::open(&old).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_entries_namespace; \
+                 DROP INDEX idx_entries_pinned; \
+                 ALTER TABLE entries DROP COLUMN pinned_by;",
+            )
+            .unwrap();
+        }
+        store.restore_from(&old).unwrap();
+        assert_eq!(store.count(None).unwrap(), 1);
+        store
+            .add(&entry("global", "Sesudah Old", "tulis tetap jalan"))
+            .unwrap();
+        assert_eq!(store.count(None).unwrap(), 2);
+
+        for (tag, ddl) in [
+            (
+                "expression-index",
+                "CREATE INDEX jahat ON entries(zeroblob(100000))",
+            ),
+            (
+                // Nama sah, isi expression: allowlist nama saja tidak cukup.
+                "expression-index-samaran",
+                "DROP INDEX idx_entries_namespace; \
+                 CREATE INDEX idx_entries_namespace ON entries(zeroblob(100000))",
+            ),
+            ("index-biasa-ekstra", "CREATE INDEX jahat ON entries(body)"),
+            (
+                "generated-virtual",
+                "ALTER TABLE entries ADD COLUMN jahat BLOB \
+                 GENERATED ALWAYS AS (zeroblob(100000)) VIRTUAL",
+            ),
+            (
+                "kolom-ekstra",
+                "ALTER TABLE entries ADD COLUMN jahat BLOB",
+            ),
+            (
+                "generated-di-shadow-fts",
+                "ALTER TABLE entries_fts_data ADD COLUMN jahat BLOB \
+                 AS (zeroblob(100000)) VIRTUAL",
+            ),
+            ("tabel-ekstra", "CREATE TABLE jahat (x BLOB)"),
+        ] {
+            let evil = dir.join(format!("{tag}.db"));
+            std::fs::copy(&good, &evil).unwrap();
+            {
+                let conn = Connection::open(&evil).unwrap();
+                conn.execute_batch(ddl).unwrap();
+            }
+            assert!(
+                matches!(
+                    store.restore_from(&evil),
+                    Err(MemoryError::IntegrityCheckFailed(_))
+                ),
+                "{tag} harus ditolak"
+            );
+            assert_eq!(store.count(None).unwrap(), 2, "{tag}: live DB utuh");
+            assert_eq!(
+                store.search("asli", &["global"], 10).unwrap()[0].entry.body,
+                "data asli penting",
+                "{tag}: isi live DB utuh"
+            );
+        }
+
+        // Skema entries dibuat ulang: generated STORED column
+        // (tanpa kata GENERATED, hidden=3) dan expression default
+        // zeroblob pada kolom sah sama-sama ditolak.
+        for (tag, agent_id_def, extra_col) in [
+            ("generated-stored", "agent_id TEXT", ", jahat BLOB AS (zeroblob(100000)) STORED"),
+            (
+                "default-ekspresi",
+                "agent_id TEXT DEFAULT (zeroblob(100000))",
+                "",
+            ),
+        ] {
+            let evil = dir.join(format!("{tag}.db"));
+            {
+                let conn = Connection::open(&evil).unwrap();
+                conn.execute_batch(&format!(
+                    "CREATE TABLE entries (
+                        id INTEGER PRIMARY KEY,
+                        namespace TEXT NOT NULL,
+                        {agent_id_def},
+                        kind TEXT NOT NULL DEFAULT 'note',
+                        title TEXT NOT NULL,
+                        body TEXT NOT NULL,
+                        source TEXT NOT NULL,
+                        provenance TEXT NOT NULL,
+                        trust TEXT NOT NULL DEFAULT 'external',
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        pinned_by TEXT,
+                        flagged INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                        {extra_col},
+                        UNIQUE(namespace, title)
+                    )"
+                ))
+                .unwrap();
+            }
+            assert!(
+                matches!(
+                    store.restore_from(&evil),
+                    Err(MemoryError::IntegrityCheckFailed(_))
+                ),
+                "{tag} harus ditolak"
+            );
+            assert_eq!(store.count(None).unwrap(), 2, "{tag}: live DB utuh");
+        }
+
+        // Backup sah tetap restore dan insert sesudahnya normal.
+        store.restore_from(&good).unwrap();
+        assert_eq!(store.count(None).unwrap(), 1);
+        store
+            .add(&entry("global", "Sesudah Restore", "insert normal"))
+            .unwrap();
+        assert_eq!(store.count(None).unwrap(), 2);
+        store.integrity_check().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
