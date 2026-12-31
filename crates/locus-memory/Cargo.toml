@@ -6,4 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# locus-core tidak bergantung ke locus-memory, jadi tidak ada siklus:
+# estimator token tunggal tinggal di core, crate ini me-re-export-nya.
+locus-core = { path = "../locus-core" }
 rusqlite = { version = "0.41", features = ["bundled"] }

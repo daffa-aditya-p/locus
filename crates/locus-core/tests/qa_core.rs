@@ -465,10 +465,10 @@ fn token_budget_edges() {
     assert_eq!(estimate_tokens(""), 0);
     assert!(fits_budget("", 0));
     assert!(!fits_budget("a", 0));
-    assert_eq!(estimate_tokens("🎉🎉🎉🎉"), 1);
-    assert_eq!(estimate_tokens("e\u{301}e\u{301}e\u{301}e\u{301}"), 2);
+    assert_eq!(estimate_tokens("🎉🎉🎉🎉"), 4); // 16 UTF-8 bytes / 4
+    assert_eq!(estimate_tokens("e\u{301}e\u{301}e\u{301}e\u{301}"), 3); // 12 bytes / 4
     assert_eq!(estimate_tokens(&"x".repeat(1_000_000)), 250_000);
-    assert_eq!(estimate_tokens_total(["abcd", "", "🎉🎉🎉🎉🎉"]), 3);
+    assert_eq!(estimate_tokens_total(["abcd", "", "🎉🎉🎉🎉🎉"]), 6); // 1 + 0 + 20/4
     assert!(fits_budget(&"x".repeat(8192), 2048));
     assert!(!fits_budget(&"x".repeat(8193), 2048));
 }

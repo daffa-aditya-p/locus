@@ -30,10 +30,10 @@
 //!   identity files): age's passphrase mode is interactive-terminal only,
 //!   so the passphrase variants can only succeed where age can prompt.
 //!
-//! Token estimation: `locus-core` does not expose `estimate_tokens` yet
-//! (it is still a placeholder), so this crate implements a local
-//! bytes/4 estimate ([`estimate_tokens`]). Swap it for the core one when
-//! it lands; budgets here are only as accurate as that estimate.
+//! Token estimation: the single workspace estimator is
+//! [`locus_core::estimate_tokens`] (`ceil(utf8_bytes / 4)`), re-exported
+//! here as [`estimate_tokens`] so existing callers keep working and
+//! budgets mean the same thing in every crate.
 
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashSet;
@@ -199,14 +199,12 @@ fn validate_namespace(ns: &str) -> Result<()> {
     }
 }
 
-/// Local token estimate (UTF-8 bytes/4, rounded up). Byte-based so
-/// CJK/emoji text is not under-counted ~4x the way chars/4 did
-/// (QA-MEM-09: 4000 emoji estimated 1000 tokens, really ~4000).
-/// ASCII (English/Indonesian) is unchanged. `locus-core` has no
-/// `estimate_tokens` yet; replace this with it when it lands.
-pub fn estimate_tokens(text: &str) -> usize {
-    text.len().div_ceil(4)
-}
+/// Token estimate: re-export of the one workspace estimator,
+/// [`locus_core::estimate_tokens`] (`ceil(utf8_bytes / 4)`; byte-based
+/// so CJK/emoji text is not under-counted ~4x the way chars/4 did —
+/// QA-MEM-09). Kept as a re-export for API compatibility; there is no
+/// second implementation in this crate to drift from core.
+pub use locus_core::estimate_tokens;
 
 /// Heuristic flag for instruction-like content (prompt-injection shaped).
 /// Flagging only: content is stored verbatim so provenance/audit stays
