@@ -32,7 +32,7 @@
 //!
 //! Token estimation: `locus-core` does not expose `estimate_tokens` yet
 //! (it is still a placeholder), so this crate implements a local
-//! chars/4 estimate ([`estimate_tokens`]). Swap it for the core one when
+//! bytes/4 estimate ([`estimate_tokens`]). Swap it for the core one when
 //! it lands; budgets here are only as accurate as that estimate.
 
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
@@ -47,6 +47,10 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_TITLE_BYTES: usize = 512;
 /// Hard upper bound for [`MemoryStore::search`] result count.
 pub const MAX_SEARCH_LIMIT: usize = 50;
+/// Per-agent core-memory token budget (pinned entries injected always).
+pub const CORE_TOKEN_BUDGET: usize = 2048;
+/// Per-request retrieved-memory token budget (FTS hits).
+pub const RETRIEVED_TOKEN_BUDGET: usize = 4096;
 /// SQLite busy timeout: how long a writer waits on a locked DB before
 /// erroring. This is the contention handling for concurrent connections.
 pub const BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -195,11 +199,13 @@ fn validate_namespace(ns: &str) -> Result<()> {
     }
 }
 
-/// Local token estimate (chars/4, rounded up). `locus-core` has no
+/// Local token estimate (UTF-8 bytes/4, rounded up). Byte-based so
+/// CJK/emoji text is not under-counted ~4x the way chars/4 did
+/// (QA-MEM-09: 4000 emoji estimated 1000 tokens, really ~4000).
+/// ASCII (English/Indonesian) is unchanged. `locus-core` has no
 /// `estimate_tokens` yet; replace this with it when it lands.
 pub fn estimate_tokens(text: &str) -> usize {
-    let chars = text.chars().count();
-    chars.div_ceil(4)
+    text.len().div_ceil(4)
 }
 
 /// Heuristic flag for instruction-like content (prompt-injection shaped).
@@ -822,6 +828,10 @@ impl MemoryStore {
     /// bm25-ranked (title weighted 10x body), `limit` clamped to
     /// [`MAX_SEARCH_LIMIT`].
     pub fn search(&self, query: &str, namespaces: &[&str], limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_inner(query, namespaces, limit.min(MAX_SEARCH_LIMIT))
+    }
+
+    fn search_inner(&self, query: &str, namespaces: &[&str], limit: usize) -> Result<Vec<SearchHit>> {
         if limit == 0 || namespaces.is_empty() {
             return Ok(Vec::new());
         }
@@ -831,7 +841,7 @@ impl MemoryStore {
         let Some(match_query) = sanitize_fts_query(query) else {
             return Ok(Vec::new());
         };
-        let limit = limit.min(MAX_SEARCH_LIMIT) as i64;
+        let limit = limit as i64;
         let placeholders = vec!["?"; namespaces.len()].join(",");
         let sql = format!(
             "SELECT {cols}, snippet(entries_fts, 1, '[', ']', '…', 16) AS snip,
@@ -869,20 +879,56 @@ impl MemoryStore {
         Ok(hits)
     }
 
-    /// Retrieve memory for an agent under a token budget.
+    /// Retrieve memory for an agent under a total token budget.
     ///
     /// Core first: pinned entries from `agent:<agent_id>` then `global`,
-    /// capped at half the budget. Then FTS5 hits for `query` across
-    /// `agent:<agent_id>` + `global` + `shared` (excluding core items
-    /// already included) fill the remainder, including any core budget
-    /// left unused. Another agent's namespace is never consulted.
-    /// Items that do not fit are skipped (smaller later items may still
-    /// fit) and `truncated` is set.
+    /// capped at half the budget and never above [`CORE_TOKEN_BUDGET`]
+    /// (2048). Then FTS5 hits for `query` across `agent:<agent_id>` +
+    /// `global` + `shared` (excluding core items already included) fill
+    /// the remainder, never above [`RETRIEVED_TOKEN_BUDGET`] (4096) —
+    /// so `retrieve_for(agent, q, 6144)` is exactly the product budget
+    /// split. Another agent's namespace is never consulted. Items that
+    /// do not fit are skipped whole (never cut mid-entry; smaller later
+    /// items may still fit) and `truncated` is set whenever any
+    /// candidate was left out, including candidates beyond the internal
+    /// core/search scan limits.
     pub fn retrieve_for(
         &self,
         agent_id: &str,
         query: &str,
         token_budget: usize,
+    ) -> Result<RetrieveResult> {
+        let core_cap = (token_budget / 2).min(CORE_TOKEN_BUDGET);
+        // Retrieved cap depends on core actually used; pass the total
+        // through and let the inner fn apply both caps.
+        self.retrieve_inner(agent_id, query, core_cap, token_budget, true)
+    }
+
+    /// Retrieve with explicit separate core/retrieved budgets (the
+    /// caller deliberately overrides the 2048/4096 product defaults).
+    pub fn retrieve_for_budgets(
+        &self,
+        agent_id: &str,
+        query: &str,
+        core_budget: usize,
+        retrieved_budget: usize,
+    ) -> Result<RetrieveResult> {
+        self.retrieve_inner(
+            agent_id,
+            query,
+            core_budget,
+            core_budget.saturating_add(retrieved_budget),
+            false,
+        )
+    }
+
+    fn retrieve_inner(
+        &self,
+        agent_id: &str,
+        query: &str,
+        core_cap: usize,
+        total_budget: usize,
+        spec_caps: bool,
     ) -> Result<RetrieveResult> {
         if !valid_suffix(agent_id) {
             return Err(MemoryError::Invalid(format!("invalid agent_id {agent_id:?}")));
@@ -895,25 +941,32 @@ impl MemoryStore {
             retrieved_tokens: 0,
             truncated: false,
         };
-        if token_budget == 0 {
+        if total_budget == 0 {
             result.truncated = true;
             return Ok(result);
         }
 
-        // --- core (pinned, agent + global), cap = half the budget ---
-        let core_cap = token_budget / 2;
+        // --- core (pinned, agent + global) ---
+        // Scan one past the item limit so silently dropping the 201st
+        // pinned entry still sets `truncated` (QA-MEM-04).
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {ENTRY_COLS} FROM entries
              WHERE pinned = 1 AND trust != 'external'
                AND namespace IN (?1, 'global')
              ORDER BY CASE namespace WHEN ?1 THEN 0 ELSE 1 END,
                       updated_at DESC, id DESC
-             LIMIT 200"
+             LIMIT 201"
         ))?;
         let core_rows = stmt.query_map(params![agent_ns], entry_from_row)?;
         let mut included: HashSet<i64> = HashSet::new();
+        let mut scanned = 0usize;
         for row in core_rows {
             let entry = row?;
+            scanned += 1;
+            if scanned > 200 {
+                result.truncated = true;
+                break;
+            }
             let cost = item_cost(&entry);
             if result.core_tokens + cost > core_cap {
                 result.truncated = true;
@@ -931,13 +984,20 @@ impl MemoryStore {
         drop(stmt);
 
         // --- retrieved (FTS), fills whatever budget remains ---
-        let retrieved_cap = token_budget - result.core_tokens;
-        let hits = self.search(
+        let mut retrieved_cap = total_budget.saturating_sub(result.core_tokens);
+        if spec_caps {
+            retrieved_cap = retrieved_cap.min(RETRIEVED_TOKEN_BUDGET);
+        }
+        // One extra hit past the public limit detects "more existed".
+        let hits = self.search_inner(
             query,
             &[agent_ns.as_str(), "global", "shared"],
-            MAX_SEARCH_LIMIT,
+            MAX_SEARCH_LIMIT + 1,
         )?;
-        for hit in hits {
+        if hits.len() > MAX_SEARCH_LIMIT {
+            result.truncated = true;
+        }
+        for hit in hits.into_iter().take(MAX_SEARCH_LIMIT) {
             if included.contains(&hit.entry.id) {
                 continue;
             }
@@ -961,11 +1021,23 @@ impl MemoryStore {
     }
 
     /// Export core memory (pinned `agent:<agent_id>` + `global`) as
-    /// Markdown `## Title` sections, global first. Bodies containing a
-    /// line starting with `## ` will not round-trip through
-    /// [`MemoryStore::import_markdown`] unambiguously (inherent to the
-    /// format); provenance is not embedded in the Markdown.
+    /// Markdown `## Title` sections, global first, capped at
+    /// [`CORE_TOKEN_BUDGET`] estimated tokens: whole entries only, an
+    /// entry that does not fit is skipped (smaller later entries may
+    /// still fit) and a truncation comment is prepended. Bodies
+    /// containing a line starting with `## ` will not round-trip
+    /// through [`MemoryStore::import_markdown`] unambiguously
+    /// (inherent to the format); provenance is not embedded.
     pub fn export_core_markdown(&self, agent_id: &str) -> Result<String> {
+        self.export_core_markdown_with_budget(agent_id, CORE_TOKEN_BUDGET)
+    }
+
+    /// [`MemoryStore::export_core_markdown`] with an explicit budget.
+    pub fn export_core_markdown_with_budget(
+        &self,
+        agent_id: &str,
+        token_budget: usize,
+    ) -> Result<String> {
         if !valid_suffix(agent_id) {
             return Err(MemoryError::Invalid(format!("invalid agent_id {agent_id:?}")));
         }
@@ -978,11 +1050,29 @@ impl MemoryStore {
                       created_at ASC, id ASC"
         ))?;
         let rows = stmt.query_map(params![agent_ns], entry_from_row)?;
-        let mut out = String::from("# Core Memory\n");
+        let mut sections = String::new();
+        let mut used = estimate_tokens("# Core Memory\n");
+        let mut truncated = false;
         for row in rows {
             let entry = row?;
-            out.push_str(&format!("\n## {}\n\n{}\n", entry.title, entry.body.trim_end()));
+            let section = format!("\n## {}\n\n{}\n", entry.title, entry.body.trim_end());
+            let cost = estimate_tokens(&section);
+            if used + cost > token_budget {
+                truncated = true;
+                continue;
+            }
+            used += cost;
+            sections.push_str(&section);
         }
+        let mut out = String::from("# Core Memory\n");
+        if truncated {
+            // Before the first heading, so re-import ignores it instead
+            // of absorbing it into the last entry's body.
+            out.push_str(&format!(
+                "<!-- truncated: core memory exceeds {token_budget} token budget -->\n"
+            ));
+        }
+        out.push_str(&sections);
         Ok(out)
     }
 
@@ -1989,6 +2079,56 @@ mod tests {
             "-----BEGIN PRIVATE KEY-----\nDUMMY\n-----END PRIVATE KEY-----",
         );
         assert!(changed && !pem.contains("DUMMY"));
+    }
+
+    #[test]
+    fn spec_budgets_enforced_and_truncation_flagged() {
+        // QA-MEM-01/04/09.
+        let store = MemoryStore::open_in_memory().unwrap();
+        for i in 0..20 {
+            store
+                .add(&entry("agent:alice", &format!("Core {i}"), &"kata ".repeat(400)).pinned(true))
+                .unwrap();
+        }
+        let md = store.export_core_markdown("alice").unwrap();
+        assert!(
+            estimate_tokens(&md) <= CORE_TOKEN_BUDGET + 16,
+            "export {} tokens over core budget",
+            estimate_tokens(&md)
+        );
+        assert!(md.contains("truncated"), "export must say it truncated");
+        let r = store.retrieve_for("alice", "kata", 6144).unwrap();
+        assert!(r.core_tokens <= CORE_TOKEN_BUDGET, "core {}", r.core_tokens);
+        assert!(r.retrieved_tokens <= RETRIEVED_TOKEN_BUDGET);
+        assert!(r.truncated);
+        // No core at all: retrieved alone must not eat the whole 6144.
+        let store = MemoryStore::open_in_memory().unwrap();
+        for i in 0..40 {
+            store
+                .add(&entry("global", &format!("Hit {i}"), &format!("zebra {}", "stripes ".repeat(60))))
+                .unwrap();
+        }
+        let r = store.retrieve_for("alice", "zebra", 6144).unwrap();
+        assert!(r.retrieved_tokens <= RETRIEVED_TOKEN_BUDGET, "retrieved {}", r.retrieved_tokens);
+        // Scan-limit overflow is truncation, not silent loss.
+        let store = MemoryStore::open_in_memory().unwrap();
+        for i in 0..250 {
+            store.add(&entry("agent:alice", &format!("K{i}"), "isi singkat").pinned(true)).unwrap();
+        }
+        let r = store.retrieve_for_budgets("alice", "zzzqqq", 100_000, 100_000).unwrap();
+        assert_eq!(r.items.len(), 200);
+        assert!(r.truncated, "201st pinned entry dropped silently");
+        let store = MemoryStore::open_in_memory().unwrap();
+        for i in 0..80 {
+            store.add(&entry("global", &format!("H{i}"), "zebra singkat")).unwrap();
+        }
+        let r = store.retrieve_for_budgets("alice", "zebra", 100_000, 100_000).unwrap();
+        assert_eq!(r.items.len(), MAX_SEARCH_LIMIT);
+        assert!(r.truncated, "51st hit dropped silently");
+        // Unicode estimate: emoji/CJK not under-counted 4x.
+        assert_eq!(estimate_tokens(&"😀".repeat(4000)), 4000);
+        assert_eq!(estimate_tokens(&"漢".repeat(4000)), 3000);
+        assert_eq!(estimate_tokens(&"a".repeat(4000)), 1000);
     }
 
     #[test]
