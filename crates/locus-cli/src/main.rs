@@ -1520,6 +1520,9 @@ fn cmd_status(home: &Path, args: &Args) -> CliResult<()> {
         None => {
             let why = match &state {
                 Some((_, age)) => format!("state.json stale, {age}s old"),
+                None if home.join("state.json").exists() => {
+                    "state.json unreadable/corrupt".to_string()
+                }
                 None => "no state.json".to_string(),
             };
             println!(

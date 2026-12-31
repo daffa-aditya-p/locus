@@ -142,7 +142,7 @@ fn corrupt_state_json_is_reported_and_regenerated() {
     std::fs::write(home.0.join("state.json"), "{bukan json").unwrap();
     // Reads degrade honestly (no live state), never panic.
     let status = run_ok(&home.0, &["status"]);
-    assert!(status.contains("no live state"), "{status}");
+    assert!(status.contains("no fresh state") && status.contains("corrupt"), "{status}");
     let doctor = run(&home.0, &["doctor"]);
     assert!(combined(&doctor).contains("state.json  unavailable"));
     // `locus state` regenerates a valid snapshot.
