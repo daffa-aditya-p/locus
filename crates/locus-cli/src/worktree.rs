@@ -777,6 +777,15 @@ fn recover_create(home: &Path, journal: &Journal) -> CliResult<String> {
                 )));
             }
             validate_git_source(&journal.record())?;
+            let dirty = git(&journal.path, &["status", "--porcelain"])?;
+            if dirty.status.success()
+                && !String::from_utf8_lossy(&dirty.stdout).trim().is_empty()
+            {
+                return Err(CliError::runtime(format!(
+                    "orphan worktree {} has uncommitted changes added after the crashed create; refusing to roll back over them — commit/stash or remove manually, then retry",
+                    journal.path.display()
+                )));
+            }
             let out = git(
                 &journal.source,
                 &[
@@ -867,6 +876,15 @@ fn recover_merge(home: &Path, journal: &Journal) -> CliResult<String> {
     }
     // Merge git.
     if journal.phase == "merged" && !journal.result.is_empty() {
+        if journal.result.len() < 7
+            || journal.result.len() > 64
+            || !journal.result.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(CliError::runtime(format!(
+                "merge journal result {:?} is not a commit hash; refusing to write it into record base",
+                journal.result
+            )));
+        }
         let mut records = records;
         if let Some(r) = records.iter_mut().find(|r| r.task == journal.task) {
             r.base = journal.result.clone();
@@ -884,13 +902,27 @@ fn recover_merge(home: &Path, journal: &Journal) -> CliResult<String> {
             journal.source.display()
         )));
     }
-    let merge_in_progress = git(
+    let merge_head = git(
         &journal.source,
         &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-    )?
-    .status
-    .success();
-    if merge_in_progress {
+    )?;
+    if merge_head.status.success() {
+        let merge_head = String::from_utf8_lossy(&merge_head.stdout).trim().to_string();
+        let branch_tip = git_ok(
+            &journal.source,
+            &["rev-parse", &journal.branch],
+            "journal branch tip",
+        )
+        .unwrap_or_default();
+        if merge_head != branch_tip {
+            return Err(CliError::runtime(format!(
+                "source {} has an in-progress merge of {} that is not journal branch {} ({}); refusing to abort someone else's merge — resolve it manually, then retry",
+                journal.source.display(),
+                &merge_head[..merge_head.len().min(12)],
+                journal.branch,
+                &branch_tip[..branch_tip.len().min(12)]
+            )));
+        }
         let out = git(&journal.source, &["merge", "--abort"])?;
         if !out.status.success() {
             return Err(CliError::runtime(format!(
@@ -3094,12 +3126,12 @@ pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "create" => {
-            recover_before_command(home)?;
             let args = parse_args(&tail, &["task", "cwd", "base"], &[])?;
             if args.help() {
                 println!("{WORKTREE_HELP}");
                 return Ok(());
             }
+            recover_before_command(home)?;
             if !args.positionals.is_empty() {
                 return Err(CliError::usage(
                     "worktree create takes no positional arguments",
@@ -3122,12 +3154,12 @@ pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "list" => {
-            recover_before_command(home)?;
             let args = parse_args(&tail, &[], &[])?;
             if args.help() {
                 println!("{WORKTREE_HELP}");
                 return Ok(());
             }
+            recover_before_command(home)?;
             if !args.positionals.is_empty() {
                 return Err(CliError::usage("worktree list takes no arguments"));
             }
@@ -3141,12 +3173,12 @@ pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "status" => {
-            recover_before_command(home)?;
             let args = parse_args(&tail, &["task"], &[])?;
             if args.help() {
                 println!("{WORKTREE_HELP}");
                 return Ok(());
             }
+            recover_before_command(home)?;
             if !args.positionals.is_empty() {
                 return Err(CliError::usage(
                     "worktree status takes no positional arguments",
@@ -3163,12 +3195,12 @@ pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "merge" => {
-            recover_before_command(home)?;
             let args = parse_args(&tail, &["task"], &["approve"])?;
             if args.help() {
                 println!("{WORKTREE_HELP}");
                 return Ok(());
             }
+            recover_before_command(home)?;
             if !args.positionals.is_empty() {
                 return Err(CliError::usage(
                     "worktree merge takes no positional arguments",
@@ -3185,12 +3217,12 @@ pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
             }
         }
         "remove" => {
-            recover_before_command(home)?;
             let args = parse_args(&tail, &["task"], &["force"])?;
             if args.help() {
                 println!("{WORKTREE_HELP}");
                 return Ok(());
             }
+            recover_before_command(home)?;
             if !args.positionals.is_empty() {
                 return Err(CliError::usage(
                     "worktree remove takes no positional arguments",

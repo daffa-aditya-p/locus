@@ -1266,6 +1266,9 @@ const ENTRY_COLS: &str = "id, namespace, agent_id, kind, title, body, source, \
 pub struct MemoryStore {
     conn: Connection,
     path: Option<PathBuf>,
+    /// Reopen sesudah restore gagal: koneksi placeholder in-memory
+    /// tidak boleh menerima tulisan yang hilang diam-diam.
+    broken: bool,
 }
 
 impl MemoryStore {
@@ -1289,6 +1292,7 @@ impl MemoryStore {
         let mut store = MemoryStore {
             conn,
             path: Some(path),
+            broken: false,
         };
         store.configure(true)?;
         store.init_schema()?;
@@ -1298,10 +1302,19 @@ impl MemoryStore {
     /// Open an ephemeral in-memory store (tests, scratch agents).
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let mut store = MemoryStore { conn, path: None };
+        let mut store = MemoryStore { conn, path: None, broken: false };
         store.configure(false)?;
         store.init_schema()?;
         Ok(store)
+    }
+
+    fn ensure_healthy(&self) -> Result<()> {
+        if self.broken {
+            return Err(MemoryError::Invalid(
+                "memory store is broken after a failed restore reopen; reopen the database file".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn configure(&mut self, file_backed: bool) -> Result<()> {
@@ -1451,6 +1464,7 @@ impl MemoryStore {
     /// Insert an entry, or update in place if `(namespace, title)` already
     /// exists (same id, `created_at` preserved). Guards: see crate docs.
     pub fn add(&self, entry: &NewEntry) -> Result<AddOutcome> {
+        self.ensure_healthy()?;
         Self::validate_new(entry)?;
         // Serialize the read-check-upsert: without this, concurrent
         // same-(namespace,title) adds raced and the loser could return
@@ -1473,6 +1487,7 @@ impl MemoryStore {
     /// and far faster than one transaction per entry for bulk loads
     /// (measured ~590/s single vs one commit for the whole batch).
     pub fn add_batch(&self, entries: &[NewEntry]) -> Result<Vec<AddOutcome>> {
+        self.ensure_healthy()?;
         for entry in entries {
             Self::validate_new(entry)?;
         }
@@ -1610,6 +1625,7 @@ impl MemoryStore {
     /// trusted callers only; agent-scoped callers use
     /// [`MemoryStore::delete_in`].
     pub fn delete(&self, id: i64) -> Result<bool> {
+        self.ensure_healthy()?;
         Ok(self
             .conn
             .execute("DELETE FROM entries WHERE id = ?1", params![id])?
@@ -1619,6 +1635,7 @@ impl MemoryStore {
     /// Delete by id, only if the entry lives in `namespace`
     /// (QA-MEM-13). Returns `false` for a foreign/missing id.
     pub fn delete_in(&self, namespace: &str, id: i64) -> Result<bool> {
+        self.ensure_healthy()?;
         validate_namespace(namespace)?;
         Ok(self.conn.execute(
             "DELETE FROM entries WHERE id = ?1 AND namespace = ?2",
@@ -1653,6 +1670,7 @@ impl MemoryStore {
     /// namespace check. Agent-scoped callers use
     /// [`MemoryStore::set_pinned_in`].
     pub fn set_pinned(&self, id: i64, pinned: bool, by: Trust) -> Result<bool> {
+        self.ensure_healthy()?;
         self.set_pinned_inner(None, id, pinned, by)
     }
 
@@ -1736,6 +1754,7 @@ impl MemoryStore {
     /// bm25-ranked (title weighted 10x body), `limit` clamped to
     /// [`MAX_SEARCH_LIMIT`].
     pub fn search(&self, query: &str, namespaces: &[&str], limit: usize) -> Result<Vec<SearchHit>> {
+        self.ensure_healthy()?;
         self.search_inner(query, namespaces, limit.min(MAX_SEARCH_LIMIT))
     }
 
@@ -2086,6 +2105,7 @@ impl MemoryStore {
     /// duplicate), then pinned, then oldest; the keeper inherits an
     /// effective pin from any duplicate — and delete the rest. Atomic.
     pub fn consolidate(&self, namespace: &str) -> Result<ConsolidateReport> {
+        self.ensure_healthy()?;
         validate_namespace(namespace)?;
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         match self.consolidate_locked(namespace) {
@@ -2191,6 +2211,7 @@ impl MemoryStore {
     /// 0-byte destination that would block every retry with
     /// "already exists"; the temp file is removed on any error.
     pub fn backup_to(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.ensure_healthy()?;
         let path = path.as_ref();
         if path.exists() {
             return Err(MemoryError::BackupExists(path.to_path_buf()));
@@ -2276,6 +2297,7 @@ impl MemoryStore {
     /// is reopened. Close other stores on the destination before
     /// restoring if their view must stay coherent.
     pub fn restore_from(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.ensure_healthy()?;
         let src = path.as_ref();
         let dest = self
             .path
@@ -2362,10 +2384,16 @@ impl MemoryStore {
     }
 
     fn reopen_dest(&mut self, dest: &Path) -> Result<()> {
-        let conn = Connection::open(dest)?;
-        self.conn = conn;
-        self.configure(true)?;
-        self.init_schema()
+        let result = (|| -> Result<()> {
+            let conn = Connection::open(dest)?;
+            self.conn = conn;
+            self.configure(true)?;
+            self.init_schema()
+        })();
+        if result.is_err() {
+            self.broken = true;
+        }
+        result
     }
 
     /// Passphrase-encrypted backup via the `age` CLI. Returns

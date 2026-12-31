@@ -108,6 +108,9 @@ pub struct ProcessOutput {
     /// True if a pipe stayed open past the post-exit grace period (e.g. a
     /// grandchild inherited stdout); captured bytes may be incomplete.
     pub output_incomplete: bool,
+    /// True if writing `stdin_data` (the prompt) failed — the engine
+    /// may never have received it, so exit 0 is not success.
+    pub stdin_failed: bool,
 }
 
 impl ProcessOutput {
@@ -118,7 +121,7 @@ impl ProcessOutput {
         String::from_utf8_lossy(&self.stderr).into_owned()
     }
     pub fn success(&self) -> bool {
-        !self.timed_out && !self.cancelled && self.status_code == Some(0)
+        !self.timed_out && !self.cancelled && !self.stdin_failed && self.status_code == Some(0)
     }
 }
 
@@ -436,7 +439,7 @@ fn materialize_prompt_file<'a>(
 /// killed by the watchdog (zero-dormant policy — a helper that must
 /// outlive the engine has to `setsid` itself away).
 pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
-    spawn_inner(spec, false, spec.env_clear)
+    Ok(spawn_inner(spec, false, spec.env_clear)?.0)
 }
 
 /// Like [`spawn_command_spec`] but stdin/stdout/stderr are inherited
@@ -453,10 +456,14 @@ pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
 /// engine's. [`run_command_spec_interactive`] forwards those signals
 /// to the engine group while it waits.
 pub fn spawn_command_spec_inherited(spec: &CommandSpec) -> io::Result<Child> {
-    spawn_inner(spec, true, spec.env_clear)
+    Ok(spawn_inner(spec, true, spec.env_clear)?.0)
 }
 
-fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool, env_clear: bool) -> io::Result<Child> {
+fn spawn_inner(
+    spec: &CommandSpec,
+    inherit_stdio: bool,
+    env_clear: bool,
+) -> io::Result<(Child, Option<thread::JoinHandle<io::Result<()>>>)> {
     // Config-supplied env must not silently become a malformed
     // environment ("BAD=KEY=v") or fail deep inside spawn.
     for (key, value) in &spec.env {
@@ -587,6 +594,7 @@ fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool, env_clear: bool) -> io::
         }
     }
     let mut child = cmd.spawn()?;
+    let mut stdin_writer = None;
     if let Some(data) = &spec.stdin_data {
         // Tulis di thread terpisah: prompt besar (> buffer pipe)
         // plus output besar bersamaan akan deadlock bila ditulis
@@ -596,14 +604,16 @@ fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool, env_clear: bool) -> io::
         // dulu memberi BrokenPipe — bukan error run.
         if let Some(mut stdin) = child.stdin.take() {
             let data = data.clone();
-            thread::spawn(move || {
-                let _ = stdin.write_all(data.as_bytes());
-                let _ = stdin.flush();
+            stdin_writer = Some(thread::spawn(move || {
+                let result = stdin
+                    .write_all(data.as_bytes())
+                    .and_then(|()| stdin.flush());
                 // drop(stdin): EOF.
-            });
+                result
+            }));
         }
     }
-    Ok(child)
+    Ok((child, stdin_writer))
 }
 
 /// Signal the process group led by `pid` (unix). Returns true if the
@@ -756,6 +766,7 @@ fn run_inner(
             timed_out: false,
             cancelled: true,
             output_incomplete: false,
+            stdin_failed: false,
         });
     }
     // Materialisasi prompt_file (tempfile 0600 + substitusi
@@ -763,7 +774,7 @@ fn run_inner(
     // mana pun, jadi file terhapus setelah sukses/gagal/timeout.
     let (spec, _prompt_file_guard) = materialize_prompt_file(spec)?;
     let spec = &*spec;
-    let mut child = spawn_inner(spec, false, env_clear || spec.env_clear)?;
+    let (mut child, stdin_writer) = spawn_inner(spec, false, env_clear || spec.env_clear)?;
     let pid = child.id();
     let (tx, rx) = mpsc::channel::<(bool, Vec<u8>, bool)>();
     let mut readers = 0usize;
@@ -873,8 +884,18 @@ fn run_inner(
         }
     }
 
+    let stdin_failed = match stdin_writer {
+        Some(handle) => !matches!(handle.join(), Ok(Ok(()))),
+        None => false,
+    };
+    if stdin_failed {
+        got.stderr.extend_from_slice(
+            b"\n[locus: stdin prompt delivery failed; engine may not have received the full prompt]\n",
+        );
+    }
     Ok(ProcessOutput {
         pid,
+        stdin_failed,
         status_code: status.code(),
         stdout: got.stdout,
         stderr: got.stderr,

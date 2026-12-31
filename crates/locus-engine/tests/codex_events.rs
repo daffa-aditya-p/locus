@@ -68,6 +68,7 @@ fn summarize_codex_output_reads_process_stdout() {
         timed_out: true,
         cancelled: false,
         output_incomplete: false,
+        stdin_failed: false,
     };
     let s = summarize_codex_output(&output);
     assert_eq!(s.events_seen, 4);

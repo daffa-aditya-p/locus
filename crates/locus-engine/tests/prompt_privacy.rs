@@ -123,11 +123,13 @@ fn stdin_delivered_to_cat_including_over_64kib_no_deadlock() {
 
 #[cfg(unix)]
 #[test]
-fn stdin_broken_pipe_when_child_exits_early_is_not_an_error() {
+fn stdin_broken_pipe_when_child_exits_early_fails_the_run() {
     let mut spec = spec_for("/bin/true");
     spec.stdin_data = Some("y".repeat(1024 * 1024));
     let out = run_command_spec(&spec, &RunOptions::default()).unwrap();
-    assert!(out.success());
+    // Prompt tidak terkirim utuh: exit 0 anak bukan sukses.
+    assert!(out.stdin_failed);
+    assert!(!out.success());
 }
 
 #[cfg(unix)]

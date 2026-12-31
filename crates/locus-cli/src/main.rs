@@ -4812,6 +4812,7 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                             timed_out: false,
                             cancelled: false,
                             output_incomplete: false,
+                            stdin_failed: false,
                         })
                     }
                     Err(e) if e.before_side_effects => {

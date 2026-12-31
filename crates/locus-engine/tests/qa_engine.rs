@@ -458,6 +458,7 @@ mod parser_qa {
             timed_out,
             cancelled: false,
             output_incomplete: false,
+            stdin_failed: false,
         }
     }
 
