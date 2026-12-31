@@ -1,0 +1,90 @@
+# LOCUS CI — test + release build on Linux, Windows, macOS.
+#
+# Standard (free for public repos) GitHub-hosted runners only; no paid
+# or larger runners. This workflow is read-only: it never writes to the
+# repo, publishes anything, or needs secrets.
+#
+# Pinning note: actions are pinned to major-version tags (v4), not
+# commit SHAs. dtolnay/rust-toolchain is referenced as @stable, which
+# is a moving branch that selects the current stable Rust toolchain —
+# that is intentional (we want to know when stable breaks us), but it
+# means CI is NOT bit-reproducible over time. The workspace floor is
+# rust-version = "1.75" in Cargo.toml; CI does not currently test that
+# MSRV, only current stable. Pin to a SHA / fixed toolchain version
+# here if reproducibility ever matters more than early breakage signal.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to the same branch/PR makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # See every OS result, even if one fails first.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          # Cargo.lock pins the dependency set (rusqlite is bundled, so
+          # its C build is the expensive part worth caching).
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Test workspace
+        # -j2 keeps memory bounded on the small standard runners.
+        run: cargo test --workspace -j2
+
+      - name: Build release binary
+        run: cargo build --release -p locus-cli -j2
+
+      - name: Report binary size
+        shell: bash
+        run: |
+          set -eu
+          bin="target/release/locus"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            bin="target/release/locus.exe"
+          fi
+          ls -lh "$bin"
+          # wc -c is portable across GNU/BSD/Git-Bash; stat flags are not.
+          bytes="$(wc -c < "$bin" | tr -d ' ')"
+          echo "locus binary: $bin"
+          echo "locus binary size: $bytes bytes"
+          {
+            echo "### Binary size (${{ matrix.os }})"
+            echo ""
+            echo "\`$bin\`: **$bytes bytes**"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Size is reported, not gated: no threshold is claimed until
+          # real numbers exist (see docs/PACKAGING.md, scripts/measure.sh).

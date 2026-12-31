@@ -1,0 +1,178 @@
+# LOCUS release — build per-OS archives on a version tag and publish
+# them as a GitHub Release with SHA-256 sums.
+#
+# Trigger: pushing a tag like v0.1.0 (prerelease: v0.1.0-rc.1 — any
+# tag containing '-' is published as a prerelease).
+#
+# Standard GitHub-hosted runners only; no paid/larger runners, no
+# secrets beyond the built-in GITHUB_TOKEN. Binaries are UNSIGNED
+# (no Authenticode / Apple notarization) — see docs/PACKAGING.md.
+#
+# Pinning note: actions are pinned to major-version tags, and
+# dtolnay/rust-toolchain@stable is a moving branch selecting current
+# stable Rust, so release builds are not bit-reproducible over time.
+# The exact toolchain used is printed in each build job log.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# Read-only by default; only the publish job below gets write access.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: linux-x86_64
+            archive: tar.gz
+            bin: locus
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: windows-x86_64
+            archive: zip
+            bin: locus.exe
+          # macos-latest is Apple Silicon; the x86_64 build is a
+          # cross-compile from the same runner (Intel runners are
+          # being retired). rusqlite's bundled C compiles via clang
+          # for the target arch. Unverified until a real tag run.
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: macos-arm64
+            archive: tar.gz
+            bin: locus
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: macos-x86_64
+            archive: tar.gz
+            bin: locus
+
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable) for target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-cargo-
+
+      - name: Show toolchain (recorded for reproducibility)
+        run: rustc --version --verbose
+
+      - name: Test workspace
+        # Host tests only; the cross-compiled macOS x86_64 binary
+        # cannot run on the arm64 runner, and no test claim is made
+        # for it beyond compiling/linking.
+        run: cargo test --workspace -j2
+
+      - name: Build release binary
+        run: cargo build --release -p locus-cli -j2 --target ${{ matrix.target }}
+
+      - name: Stage package contents
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          ASSET: ${{ matrix.asset }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -eu
+          stage="locus-${TAG}-${ASSET}"
+          mkdir -p "$stage/config"
+          cp "target/${TARGET}/release/${BIN}" "$stage/"
+          cp README.md LICENSE "$stage/"
+          cp config/locus.example.toml "$stage/config/"
+          cp -r profiles skills herdr "$stage/"
+          ls -R "$stage" | head -n 100
+          bytes="$(wc -c < "$stage/$BIN" | tr -d ' ')"
+          echo "locus binary size (${ASSET}): $bytes bytes"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+
+      - name: Package tar.gz
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Package zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: Compress-Archive -Path "$env:STAGE" -DestinationPath "$env:STAGE.zip"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: locus-${{ matrix.asset }}
+          path: locus-${{ github.ref_name }}-${{ matrix.asset }}.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only job in either workflow allowed to write: creating the
+    # release and uploading its assets.
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 sums
+        shell: bash
+        run: |
+          set -eu
+          cd dist
+          ls -lh
+          sha256sum locus-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/locus-*
+            dist/SHA256SUMS
+          # v1.0.0-rc.1, v0.2.0-beta, ... => prerelease.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            LOCUS ${{ github.ref_name }} — early development, see
+            README status and docs/LIMITATIONS.md before trusting it.
+
+            Archives contain the `locus` binary, README, LICENSE,
+            `config/locus.example.toml`, `profiles/`, `skills/`, and
+            `herdr/` assets. Verify downloads against `SHA256SUMS`.
+
+            Binaries are **unsigned** (no Windows Authenticode, no
+            macOS notarization), so SmartScreen/Gatekeeper may warn.
+            Install paths and update steps: docs/PACKAGING.md.
