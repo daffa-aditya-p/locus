@@ -24,7 +24,9 @@
 //! No external crates: libc functions are declared directly (linked by
 //! default on unix targets) instead of depending on the `libc` crate.
 
+use std::ffi::OsStr;
 use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -163,6 +165,166 @@ impl CancelToken {
     }
 }
 
+// ---------------------------------------------------------- program lookup
+//
+// One resolution rule for every binary locus locates or spawns by
+// bare name (engine probe, engine run, CLI doctor/`gh`): the old
+// copies hardcoded `["", ".exe", ".bat", ".cmd"]` on Windows,
+// ignoring PATHEXT order, missing `.com`, and trying the bare
+// extensionless name first (not executable on Windows). Bare-name
+// spawn relied on CreateProcess, which appends only `.exe`, so an
+// npm-style `codex.cmd` shim that probe found could not be run.
+
+/// Default PATHEXT when the variable is unset/empty/all-invalid:
+/// the Windows default order.
+pub const DEFAULT_PATHEXT: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
+
+/// Parse a PATHEXT value (`;`-separated): trim, ensure a leading
+/// dot, lowercase, drop empties and case-insensitive duplicates,
+/// keep the given order. Unset/empty/no valid entry falls back
+/// to [`DEFAULT_PATHEXT`].
+pub fn parse_pathext(raw: Option<&str>) -> Vec<String> {
+    let mut exts: Vec<String> = Vec::new();
+    if let Some(raw) = raw {
+        for part in raw.split(';') {
+            let part = part.trim().trim_start_matches('.');
+            if part.is_empty() || part.contains(['/', '\\', ';']) {
+                continue;
+            }
+            let ext = format!(".{}", part.to_ascii_lowercase());
+            if !exts.contains(&ext) {
+                exts.push(ext);
+            }
+        }
+    }
+    if exts.is_empty() {
+        exts = DEFAULT_PATHEXT.iter().map(|e| e.to_string()).collect();
+    }
+    exts
+}
+
+/// File names to try for `name`, in order. Windows: a name that
+/// already carries an extension is tried as-is first, then with
+/// each PATHEXT extension appended; a bare name only with PATHEXT
+/// extensions appended (an extensionless file is not executable
+/// on Windows). Non-Windows: the name as-is.
+pub fn candidate_names(name: &str, pathext: &[String], windows: bool) -> Vec<String> {
+    if !windows {
+        return vec![name.to_string()];
+    }
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let has_ext = base.rfind('.').is_some_and(|i| i > 0 && i + 1 < base.len());
+    let mut names = Vec::new();
+    if has_ext {
+        names.push(name.to_string());
+    }
+    names.extend(pathext.iter().map(|ext| format!("{name}{ext}")));
+    names
+}
+
+/// Find `name` in a PATH value. Directory order is primary,
+/// PATHEXT order secondary (Windows/cmd search order). Empty
+/// PATH entries are skipped, NOT treated as the current
+/// directory: cmd/CreateProcess search cwd implicitly, which is
+/// a classic planted-binary risk, and `which`/probe results
+/// should mean "on PATH". An explicit `.` entry in PATH is still
+/// honored (the user configured it). Pure apart from the
+/// `is_executable` probe, so Windows semantics are unit-testable
+/// on any host.
+pub fn find_in_path(
+    name: &str,
+    path_var: &OsStr,
+    pathext: Option<&str>,
+    windows: bool,
+    is_executable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let names = candidate_names(name, &parse_pathext(pathext), windows);
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue; // empty entry != cwd, see above
+        }
+        for cand_name in &names {
+            let cand = dir.join(cand_name);
+            if is_executable(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Is `p` a file we could execute? Unix: regular file with any
+/// execute bit. Elsewhere: regular file (extension decides).
+pub fn is_executable_file(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// Resolve a program name against this process's PATH/PATHEXT.
+/// A name containing a path separator is checked as-is; a bare
+/// name is searched with [`find_in_path`].
+pub fn resolve_program(name: &str) -> Option<PathBuf> {
+    let windows = cfg!(windows);
+    if name.contains('/') || (windows && name.contains('\\')) {
+        let p = PathBuf::from(name);
+        return is_executable_file(&p).then_some(p);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let pathext = std::env::var("PATHEXT").ok();
+    find_in_path(name, &path_var, pathext.as_deref(), windows, is_executable_file)
+}
+
+/// Program to actually hand to `Command::new` for a spec. On
+/// Windows a bare name is PATHEXT-resolved first (CreateProcess
+/// alone would miss `.bat`/`.cmd`/`.com` shims); a resolved
+/// `.bat`/`.cmd` path needs no manual `cmd /C` — std (>= 1.77.2,
+/// CVE-2024-24576 fix) wraps batch files itself with correct
+/// quoting, and hand-wrapping would break argument escaping.
+/// Spec-env PATH/PATHEXT overrides win over this process's, so
+/// resolution matches the child's environment. If resolution
+/// finds nothing, the original name is kept: the OS error (and
+/// CreateProcess's cwd `.exe` search) stays exactly as before.
+fn program_for_spawn(spec: &CommandSpec) -> String {
+    if !cfg!(windows)
+        || spec.program.contains('/')
+        || spec.program.contains('\\')
+    {
+        return spec.program.clone();
+    }
+    let env_get = |key: &str| {
+        spec.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+    };
+    let path_var = env_get("PATH")
+        .map(Into::into)
+        .or_else(|| std::env::var_os("PATH"));
+    let Some(path_var) = path_var else {
+        return spec.program.clone();
+    };
+    let pathext = env_get("PATHEXT").or_else(|| std::env::var("PATHEXT").ok());
+    find_in_path(
+        &spec.program,
+        &path_var,
+        pathext.as_deref(),
+        true,
+        is_executable_file,
+    )
+    .map(|p| p.to_string_lossy().into_owned())
+    .unwrap_or_else(|| spec.program.clone())
+}
+
 /// Spawn a spec directly (no wrapping shell, so a native TUI keeps its
 /// terminal when the caller inherits stdio itself). This helper pipes
 /// stdout/stderr and nulls stdin — it is for headless/probe runs, NOT for
@@ -210,7 +372,7 @@ fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool) -> io::Result<Child> {
             "empty or NUL-containing program",
         ));
     }
-    let mut cmd = Command::new(&spec.program);
+    let mut cmd = Command::new(program_for_spawn(spec));
     cmd.args(&spec.args).envs(spec.env.iter().cloned());
     if inherit_stdio {
         cmd.stdin(Stdio::inherit())
@@ -698,4 +860,137 @@ pub fn run_program(
         notes: Vec::new(),
     };
     run_command_spec(&spec, opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "locus-engine-pathext-{}-{tag}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+
+    /// Windows semantics simulated on any host: a plain file
+    /// counts as executable (extension decides on Windows).
+    fn find_win(name: &str, dirs: &[PathBuf], pathext: Option<&str>) -> Option<PathBuf> {
+        let path_var = std::env::join_paths(dirs).unwrap();
+        find_in_path(name, &path_var, pathext, true, |p| p.is_file())
+    }
+
+    #[test]
+    fn pathext_parse_order_dedup_case_and_default() {
+        assert_eq!(parse_pathext(None), [".com", ".exe", ".bat", ".cmd"]);
+        assert_eq!(parse_pathext(Some("")), [".com", ".exe", ".bat", ".cmd"]);
+        assert_eq!(parse_pathext(Some(" ; . ; ")), [".com", ".exe", ".bat", ".cmd"]);
+        // Urutan dipertahankan, titik ditambah, dedup case-insensitive.
+        assert_eq!(
+            parse_pathext(Some(".EXE;bat;.exe; .Cmd ;COM")),
+            [".exe", ".bat", ".cmd", ".com"]
+        );
+        assert_eq!(parse_pathext(Some("ps1")), [".ps1"]);
+    }
+
+    #[test]
+    fn pathext_order_honored_and_com_found() {
+        let dir = temp_dir("order");
+        touch(&dir, "tool.exe");
+        touch(&dir, "tool.bat");
+        touch(&dir, "tool.com");
+        // Default .COM;.EXE;.BAT;.CMD: .com menang.
+        assert_eq!(
+            find_win("tool", std::slice::from_ref(&dir), None),
+            Some(dir.join("tool.com"))
+        );
+        // PATHEXT eksplisit membalik pemenang.
+        assert_eq!(
+            find_win("tool", std::slice::from_ref(&dir), Some(".BAT;.EXE")),
+            Some(dir.join("tool.bat"))
+        );
+        assert_eq!(
+            find_win("tool", std::slice::from_ref(&dir), Some(".EXE;.BAT")),
+            Some(dir.join("tool.exe"))
+        );
+        // Ekstensi di luar PATHEXT tidak dicoba.
+        assert_eq!(find_win("tool", &[dir], Some(".PS1")), None);
+    }
+
+    #[test]
+    fn pathext_dir_order_is_primary() {
+        let first = temp_dir("dir-first");
+        let second = temp_dir("dir-second");
+        touch(&first, "tool.bat");
+        touch(&second, "tool.exe");
+        // .exe lebih dulu di PATHEXT, tapi direktori pertama menang.
+        assert_eq!(
+            find_win("tool", &[first.clone(), second], Some(".EXE;.BAT")),
+            Some(first.join("tool.bat"))
+        );
+    }
+
+    #[test]
+    fn pathext_explicit_extension_and_bare_name() {
+        let dir = temp_dir("explicit");
+        touch(&dir, "tool.exe");
+        touch(&dir, "tool.exe.bat");
+        touch(&dir, "bare");
+        // Nama ber-ekstensi: apa adanya dulu, bukan tool.exe.bat.
+        assert_eq!(
+            find_win("tool.exe", std::slice::from_ref(&dir), None),
+            Some(dir.join("tool.exe"))
+        );
+        // Tanpa file apa-adanya, ekstensi PATHEXT tetap ditambahkan.
+        std::fs::remove_file(dir.join("tool.exe")).unwrap();
+        assert_eq!(
+            find_win("tool.exe", std::slice::from_ref(&dir), None),
+            Some(dir.join("tool.exe.bat"))
+        );
+        // File tanpa ekstensi tidak executable di Windows.
+        assert_eq!(find_win("bare", &[dir], None), None);
+    }
+
+    #[test]
+    fn pathext_empty_path_entry_is_not_cwd() {
+        let dir = temp_dir("empty-entry");
+        touch(&dir, "tool.exe");
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        // Entri kosong di depan dilewati; hasil tetap dari dir nyata.
+        let path_var = std::ffi::OsString::from(format!("{sep}{}", dir.display()));
+        assert_eq!(
+            find_in_path("tool", &path_var, None, true, |p| p.is_file()),
+            Some(dir.join("tool.exe"))
+        );
+        // PATH hanya entri kosong: tidak mencari cwd.
+        assert_eq!(
+            find_in_path("tool", OsStr::new(sep), None, true, |p| p.is_file()),
+            None
+        );
+    }
+
+    #[test]
+    fn find_in_path_unix_bare_name_only() {
+        let dir = temp_dir("unix");
+        touch(&dir, "tool.exe");
+        let path_var = std::env::join_paths([&dir]).unwrap();
+        assert_eq!(
+            find_in_path("tool", &path_var, None, false, |p| p.is_file()),
+            None
+        );
+        touch(&dir, "tool");
+        assert_eq!(
+            find_in_path("tool", &path_var, None, false, |p| p.is_file()),
+            Some(dir.join("tool"))
+        );
+    }
 }

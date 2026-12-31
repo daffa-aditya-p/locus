@@ -894,38 +894,13 @@ fn atomic_write(path: &Path, contents: &str) -> CliResult<()> {
     })
 }
 
-fn is_executable(p: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(p)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        p.is_file()
-    }
-}
-
+/// Locate a tool on PATH for doctor/`gh` checks. Delegates to
+/// the engine's PATHEXT-aware resolution so doctor reports
+/// exactly what probe/spawn would find on Windows (.com and
+/// PATHEXT order included, empty PATH entries not treated as
+/// cwd); see locus_engine::process::find_in_path.
 fn which(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    // Windows executables carry an extension (.exe/.bat/.cmd); a bare
-    // name never matches there.
-    let exts: &[&str] = if cfg!(windows) {
-        &["", ".exe", ".bat", ".cmd"]
-    } else {
-        &[""]
-    };
-    for dir in std::env::split_paths(&path_var) {
-        for ext in exts {
-            let cand = dir.join(format!("{name}{ext}"));
-            if is_executable(&cand) {
-                return Some(cand);
-            }
-        }
-    }
-    None
+    locus_engine::resolve_program(name)
 }
 
 // ---------------------------------------------------------------- tasks / inbox

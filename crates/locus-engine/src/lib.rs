@@ -33,12 +33,13 @@ pub use codex_events::{
 pub use fallback::{AttemptOutcome, Checkpoint, FallbackChain, FallbackOutcome};
 pub use mcp::{render_mcp_config, McpRenderError, McpServer, McpTransport};
 pub use process::{
-    kill_process_group, process_exists, run_command_spec, run_command_spec_interactive,
-    run_command_spec_with_cancel, run_program, spawn_command_spec, spawn_command_spec_inherited,
-    CancelToken, ProcessOutput, RunOptions, MAX_RUN_TIMEOUT,
+    find_in_path, is_executable_file, kill_process_group, parse_pathext, process_exists,
+    resolve_program, run_command_spec, run_command_spec_interactive, run_command_spec_with_cancel,
+    run_program, spawn_command_spec, spawn_command_spec_inherited, CancelToken, ProcessOutput,
+    RunOptions, DEFAULT_PATHEXT, MAX_RUN_TIMEOUT,
 };
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -241,20 +242,6 @@ impl Default for ProbeConfig {
     }
 }
 
-fn is_executable_file(p: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(p)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        p.is_file()
-    }
-}
-
 /// Locate a binary: explicit override, else PATH, else audit-documented
 /// fallback install locations (`~/.local/bin/agy`, `~/.opencode/bin/opencode`).
 fn locate_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Option<PathBuf> {
@@ -266,21 +253,18 @@ fn locate_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Option<Path
         };
     }
     if let Some(path_var) = std::env::var_os("PATH") {
-        // Windows executables carry an extension (codex.exe, agy.cmd);
-        // a bare name never matches there. cfg! keeps this type-checked
-        // on unix, where only the bare name is tried.
-        let exts: &[&str] = if cfg!(windows) {
-            &["", ".exe", ".bat", ".cmd"]
-        } else {
-            &[""]
-        };
-        for dir in std::env::split_paths(&path_var) {
-            for ext in exts {
-                let cand = dir.join(format!("{name}{ext}"));
-                if is_executable_file(&cand) {
-                    return Some(cand);
-                }
-            }
+        // Same PATHEXT-aware resolution as spawn/doctor (see
+        // process::find_in_path): probe must find exactly what a
+        // later run would execute, .cmd shims included.
+        let pathext = std::env::var("PATHEXT").ok();
+        if let Some(found) = find_in_path(
+            name,
+            &path_var,
+            pathext.as_deref(),
+            cfg!(windows),
+            is_executable_file,
+        ) {
+            return Some(found);
         }
     }
     // HOME on unix/Git-Bash; USERPROFILE for a native Windows process.
@@ -291,9 +275,18 @@ fn locate_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Option<Path
             EngineKind::OpenCode => &[home.join(".opencode/bin/opencode")],
             _ => &[],
         };
+        // Fallback locations get the same candidate names (a
+        // Windows install may be agy.exe, not bare agy).
+        let pathext = parse_pathext(std::env::var("PATHEXT").ok().as_deref());
         for cand in fallbacks {
-            if is_executable_file(cand) {
-                return Some(cand.clone());
+            let Some(file_name) = cand.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            for cand_name in process::candidate_names(file_name, &pathext, cfg!(windows)) {
+                let cand = cand.with_file_name(cand_name);
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
             }
         }
     }
