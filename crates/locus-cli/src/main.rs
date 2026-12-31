@@ -379,12 +379,30 @@ fn parse_args(rest: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Cli
                     v
                 }
             };
-            args.values.insert(name.to_string(), v);
+            if args.values.insert(name.to_string(), v).is_some() {
+                return Err(CliError::usage(format!(
+                    "--{name} given more than once"
+                )));
+            }
         } else {
             return Err(CliError::usage(format!("unknown flag --{name}")));
         }
     }
     Ok(args)
+}
+
+/// Exactly one positional (an id/path); extras are a usage error,
+/// never silently ignored (QA-AG-02: `task done t-1 t-999` used to
+/// complete t-1 and claim success).
+fn one_positional(args: &Args, what: &str) -> CliResult<String> {
+    match args.positionals.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(CliError::usage(format!("{what} requires <id>"))),
+        _ => Err(CliError::usage(format!(
+            "{what} takes exactly one argument, got {}",
+            args.positionals.len()
+        ))),
+    }
 }
 
 // ---------------------------------------------------------------- home / config
@@ -1591,11 +1609,7 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
                 println!("usage: locus task done <id> --summary S");
                 return Ok(());
             }
-            let id = args
-                .positionals
-                .first()
-                .ok_or_else(|| CliError::usage("task done requires <id>"))?
-                .clone();
+            let id = one_positional(&args, "task done")?;
             let summary = args
                 .flag("summary")
                 .filter(|s| !s.trim().is_empty())
@@ -1651,11 +1665,7 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
                 println!("usage: locus task cancel <id>");
                 return Ok(());
             }
-            let id = args
-                .positionals
-                .first()
-                .ok_or_else(|| CliError::usage("task cancel requires <id>"))?
-                .clone();
+            let id = one_positional(&args, "task cancel")?;
             let (cfg, _) = load_config(home)?;
             let mut records = load_tasks(home, &cfg)?;
             let pos = records
@@ -1764,11 +1774,7 @@ fn cmd_inbox(home: &Path, rest: &[String]) -> CliResult<()> {
                 println!("usage: locus inbox resolve <id>");
                 return Ok(());
             }
-            let id = args
-                .positionals
-                .first()
-                .ok_or_else(|| CliError::usage("inbox resolve requires <id>"))?
-                .clone();
+            let id = one_positional(&args, "inbox resolve")?;
             let (cfg, _) = load_config(home)?;
             let mut records = load_inbox(home)?;
             let pos = records
@@ -1822,6 +1828,11 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             if args.help() {
                 println!("usage: locus memory add --namespace NS --title T --body B [--pinned]");
                 return Ok(());
+            }
+            if !args.positionals.is_empty() {
+                return Err(CliError::usage(
+                    "memory add takes no positional arguments (use --title/--body)",
+                ));
             }
             let ns_raw = args.flag("namespace").ok_or_else(|| CliError::usage("memory add requires --namespace NS"))?;
             let title = args.flag("title").filter(|s| !s.trim().is_empty())
@@ -1914,8 +1925,7 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                 println!("usage: locus memory export-core <agent>");
                 return Ok(());
             }
-            let agent = args.positionals.first()
-                .ok_or_else(|| CliError::usage("memory export-core requires <agent>"))?;
+            let agent = &one_positional(&args, "memory export-core")?;
             let store = open_memory(home)?;
             let md = store.export_core_markdown(agent)
                 .map_err(|e| CliError::runtime(format!("memory export-core: {e}")))?;
@@ -1931,8 +1941,7 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                 println!("usage: locus memory backup <path>  (destination must not exist)");
                 return Ok(());
             }
-            let path = args.positionals.first()
-                .ok_or_else(|| CliError::usage("memory backup requires <path>"))?;
+            let path = &one_positional(&args, "memory backup")?;
             let store = open_memory(home)?;
             store.backup_to(path).map_err(|e| CliError::runtime(format!("memory backup: {e}")))?;
             println!("memory backup written: {path}");
@@ -1944,9 +1953,7 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                 println!("usage: locus memory restore <path>");
                 return Ok(());
             }
-            let path = args.positionals.first()
-                .ok_or_else(|| CliError::usage("memory restore requires <path>"))?
-                .clone();
+            let path = one_positional(&args, "memory restore")?;
             let mut store = open_memory(home)?;
             store.restore_from(&path)
                 .map_err(|e| CliError::runtime(format!("memory restore: {e}")))?;
@@ -1962,6 +1969,9 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             if args.help() {
                 println!("usage: locus memory consolidate --namespace NS");
                 return Ok(());
+            }
+            if !args.positionals.is_empty() {
+                return Err(CliError::usage("memory consolidate takes no positional arguments"));
             }
             let ns_raw = args.flag("namespace")
                 .ok_or_else(|| CliError::usage("memory consolidate requires --namespace NS"))?;
@@ -3005,6 +3015,9 @@ fn run(argv: &[String]) -> CliResult<()> {
             Ok(())
         }
         "version" | "--version" | "-V" => {
+            if tail.iter().any(|a| a != "--help" && a != "-h") {
+                return Err(CliError::usage("version takes no arguments"));
+            }
             println!("locus {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
