@@ -28,7 +28,7 @@ mod unix_process {
         (dir, path)
     }
 
-    fn spec(prog: &PathBuf, args: Vec<String>) -> CommandSpec {
+    fn spec(prog: &std::path::Path, args: Vec<String>) -> CommandSpec {
         CommandSpec {
             program: prog.to_string_lossy().into_owned(),
             args,
