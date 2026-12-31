@@ -433,17 +433,39 @@ fn load_config(home: &Path) -> CliResult<(Config, String)> {
 /// Interprocess lock for mutating commands (task/inbox/memory/state).
 /// Without it, concurrent `locus task add` processes read-modify-write
 /// tasks.toml and silently lose updates (wave2 hardening: 20 parallel
-/// adds -> 9 tasks). Lock file `<home>/.locus.lock` created with
-/// create_new (atomic on POSIX+Windows); held only for the command's
-/// duration (all locked commands are short; `github`/`launch` are
-/// deliberately NOT locked — they can run long, and their writes are
-/// atomic tmp+rename). A lock older than 30s is treated as stale
-/// (holder crashed/killed) and broken; waiters give up after 10s with
-/// a clear error rather than corrupting state.
+/// adds -> 9 tasks). Held only for the command's duration (all locked
+/// commands are short; `github`/`launch` are deliberately NOT locked —
+/// they can run long, and their writes are atomic tmp+rename). Waiters
+/// give up after 10s with a clear error rather than corrupting state.
+///
+/// Unix: `flock(LOCK_EX|LOCK_NB)` on `<home>/.locus.lock`, declared
+/// directly against libc like locus-engine's `kill`/`setsid` (zero new
+/// dependencies). The kernel releases the lock when the holder's fd
+/// closes — including kill -9 — so a crashed holder can never wedge
+/// later commands, whatever state its pid is in (dead, zombie awaiting
+/// reap, or already reused by an unrelated process). This replaces the
+/// old create_new + dead-pid check, which only knew how to test pid
+/// liveness on Linux (`/proc`) and Windows (`tasklist`): on macOS a
+/// killed holder's lock was only breakable via the 30s mtime stale
+/// window, but waiters gave up after 10s, so the next command always
+/// failed. The lock file itself is deliberately NOT unlinked on drop:
+/// unlinking would let a waiter flock the unlinked inode while a new
+/// opener flocks a fresh inode at the same path, silently breaking
+/// exclusion. It persists between runs holding the last holder's pid
+/// (diagnostics only; liveness is never inferred from it on Unix).
+///
+/// Non-Unix (Windows): create_new spinlock as before — atomic file
+/// creation is the lock, a dead holder pid (via `tasklist`, only on
+/// contention) or a lock older than 30s is broken as stale, and the
+/// file is removed on drop.
 struct HomeLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(unix))]
     path: PathBuf,
 }
 
+#[cfg(not(unix))]
 impl Drop for HomeLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -451,47 +473,106 @@ impl Drop for HomeLock {
 }
 
 fn acquire_home_lock(home: &Path) -> CliResult<HomeLock> {
-    std::fs::create_dir_all(home)
-        .map_err(|e| io_err(&format!("create {}", home.display()), e))?;
+    std::fs::create_dir_all(home).map_err(|e| io_err(&format!("create {}", home.display()), e))?;
     let path = home.join(".locus.lock");
+    #[cfg(unix)]
+    {
+        acquire_home_lock_unix(&path)
+    }
+    #[cfg(not(unix))]
+    {
+        acquire_home_lock_create_new(&path)
+    }
+}
+
+#[cfg(unix)]
+fn acquire_home_lock_unix(path: &Path) -> CliResult<HomeLock> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::io::AsRawFd;
+
+    // SAFETY: flock is a plain libc call on an fd we own; LOCK_EX /
+    // LOCK_NB values (2 / 4) are the same on Linux, macOS, and the
+    // BSDs. std opens files O_CLOEXEC, so children cannot inherit and
+    // accidentally extend the lock.
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| io_err(&format!("open {}", path.display()), e))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+            // Record holder pid for the waiter error message / manual
+            // inspection. Best-effort: the flock, not this, is the lock.
+            let _ = file.set_len(0);
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = writeln!(file, "{}", std::process::id());
+            return Ok(HomeLock { _file: file });
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(io_err(&format!("flock {}", path.display()), e));
+        }
+        if std::time::Instant::now() >= deadline {
+            let holder = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .map(|pid| format!(" (holder pid {pid})"))
+                .unwrap_or_default();
+            return Err(CliError::runtime(format!(
+                "another locus process holds {}{holder} (waited 10s)",
+                path.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(unix))]
+fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
+            .open(path)
         {
             Ok(mut f) => {
                 use std::io::Write;
                 let _ = writeln!(f, "{}", std::process::id());
-                return Ok(HomeLock { path });
+                return Ok(HomeLock {
+                    path: path.to_path_buf(),
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Holder killed (crash test does kill -9): if the pid
                 // in the lock file is dead, break immediately instead
-                // of waiting out the stale window. Linux: /proc;
-                // Windows: tasklist (only on contention); other OSes
-                // fall back to the mtime stale check below.
-                let holder_dead = std::fs::read_to_string(&path)
+                // of waiting out the stale window. Windows: tasklist
+                // (only on contention); other non-Unix OSes fall back
+                // to the mtime stale check below.
+                let holder_dead = std::fs::read_to_string(path)
                     .ok()
                     .and_then(|s| s.trim().parse::<u32>().ok())
                     .map(|pid| {
-                        #[cfg(target_os = "linux")]
-                        {
-                            !Path::new(&format!("/proc/{pid}")).exists()
-                        }
                         #[cfg(windows)]
                         {
                             std::process::Command::new("tasklist")
                                 .args(["/FI", &format!("PID eq {pid}"), "/NH"])
                                 .output()
                                 .map(|o| {
-                                    !String::from_utf8_lossy(&o.stdout)
-                                        .contains(&pid.to_string())
+                                    !String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
                                 })
                                 .unwrap_or(false)
                         }
-                        #[cfg(not(any(target_os = "linux", windows)))]
+                        #[cfg(not(windows))]
                         {
                             let _ = pid;
                             false
@@ -499,10 +580,10 @@ fn acquire_home_lock(home: &Path) -> CliResult<HomeLock> {
                     })
                     .unwrap_or(false);
                 if holder_dead {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(path);
                     continue;
                 }
-                let stale = std::fs::metadata(&path)
+                let stale = std::fs::metadata(path)
                     .and_then(|m| m.modified())
                     .map(|mtime| {
                         SystemTime::now()
@@ -512,12 +593,13 @@ fn acquire_home_lock(home: &Path) -> CliResult<HomeLock> {
                     })
                     .unwrap_or(false);
                 if stale {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(path);
                     continue;
                 }
                 if std::time::Instant::now() >= deadline {
                     return Err(CliError::runtime(format!(
-                        "another locus process holds {} (waited 10s);                          if none is running, remove the lock file",
+                        "another locus process holds {} (waited 10s); \
+                         if none is running, remove the lock file",
                         path.display()
                     )));
                 }

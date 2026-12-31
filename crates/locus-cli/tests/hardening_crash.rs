@@ -347,3 +347,105 @@ fn init_is_idempotent_and_state_recovers_from_missing_snapshot() {
     run_ok(home, &["state"]);
     assert_home_consistent(home, "after state regeneration");
 }
+
+/// Regression (macOS CI): a holder killed mid-mutation left
+/// `.locus.lock` behind and the next command failed after the full
+/// 10s wait — the dead-pid check only existed on Linux/Windows, and
+/// the 30s stale window outlasted the 10s waiter timeout. Simulate
+/// exactly that leftover: a lock file naming a pid that is provably
+/// dead (spawned and reaped here). The next mutating command must
+/// recover immediately, not after a wait, and keep working after.
+#[test]
+fn stale_lock_with_dead_pid_is_broken_immediately() {
+    let home = TempHome::new();
+    let home = &home.0;
+    run_ok(home, &["init"]);
+
+    let mut dead = locus(home, &["--version"])
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn short-lived locus");
+    let dead_pid = dead.id();
+    dead.wait().expect("reap short-lived locus");
+
+    std::fs::write(home.join(".locus.lock"), format!("{dead_pid}\n")).unwrap();
+
+    let started = std::time::Instant::now();
+    run_ok(home, &["state"]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "stale lock recovery took {:?}; expected immediate break, \
+         not the 10s waiter timeout / 30s stale window",
+        started.elapsed()
+    );
+    // And the home is not wedged for the command after that either.
+    run_ok(home, &["task", "add", "after stale lock"]);
+    assert_home_consistent(home, "after stale lock recovery");
+}
+
+/// The flock must actually exclude, not just always succeed: while
+/// this test process holds LOCK_EX on `.locus.lock`, a mutating
+/// command must block; once released it must proceed and succeed.
+/// (Unix-only: Windows uses the create_new spinlock, covered by the
+/// stale-lock test above plus the parallel-adds contention check.)
+#[cfg(unix)]
+#[test]
+fn live_lock_holder_blocks_until_released() {
+    use std::os::unix::io::AsRawFd;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+
+    let home = TempHome::new();
+    let home = &home.0;
+    run_ok(home, &["init"]);
+
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join(".locus.lock"))
+        .unwrap();
+    // SAFETY: plain libc flock on an fd this process owns.
+    assert_eq!(
+        unsafe { flock(lock_file.as_raw_fd(), LOCK_EX | LOCK_NB) },
+        0,
+        "test process could not take the lock"
+    );
+
+    let mut child = locus(home, &["state"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn locus state");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    match child.try_wait() {
+        Ok(None) => {} // still blocked on the lock, as required
+        Ok(Some(status)) => {
+            panic!("locus state exited ({status}) while the lock was held")
+        }
+        Err(e) => {
+            let _ = child.kill();
+            panic!("try_wait on locus state: {e}");
+        }
+    }
+
+    // SAFETY: same fd, releasing our own lock.
+    assert_eq!(unsafe { flock(lock_file.as_raw_fd(), LOCK_UN) }, 0);
+    drop(lock_file);
+
+    let out = child.wait_with_output().expect("wait locus state");
+    assert!(
+        out.status.success(),
+        "locus state failed after lock release ({})\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_home_consistent(home, "after blocked-then-released state");
+}

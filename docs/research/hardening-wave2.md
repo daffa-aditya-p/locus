@@ -1,6 +1,6 @@
 # Hardening — wave 2
 
-> **Integration update (parent, wave 2):** all 4 bugs below were fixed before commit — TOML depth caps (key 32 / array 64), `assign` cap check, memory `add` under BEGIN IMMEDIATE, CLI home lock for task/inbox/memory/state (20 parallel adds now persist 20/20; kill -9 lock broken via dead-pid check). Clippy derivable-impls fixed via derive(Default), so CI clippy gate has no allows. Property test exclusion removed + regression test added.
+> **Integration update (parent, wave 2):** all 4 bugs below were fixed before commit — TOML depth caps (key 32 / array 64), `assign` cap check, memory `add` under BEGIN IMMEDIATE, CLI home lock for task/inbox/memory/state (20 parallel adds now persist 20/20; kill -9 lock released by kernel via flock on Unix — dead-pid check on Windows; the original dead-pid-only check had no macOS liveness test, so a killed holder wedged the next command there until fixed). Clippy derivable-impls fixed via derive(Default), so CI clippy gate has no allows. Property test exclusion removed + regression test added.
 
 
 Scope: CI lint/audit gates, property/fuzz-ish tests, SQLite contention,
