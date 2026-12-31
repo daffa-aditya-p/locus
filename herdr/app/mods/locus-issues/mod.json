@@ -1,0 +1,10 @@
+{
+  "place": "none",
+  "size": 860,
+  "focusable": true,
+  "title": "LOCUS Issues",
+  "overlay": { "kind": "dialog", "width": 860, "height": 0.85 },
+  "palette": [
+    { "title": "LOCUS Issues", "command": "mod.open", "args": { "name": "locus-issues" }, "words": "locus issues github" }
+  ]
+}

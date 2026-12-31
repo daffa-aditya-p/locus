@@ -1,9 +1,9 @@
 {
   "place": "none",
-  "size": 480,
+  "size": 640,
   "focusable": true,
   "title": "LOCUS Summary",
-  "overlay": { "kind": "dialog", "width": 560, "height": 0.8 },
+  "overlay": { "kind": "dialog", "width": 640, "height": 0.85 },
   "palette": [
     { "title": "LOCUS Summary", "command": "mod.open", "args": { "name": "locus-summary" }, "words": "locus summary" }
   ]

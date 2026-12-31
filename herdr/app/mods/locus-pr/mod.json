@@ -1,0 +1,10 @@
+{
+  "place": "none",
+  "size": 860,
+  "focusable": true,
+  "title": "LOCUS Pull Requests",
+  "overlay": { "kind": "dialog", "width": 860, "height": 0.85 },
+  "palette": [
+    { "title": "LOCUS Pull Requests", "command": "mod.open", "args": { "name": "locus-pr" }, "words": "locus pull requests pr github" }
+  ]
+}

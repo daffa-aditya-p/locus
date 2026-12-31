@@ -1,10 +1,10 @@
 {
   "place": "none",
-  "size": 480,
+  "size": 720,
   "focusable": true,
   "title": "LOCUS Inbox",
-  "overlay": { "kind": "dialog", "width": 560, "height": 0.8 },
+  "overlay": { "kind": "dialog", "width": 720, "height": 0.85 },
   "palette": [
-    { "title": "LOCUS Inbox", "command": "mod.open", "args": { "name": "locus-inbox" }, "words": "locus inbox" }
+    { "title": "LOCUS Inbox", "command": "mod.open", "args": { "name": "locus-inbox" }, "words": "locus inbox approval" }
   ]
 }
