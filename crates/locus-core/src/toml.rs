@@ -99,9 +99,9 @@ impl SNode {
             SKind::Arr(items) => {
                 TomlValue::Array(items.into_iter().map(|n| n.into_public()).collect())
             }
-            SKind::Table(t) => TomlValue::Table(
-                t.into_iter().map(|(k, v)| (k, v.into_public())).collect(),
-            ),
+            SKind::Table(t) => {
+                TomlValue::Table(t.into_iter().map(|(k, v)| (k, v.into_public())).collect())
+            }
             SKind::Tables(ts) => TomlValue::ArrayOfTables(
                 ts.into_iter()
                     .map(|t| t.into_iter().map(|(k, v)| (k, v.into_public())).collect())
@@ -111,7 +111,19 @@ impl SNode {
     }
 }
 
+/// Hard input ceiling: config/state files are kilobytes-to-megabytes;
+/// refuse larger inputs before allocating proportionally to them.
+const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Max items in one array value (bounds allocation from a single key).
+const MAX_ARRAY_ITEMS: usize = 100_000;
+
 pub(crate) fn parse_spanned(input: &str) -> Result<BTreeMap<String, SNode>, ConfigError> {
+    if input.len() > MAX_INPUT_BYTES {
+        return Err(ConfigError::msg(format!(
+            "input is {} bytes, max is {MAX_INPUT_BYTES}",
+            input.len()
+        )));
+    }
     let mut root: BTreeMap<String, SNode> = BTreeMap::new();
     // Current section path; empty = root. `current_is_array` means the last
     // path element is an array-of-tables and we write into its last entry.
@@ -160,14 +172,23 @@ pub(crate) fn parse_spanned(input: &str) -> Result<BTreeMap<String, SNode>, Conf
         }
         let key_path = parse_key_path(key_part, line_no)?;
 
-        while value_part.starts_with('[') && !brackets_balanced(&value_part) {
-            if i >= lines.len() {
-                return Err(ConfigError::at_line(line_no, "unterminated array"));
+        // Multi-line array: scan each continuation once, carrying the
+        // bracket/string state. Rescanning the accumulated value per
+        // line made a many-line array quadratic in its size.
+        if value_part.starts_with('[') {
+            let mut scan = BracketScan::default();
+            scan.feed(&value_part);
+            while !scan.balanced() {
+                if i >= lines.len() {
+                    return Err(ConfigError::at_line(line_no, "unterminated array"));
+                }
+                let cont = strip_comment(lines[i]);
+                i += 1;
+                let cont = cont.trim();
+                scan.feed(cont);
+                value_part.push('\n');
+                value_part.push_str(cont);
             }
-            let cont = strip_comment(lines[i]);
-            i += 1;
-            value_part.push('\n');
-            value_part.push_str(cont.trim());
         }
 
         let value = parse_value(&value_part, line_no)?;
@@ -213,33 +234,46 @@ fn strip_comment(line: &str) -> String {
     out
 }
 
-fn brackets_balanced(s: &str) -> bool {
-    let mut depth = 0i32;
-    let mut chars = s.chars();
-    let mut in_basic = false;
-    let mut in_literal = false;
-    while let Some(c) = chars.next() {
-        if in_basic {
-            if c == '\\' {
-                chars.next();
-            } else if c == '"' {
-                in_basic = false;
-            }
-        } else if in_literal {
-            if c == '\'' {
-                in_literal = false;
-            }
-        } else {
-            match c {
-                '"' => in_basic = true,
-                '\'' => in_literal = true,
-                '[' => depth += 1,
-                ']' => depth -= 1,
-                _ => {}
+/// Incremental bracket-balance scanner for multi-line arrays: feed
+/// each line once instead of rescanning the accumulated value.
+#[derive(Default)]
+struct BracketScan {
+    depth: i32,
+    in_basic: bool,
+    in_literal: bool,
+    escaped: bool,
+}
+
+impl BracketScan {
+    fn feed(&mut self, s: &str) {
+        for c in s.chars() {
+            if self.in_basic {
+                if self.escaped {
+                    self.escaped = false;
+                } else if c == '\\' {
+                    self.escaped = true;
+                } else if c == '"' {
+                    self.in_basic = false;
+                }
+            } else if self.in_literal {
+                if c == '\'' {
+                    self.in_literal = false;
+                }
+            } else {
+                match c {
+                    '"' => self.in_basic = true,
+                    '\'' => self.in_literal = true,
+                    '[' => self.depth += 1,
+                    ']' => self.depth -= 1,
+                    _ => {}
+                }
             }
         }
     }
-    depth <= 0
+
+    fn balanced(&self) -> bool {
+        self.depth <= 0
+    }
 }
 
 /// Index of the first `=` outside a string (keys are bare, so this is the
@@ -293,6 +327,7 @@ fn parse_key_path(s: &str, line: usize) -> Result<Vec<String>, ConfigError> {
     for seg in s.split('.') {
         let seg = seg.trim();
         if seg.is_empty()
+            || seg.len() > 128
             || !seg
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -481,7 +516,10 @@ impl Cursor {
     fn parse_value(&mut self) -> Result<SNode, ConfigError> {
         self.skip_ws();
         match self.peek() {
-            Some('"') => Ok(SNode::new(SKind::Str(self.parse_basic_string()?), self.line)),
+            Some('"') => Ok(SNode::new(
+                SKind::Str(self.parse_basic_string()?),
+                self.line,
+            )),
             Some('\'') => Ok(SNode::new(
                 SKind::Str(self.parse_literal_string()?),
                 self.line,
@@ -521,7 +559,9 @@ impl Cursor {
     fn parse_unicode(&mut self, digits: usize) -> Result<char, ConfigError> {
         let mut code = 0u32;
         for _ in 0..digits {
-            let c = self.next().ok_or_else(|| self.err("truncated unicode escape"))?;
+            let c = self
+                .next()
+                .ok_or_else(|| self.err("truncated unicode escape"))?;
             let d = c
                 .to_digit(16)
                 .ok_or_else(|| self.err("invalid hex digit in unicode escape"))?;
@@ -566,6 +606,11 @@ impl Cursor {
                 }
                 None => return Err(self.err("unterminated array")),
                 _ => {
+                    if items.len() >= MAX_ARRAY_ITEMS {
+                        return Err(
+                            self.err(format!("array has too many items (max {MAX_ARRAY_ITEMS})"))
+                        );
+                    }
                     items.push(self.parse_value()?);
                     self.skip_ws();
                     match self.next() {
@@ -598,7 +643,11 @@ impl Cursor {
             // and leading-zero forms are accepted leniently.
             return Ok(SNode::new(SKind::Int(i), self.line));
         }
-        if tok.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '+' || c == '-') {
+        if tok
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '+' || c == '-')
+        {
             return Err(self.err(format!(
                 "unsupported number {tok:?} (only integers in the LOCUS TOML subset)"
             )));
