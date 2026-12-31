@@ -362,6 +362,7 @@ if [ "$OS" = "windows" ]; then
     note "  installed and started once, copy by hand:"
     note "    herdr/app/layouts/locus.json  -> <herdr-app config>/layouts/"
     note "    herdr/app/mods/locus-*        -> <herdr-app config>/mods/"
+    note "    herdr/app/themes/locus-*.json -> <herdr-app config>/themes/"
     note "  See herdr/README.md in the repo/archive."
 elif [ -n "$SRC_ROOT" ] && [ -d "${SRC_ROOT}/herdr/app" ]; then
     if [ ! -d "$HERDR_APP_HOME" ]; then
@@ -371,12 +372,17 @@ elif [ -n "$SRC_ROOT" ] && [ -d "${SRC_ROOT}/herdr/app" ]; then
         note "  anything) or copy by hand:"
         note "    cp herdr/app/layouts/locus.json ${HERDR_APP_HOME}/layouts/"
         note "    cp -R herdr/app/mods/locus-* ${HERDR_APP_HOME}/mods/"
+        note "    cp herdr/app/themes/locus-*.json ${HERDR_APP_HOME}/themes/"
     else
         copy_if_absent "${SRC_ROOT}/herdr/app/layouts/locus.json" \
             "${HERDR_APP_HOME}/layouts/locus.json"
         for mod in "${SRC_ROOT}/herdr/app/mods"/locus-*; do
             [ -d "$mod" ] || continue
             copy_if_absent "$mod" "${HERDR_APP_HOME}/mods/$(basename -- "$mod")"
+        done
+        for theme in "${SRC_ROOT}/herdr/app/themes"/locus-*.json; do
+            [ -f "$theme" ] || continue
+            copy_if_absent "$theme" "${HERDR_APP_HOME}/themes/$(basename -- "$theme")"
         done
         note "herdr assets are trusted, unsandboxed code — review them"
         note "  before use (see herdr/README.md). Check for *.error files"

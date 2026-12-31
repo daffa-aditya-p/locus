@@ -1,5 +1,9 @@
 {
   "title": "Locus — One workspace. Multiple minds.",
+  "theme": {
+    "light": "locus-tokyo-night",
+    "dark": "locus-tokyo-night"
+  },
   "type": "column",
   "id": "locus-root",
   "gap": 0,
@@ -10,7 +14,11 @@
       "description": "Show the right-hand agent inspector column.",
       "default": true,
       "set": {
-        "off": { "locus-inspector": { "hidden": true } }
+        "off": {
+          "locus-inspector": {
+            "hidden": true
+          }
+        }
       }
     }
   },
@@ -18,73 +26,124 @@
     {
       "type": "block",
       "id": "locus-topbar",
-      "size": { "px": 44 },
+      "size": {
+        "px": 44
+      },
       "resizable": false,
-      "content": { "mod": "locus-topbar" }
+      "content": {
+        "mod": "locus-topbar"
+      }
     },
     {
       "type": "row",
       "id": "locus-main-row",
-      "size": { "weight": 1 },
+      "size": {
+        "weight": 1
+      },
       "gap": 0,
       "children": [
         {
           "type": "block",
           "id": "locus-agents",
-          "size": { "px": 240 },
+          "size": {
+            "px": 240
+          },
           "min": 160,
           "max": 360,
-          "content": { "mod": "locus-agents" }
+          "content": {
+            "mod": "locus-agents"
+          }
         },
         {
           "type": "stack",
           "id": "locus-center",
-          "size": { "weight": 1 },
+          "size": {
+            "weight": 1
+          },
           "active": "locus-center-terminal",
           "children": [
             {
               "type": "block",
               "id": "locus-center-terminal",
-              "content": { "tab": "active" }
+              "content": {
+                "tab": "active"
+              }
             },
             {
               "type": "block",
               "id": "locus-center-board",
-              "content": { "mod": "locus-board" }
+              "content": {
+                "mod": "locus-board"
+              }
             },
             {
               "type": "block",
               "id": "locus-center-inbox",
-              "content": { "mod": "locus-inbox" }
+              "content": {
+                "mod": "locus-inbox"
+              }
+            },
+            {
+              "type": "block",
+              "id": "locus-center-pr",
+              "content": {
+                "mod": "locus-pr"
+              }
+            },
+            {
+              "type": "block",
+              "id": "locus-center-issues",
+              "content": {
+                "mod": "locus-issues"
+              }
             },
             {
               "type": "block",
               "id": "locus-center-kanban",
-              "content": { "mod": "locus-kanban" }
+              "content": {
+                "mod": "locus-kanban"
+              }
             },
             {
               "type": "block",
               "id": "locus-center-summary",
-              "content": { "mod": "locus-summary" }
+              "content": {
+                "mod": "locus-summary"
+              }
+            },
+            {
+              "type": "block",
+              "id": "locus-center-settings",
+              "content": {
+                "mod": "locus-settings"
+              }
             }
           ]
         },
         {
           "type": "block",
           "id": "locus-inspector",
-          "size": { "px": 280 },
+          "size": {
+            "px": 280
+          },
           "min": 200,
           "max": 420,
-          "content": { "mod": "locus-inspector" }
+          "content": {
+            "mod": "locus-inspector"
+          }
         }
       ]
     },
     {
       "type": "block",
       "id": "locus-statusbar",
-      "size": { "px": 28 },
+      "size": {
+        "px": 28
+      },
       "resizable": false,
-      "content": { "mod": "locus-statusbar" }
+      "content": {
+        "mod": "locus-statusbar"
+      }
     }
   ]
 }
