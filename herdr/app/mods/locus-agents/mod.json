@@ -1,5 +1,6 @@
 {
   "place": "left",
   "size": 240,
-  "focusable": true
+  "focusable": true,
+  "title": "LOCUS Agents"
 }

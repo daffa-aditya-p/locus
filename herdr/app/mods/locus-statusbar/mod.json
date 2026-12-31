@@ -1,5 +1,6 @@
 {
   "place": "bottom",
   "size": 28,
-  "focusable": false
+  "focusable": false,
+  "title": "LOCUS Status Bar"
 }

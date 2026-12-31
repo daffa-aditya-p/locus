@@ -1,127 +1,20 @@
-// UNVERIFIED against real Herdr install, API from docs audit 2026-12-31.
-// See herdr/README.md "Unverified" + laptop validation steps before trusting this.
-// Only audit-documented API examples are used: import from "herdr"
-// (spaces(), terminals(), run(), exec, fetch, theme(), props()) and gpui-kit
-// div() / flex / on_click. Every Herdr/gpui-kit call is guarded; on any failure
-// this mod renders plain fallback text instead of crashing or faking data.
+// LOCUS locus-statusbar mod for Herdr app (verified against herdr-app 0.1.21:
+// `herdr-app check` passes on a copy; see docs/research/herdr-wave2.md §9).
+// Rendering/clicks in a real window are NOT verified (headless VM).
 // Data rule: LOCUS state comes only from ~/.locus/state.json (see
-// herdr/STATE-SCHEMA.md). Missing state renders "unavailable"; stale state is
-// labelled STALE with its timestamp. No placeholder numbers are ever shown
-// as if they were live.
+// herdr/STATE-SCHEMA.md), re-read every 3 s. Missing/null renders
+// "unavailable" — never 0, idle, or empty-but-healthy. State older than
+// 120 s is labelled STALE with its timestamp. No invented metrics.
+// Bottom status bar: workers n/limit and usage, only from state. Worker
+// count prefers usage.workers_active; falls back to counting agents whose
+// status is "working" in state. If neither exists it is "unavailable",
+// not 0. The limit defaults to the LOCUS policy cap of 2 workers.
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { checking, home, readTextFile, theme } from "herdr";
 
-import * as herdr from "herdr";
-import * as kit from "gpui-kit";
-
-// State older than this is shown but labelled STALE (see STATE-SCHEMA.md).
 const STALE_AFTER_MS = 120000;
-
-// cache.status: "loading" | "ok" | "unavailable"
-let cache = { status: "loading", state: null, error: null };
-let loadStarted = false;
-
-function parseState(raw) {
-  // exec result shape is UNKNOWN (herdr.d.ts not fetched in the audit).
-  // Accept the plausible shapes defensively; anything else = unavailable.
-  let text = null;
-  if (typeof raw === "string") text = raw;
-  else if (raw && typeof raw.stdout === "string") text = raw.stdout;
-  else if (raw && typeof raw.output === "string") text = raw.output;
-  else if (raw && typeof raw.text === "string") text = raw.text;
-  if (!text) throw new Error("exec returned no readable stdout");
-  const parsed = JSON.parse(text);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("state.json is not a JSON object");
-  }
-  return parsed;
-}
-
-function acceptState(raw) {
-  try {
-    cache = { status: "ok", state: parseState(raw), error: null };
-  } catch (e) {
-    cache = { status: "unavailable", state: null, error: String(e && e.message || e) };
-  }
-}
-
-function tryExec(forms, index) {
-  // exec signature is UNKNOWN. Try a fixed, injection-free command in the
-  // two plausible forms (shell string, then argv array). The command only
-  // reads LOCUS's own state file; "~" needs a shell to expand, hence sh -lc
-  // in the argv form. First form that yields parseable JSON wins.
-  if (index >= forms.length) {
-    cache = { status: "unavailable", state: null, error: "exec could not read ~/.locus/state.json" };
-    return;
-  }
-  let result;
-  try {
-    result = herdr.exec(forms[index]);
-  } catch (e) {
-    tryExec(forms, index + 1);
-    return;
-  }
-  if (result && typeof result.then === "function") {
-    result.then(
-      (raw) => {
-        const before = cache.status;
-        acceptState(raw);
-        if (cache.status !== "ok" && before !== "ok") tryExec(forms, index + 1);
-      },
-      () => tryExec(forms, index + 1)
-    );
-  } else {
-    acceptState(result);
-    if (cache.status !== "ok") tryExec(forms, index + 1);
-  }
-}
-
-function ensureStateLoad() {
-  if (loadStarted) return;
-  loadStarted = true;
-  try {
-    if (typeof herdr.exec === "function") {
-      tryExec(
-        ["cat ~/.locus/state.json", ["sh", "-lc", "cat ~/.locus/state.json"]],
-        0
-      );
-    } else {
-      // fetch is documented too, but no documented way to address a home-dir
-      // file with it (file:// + absolute home path is a guess), so do not
-      // guess: report unavailable until herdr.d.ts is checked on a laptop.
-      cache = { status: "unavailable", state: null, error: "herdr exec unavailable" };
-    }
-  } catch (e) {
-    cache = { status: "unavailable", state: null, error: String(e && e.message || e) };
-  }
-}
-
-function stateAgeMs(state) {
-  try {
-    if (!state || typeof state.updated_at !== "string") return null;
-    const t = Date.parse(state.updated_at);
-    if (!isFinite(t)) return null;
-    return Date.now() - t;
-  } catch (e) {
-    return null;
-  }
-}
-
-function isStale(state) {
-  const age = stateAgeMs(state);
-  return age === null || age > STALE_AFTER_MS;
-}
-
-// One-line honesty banner: fresh / STALE+timestamp / unavailable. Never blank.
-function stateBanner() {
-  if (cache.status === "loading") {
-    return "LOCUS state: loading / unavailable yet (no live data shown)";
-  }
-  if (cache.status !== "ok" || !cache.state) {
-    return "LOCUS state unavailable (~/.locus/state.json unreadable; no live data shown)";
-  }
-  const ts = typeof cache.state.updated_at === "string" ? cache.state.updated_at : "unknown time";
-  if (isStale(cache.state)) return "STALE LOCUS state from " + ts + " (not live)";
-  return "LOCUS state updated " + ts;
-}
+const REFRESH_MS = 3000;
 
 function val(v) {
   if (v === null || v === undefined || v === "") return "unavailable";
@@ -136,82 +29,80 @@ function arr(v) {
   return Array.isArray(v) ? v : null;
 }
 
-// Build a gpui-kit div defensively. Child-attachment method name is UNKNOWN
-// (audit documents only div(), flex, on_click); try .child() then .children().
-// If gpui-kit is absent or throws, return joined plain text as fallback.
-function el(children, onClick) {
-  const list = (Array.isArray(children) ? children : [children]).filter(
-    (c) => c !== null && c !== undefined
-  );
-  try {
-    if (!kit || typeof kit.div !== "function") throw new Error("gpui-kit div() unavailable");
-    let d = kit.div();
-    if (d && typeof d.flex === "function") {
-      const r = d.flex();
-      if (r) d = r;
+// One-line honesty banner: fresh / STALE+timestamp / unavailable. Never blank.
+function banner(cache) {
+  if (cache.status === "loading") {
+    return "LOCUS state: loading (no live data shown yet)";
+  }
+  if (cache.status !== "ok" || !cache.state) {
+    return "LOCUS state unavailable (~/.locus/state.json unreadable; no live data shown)";
+  }
+  const ts = typeof cache.state.updated_at === "string"
+    ? cache.state.updated_at : "unknown time";
+  const t = Date.parse(ts);
+  if (!isFinite(t) || Date.now() - t > STALE_AFTER_MS) {
+    return "STALE LOCUS state from " + ts + " (not live)";
+  }
+  return "LOCUS state updated " + ts;
+}
+
+// Base view: owns the state.json cache for this copy. Module scope stays
+// free of instance state/host calls (shared across copies, per Herdr guide).
+class StateView extends View {
+  init(_props, cx) {
+    this.cache = { status: "loading", state: null };
+    // init() runs for real during `herdr-app check`; don't start timers or
+    // read the user's state file there.
+    if (checking()) {
+      this.cache = { status: "unavailable", state: null };
+      return;
     }
-    for (const c of list) {
-      if (d && typeof d.child === "function") {
-        const r = d.child(c);
-        if (r) d = r;
-      } else if (d && typeof d.children === "function") {
-        const r = d.children([c]);
-        if (r) d = r;
+    cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
+    this.refresh(cx);
+  }
+
+  refresh(cx) {
+    cx.spawn(async (cx) => {
+      let next = { status: "unavailable", state: null };
+      try {
+        const raw = await readTextFile(home() + "/.locus/state.json");
+        if (raw !== null) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            next = { status: "ok", state: parsed };
+          }
+        }
+      } catch (e) {
+        next = { status: "unavailable", state: null };
       }
-      // else: no known way to attach children; keep the bare div rather
-      // than inventing API. Laptop check against gpui-kit.d.ts fixes this.
+      this.cache = next;
+      cx.notify();
+    });
+  }
+}
+export default class LocusStatusbar extends StateView {
+  render(cx) {
+    const t = theme();
+    const state = this.cache.state;
+    const usage = state && state.usage ? state.usage : null;
+    const agents = state ? arr(state.agents) : null;
+
+    let workers = usage ? num(usage.workers_active) : null;
+    if (workers === null && agents) {
+      workers = agents.filter((a) => a && a.status === "working").length;
     }
-    if (onClick && d && typeof d.on_click === "function") {
-      const r = d.on_click(onClick);
-      if (r) d = r;
+    const limit = usage && num(usage.workers_limit) !== null
+      ? usage.workers_limit : 2;
+
+    const bar = h_flex().size_full().bg(t.chrome).px(12).gap(16).items_center()
+      .text_size(12).text_color(t.muted).border_t(1).border_color(t.border)
+      .child(div().child(
+        "workers " + (workers === null ? "unavailable" : workers) + "/" + limit))
+      .child(div().child(usage && num(usage.tokens_total) !== null
+        ? "tokens " + usage.tokens_total : "tokens unavailable"));
+    if (usage && num(usage.cost_usd) !== null) {
+      bar.child(div().child("cost $" + usage.cost_usd));
     }
-    return d;
-  } catch (e) {
-    return list.map((c) => (typeof c === "string" ? c : "[panel]")).join("  ");
+    return bar.child(div().flex_1().truncate().child(banner(this.cache)));
   }
 }
-
-function safeRun(name, args) {
-  // run(name, args) is audit-documented; exact arg shape per command is not.
-  try {
-    if (typeof herdr.run === "function") herdr.run(name, args);
-  } catch (e) {
-    /* click is best-effort; never crash the panel */
-  }
-}
-
-ensureStateLoad();
-
-// Bottom status bar: workers n/2 and usage, only from state. Worker count
-// prefers usage.workers_active; falls back to counting agents whose status
-// is "working" in state. If neither exists it is "unavailable", not 0.
-// The /2 cap is LOCUS policy from the task spec, overridable via
-// usage.workers_limit in state.
-export function render() {
-  ensureStateLoad();
-  const state = cache.state;
-  const usage = state && state.usage ? state.usage : null;
-  const agents = state ? arr(state.agents) : null;
-
-  let workers = usage ? num(usage.workers_active) : null;
-  if (workers === null && agents) {
-    workers = agents.filter((a) => a && a.status === "working").length;
-  }
-  const limit = usage && num(usage.workers_limit) !== null ? usage.workers_limit : 2;
-
-  const parts = [
-    "workers " + (workers === null ? "unavailable" : workers) + "/" + limit,
-  ];
-  if (usage && num(usage.tokens_total) !== null) {
-    parts.push("tokens " + usage.tokens_total);
-  } else {
-    parts.push("tokens unavailable");
-  }
-  if (usage && num(usage.cost_usd) !== null) {
-    parts.push("cost $" + usage.cost_usd);
-  }
-  parts.push(stateBanner());
-  return el(parts);
-}
-
-export default render;

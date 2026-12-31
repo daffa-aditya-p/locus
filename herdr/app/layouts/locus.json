@@ -3,28 +3,24 @@
   "type": "column",
   "id": "locus-root",
   "gap": 0,
-  "options": [
-    {
-      "id": "show_inspector",
+  "options": {
+    "show_inspector": {
+      "kind": "switch",
       "label": "Show inspector",
-      "type": "switch",
-      "default": true
-    },
-    {
-      "id": "default_view",
-      "label": "Default view",
-      "type": "choice",
-      "choices": ["Terminal", "Board", "Inbox", "Kanban", "Summary"],
-      "default": "Terminal"
+      "description": "Show the right-hand agent inspector column.",
+      "default": true,
+      "set": {
+        "off": { "locus-inspector": { "hidden": true } }
+      }
     }
-  ],
+  },
   "children": [
     {
       "type": "block",
       "id": "locus-topbar",
       "size": { "px": 44 },
       "resizable": false,
-      "content": { "kind": "mod", "name": "locus-topbar" }
+      "content": { "mod": "locus-topbar" }
     },
     {
       "type": "row",
@@ -38,14 +34,40 @@
           "size": { "px": 240 },
           "min": 160,
           "max": 360,
-          "resizable": true,
-          "content": { "kind": "mod", "name": "locus-agents" }
+          "content": { "mod": "locus-agents" }
         },
         {
-          "type": "block",
-          "id": "locus-center-terminal",
+          "type": "stack",
+          "id": "locus-center",
           "size": { "weight": 1 },
-          "content": { "kind": "terminal", "name": "Michie", "title": "Michie" }
+          "active": "locus-center-terminal",
+          "children": [
+            {
+              "type": "block",
+              "id": "locus-center-terminal",
+              "content": { "tab": "active" }
+            },
+            {
+              "type": "block",
+              "id": "locus-center-board",
+              "content": { "mod": "locus-board" }
+            },
+            {
+              "type": "block",
+              "id": "locus-center-inbox",
+              "content": { "mod": "locus-inbox" }
+            },
+            {
+              "type": "block",
+              "id": "locus-center-kanban",
+              "content": { "mod": "locus-kanban" }
+            },
+            {
+              "type": "block",
+              "id": "locus-center-summary",
+              "content": { "mod": "locus-summary" }
+            }
+          ]
         },
         {
           "type": "block",
@@ -53,8 +75,7 @@
           "size": { "px": 280 },
           "min": 200,
           "max": 420,
-          "resizable": true,
-          "content": { "kind": "mod", "name": "locus-inspector" }
+          "content": { "mod": "locus-inspector" }
         }
       ]
     },
@@ -63,7 +84,7 @@
       "id": "locus-statusbar",
       "size": { "px": 28 },
       "resizable": false,
-      "content": { "kind": "mod", "name": "locus-statusbar" }
+      "content": { "mod": "locus-statusbar" }
     }
   ]
 }

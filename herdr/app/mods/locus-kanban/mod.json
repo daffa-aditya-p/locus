@@ -1,5 +1,10 @@
 {
   "place": "none",
   "size": 720,
-  "focusable": true
+  "focusable": true,
+  "title": "LOCUS Kanban",
+  "overlay": { "kind": "dialog", "width": 860, "height": 0.85 },
+  "palette": [
+    { "title": "LOCUS Kanban", "command": "mod.open", "args": { "name": "locus-kanban" }, "words": "locus kanban tasks" }
+  ]
 }

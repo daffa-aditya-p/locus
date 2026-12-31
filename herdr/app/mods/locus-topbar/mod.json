@@ -1,5 +1,6 @@
 {
   "place": "top",
   "size": 44,
-  "focusable": false
+  "focusable": false,
+  "title": "LOCUS Top Bar"
 }

@@ -1,23 +1,23 @@
-# UNVERIFIED against real Herdr install, API from docs audit 2026-12-31.
-# Herdr TUI plugin manifest for LOCUS. Documented (audit section 6b):
-# id/name/version/min_herdr_version required; [[build]]/[[startup]]/
-# [[actions]]/[[events]]/[[panes]]/[[link_handlers]] sections exist;
-# commands are argv arrays with NO shell expansion.
-# UNKNOWN: exact field names inside [[actions]]/[[panes]] entries beyond
-# that (id/title/command below are the plausible shape, to confirm against
-# https://herdr.dev/tui/docs/plugins/ on a real install), and the current
-# Herdr version ("0.7.0" is the audit's manifest-example value, not
-# current-version evidence).
+# Herdr TUI plugin manifest for LOCUS.
+# Verified 2026-12-31 against Herdr TUI 0.9.5 (see
+# docs/research/herdr-wave2.md §6 and §9): `herdr plugin link` accepts this
+# manifest, all 5 [[actions]] and both [[panes]] parse (id/title/command;
+# panes default placement "overlay"), and top-level `platforms` silences
+# the "manifest does not declare platforms" warning. Note: `platforms`
+# must be top-level, before any [[section]] — inside a section it belongs
+# to that table and the warning stays.
+# min_herdr_version "0.7.0" is the declared floor; only 0.9.5 was tested.
+# Platforms: linux/macos claimed; windows not claimed (locus CLI untested
+# there). Commands are argv arrays with NO shell expansion.
 # Plugins are unsandboxed and run as your user. Install for local dev with
-# `herdr plugin link <path-to-this-dir>`; invoke with
-# `herdr plugin action invoke <id>` (exact syntax unverified).
-# Every action calls the `locus` CLI binary (proposed surface, see README);
-# argv arrays only, never a shell string.
+# `herdr plugin link <path-to-this-dir>`. Every action calls the `locus`
+# CLI binary, which must be on PATH.
 
 id = "locus"
 name = "LOCUS"
 version = "0.1.0"
 min_herdr_version = "0.7.0"
+platforms = ["linux", "macos"]
 
 [[actions]]
 id = "status"
@@ -45,7 +45,7 @@ title = "LOCUS: summary"
 command = ["locus", "summary"]
 
 # Panes are terminal panes running the locus CLI (plugin v1 has no native
-# non-terminal UI, per audit). Field shape unverified, same caveat as above.
+# non-terminal UI).
 [[panes]]
 id = "board"
 title = "LOCUS Board"
