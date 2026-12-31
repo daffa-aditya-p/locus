@@ -997,6 +997,8 @@ fn run_test_cmd(argv: &[String], cwd: &Path, timeout: Duration) -> TestRun {
             .collect(),
         cwd: Some(cwd.to_path_buf()),
         notes: Vec::new(),
+        stdin_data: None,
+        prompt_file: None,
         // Minimized environment: only the allowlist above, no
         // inherited API keys/tokens/LOCUS_HOME.
         env_clear: true,
