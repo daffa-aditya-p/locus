@@ -6,14 +6,15 @@
 # or larger runners. This workflow is read-only: it never writes to the
 # repo, publishes anything, or needs secrets.
 #
-# Pinning note: actions are pinned to major-version tags (v4), not
-# commit SHAs. dtolnay/rust-toolchain is referenced as @stable, which
-# is a moving branch that selects the current stable Rust toolchain —
-# that is intentional (we want to know when stable breaks us), but it
-# means CI is NOT bit-reproducible over time. The workspace floor is
-# rust-version = "1.89" in Cargo.toml; CI does not currently test that
-# MSRV, only current stable. Pin to a SHA / fixed toolchain version
-# here if reproducibility ever matters more than early breakage signal.
+# Pinning note: every action is pinned to a full commit SHA (the
+# trailing comment records the tag/branch it was resolved from;
+# re-resolve with `git ls-remote` when bumping). The dtolnay SHA is the
+# `stable` branch head: its action.yml defaults toolchain=stable, so
+# the compiler still floats to current stable (intentional — we want to
+# know when stable breaks us) while the action code itself cannot move
+# under us. CI is therefore NOT bit-reproducible over time. The
+# workspace floor is rust-version = "1.89" in Cargo.toml; CI does not
+# currently test that MSRV, only current stable.
 
 name: CI
 
@@ -44,13 +45,17 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Jobs run dependency build scripts; do not leave the token
+          # in .git/config for them to read. Nothing here pushes.
+          persist-credentials: false
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
 
       - name: Cache cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry/index/
@@ -59,9 +64,9 @@ jobs:
             target/
           # Cargo.lock pins the dependency set (rusqlite is bundled, so
           # its C build is the expensive part worth caching).
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-test-
 
       - name: Test workspace
         # -j2 keeps memory bounded on the small standard runners.
@@ -69,6 +74,26 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release -p locus-cli -j2
+
+      - name: Smoke test binary (spaces + unicode home)
+        # cargo test never exercises the built binary against a home
+        # path with spaces/unicode; that is exactly where Windows and
+        # quoting bugs hide. LOCUS_HOME keeps it out of the real home.
+        shell: bash
+        run: |
+          set -eu
+          bin="target/release/locus"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            bin="target/release/locus.exe"
+          fi
+          export LOCUS_HOME="$PWD/qa home ünïcode/.locus"
+          "$bin" version
+          "$bin" init
+          "$bin" task add "smoke task ünïcode"
+          "$bin" inbox add "smoke decision" --kind decision
+          "$bin" state
+          "$bin" status --oneline
+          test -f "$LOCUS_HOME/state.json"
 
       - name: Report binary size
         shell: bash
@@ -98,24 +123,28 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Jobs run dependency build scripts; do not leave the token
+          # in .git/config for them to read. Nothing here pushes.
+          persist-credentials: false
 
       - name: Install Rust (stable, clippy)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           components: clippy
 
       - name: Cache cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-clippy-
 
       - name: Clippy (warnings are errors)
         # Verified clean locally on rustc/clippy 1.101.0 before this
@@ -137,16 +166,20 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Jobs run dependency build scripts; do not leave the token
+          # in .git/config for them to read. Nothing here pushes.
+          persist-credentials: false
 
       # Prebuilt cargo-audit binary; compiling it from source in CI
       # (cargo install) would take minutes per run for no benefit.
-      # Same major-tag pinning style as the rest of this file.
+      # Pinned to a commit SHA like the rest of this file; the
       # Deliberately not rustsec/audit-check: that action reports via
       # a GitHub check run and needs checks:write + a token; this
       # workflow stays contents:read and fails the job directly.
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
         with:
           tool: cargo-audit
 
@@ -156,3 +189,48 @@ jobs:
         # fail the job (cargo audit's default); tighten with
         # --deny warnings only as a deliberate policy change.
         run: cargo audit
+
+  assets:
+    name: herdr assets + scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # The Herdr mods/layout and shell scripts are shipped in every
+      # release archive but were validated only by hand; a syntax or
+      # JSON break would otherwise ship silently. This does NOT run
+      # `herdr-app check` (no Herdr in CI) — that stays a laptop/manual
+      # step recorded in docs/research/herdr-wave2.md.
+      - name: Validate mods, layout, and scripts
+        shell: bash
+        run: |
+          set -eu
+          for f in herdr/app/mods/*/main.js; do
+            cp "$f" /tmp/mod-check.mjs
+            node --check /tmp/mod-check.mjs
+            echo "node --check ok: $f"
+          done
+          python3 - <<'PYEOF'
+          import glob, json
+          for f in ["herdr/app/layouts/locus.json"] + sorted(
+              glob.glob("herdr/app/mods/*/mod.json")):
+              with open(f, encoding="utf-8") as fh:
+                  json.load(fh)
+              print("json ok:", f)
+          PYEOF
+          sh -n scripts/install.sh
+          sh -n scripts/measure.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=warning scripts/install.sh scripts/measure.sh
+          else
+            echo "::warning::shellcheck not available on this runner; skipped"
+          fi
+          HOME="$PWD/qa home ünïcode" sh scripts/install.sh --dry-run \
+            --prefix "$PWD/qa prefix ünïcode"
+          env -u HOME sh scripts/install.sh --help >/dev/null
+          echo "assets ok"
