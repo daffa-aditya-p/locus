@@ -1,6 +1,6 @@
 # task done tanpa verdict PASS (ditolak)
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ locus task done t-1 --summary 'parser selesai'
 locus: refusing to mark t-1 done: it has no verification verdict (QA-AG-11). Verify the claim against evidence first:

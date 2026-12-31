@@ -1,6 +1,6 @@
 # message send + list
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ locus message send --from coordinator --to sweet --task t-1 --body 'Mulai dari test parser dulu.'; locus message list --as sweet
 msg-1 coordinator -> sweet [t-1]: Mulai dari test parser dulu.

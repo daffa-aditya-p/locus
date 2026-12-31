@@ -1,6 +1,6 @@
 # worktree remove + list
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ locus worktree remove --task t-2; locus worktree list
 removed: task=t-2 kind=git path=<sandbox>/home/.locus/worktrees/t-2

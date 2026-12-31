@@ -1,6 +1,6 @@
 # locus worktree --help
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ locus worktree --help
 usage:
@@ -27,6 +27,12 @@ listed; dirty worktree/source is refused; success is a --no-ff merge
 commit into the source's current branch. Snapshot: changed files
 copy back only where the source is unchanged from the original;
 changed on both sides = conflict, refused before writing.
+If a create/merge/remove is interrupted (crash/kill), a journal at
+<home>/worktrees.journal.toml records the operation before its
+first destructive step; the next worktree command recovers it
+(create rolls back if no record was saved, merge/remove roll
+forward idempotently) or refuses precisely with the journal kept
+until the state is reconciled.
 remove refuses dirty/unmerged isolation unless --force discards it;
 ignored files (git), excluded-dir contents, new empty dirs and
 mode-only changes (snapshot) also block remove and are counted in

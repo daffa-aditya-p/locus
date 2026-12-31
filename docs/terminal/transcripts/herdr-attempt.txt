@@ -1,6 +1,6 @@
 # herdr/herdr-app/hc check + shot (Xvfb tersedia?)
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ command -v herdr herdr-app hc xvfb-run; echo ---; herdr-app check; echo ---; xvfb-run -a herdr-app shot
 /usr/bin/xvfb-run

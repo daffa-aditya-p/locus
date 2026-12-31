@@ -1,6 +1,6 @@
 # locus verify --help
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ locus verify --help
 usage: locus verify <task-id> --claim S [--cwd DIR] [--agent ID]
@@ -46,7 +46,12 @@ is required: a claim alone is rejected.
   --expect-output X  substring that must appear in the re-run's real
                      stdout+stderr (catches fabricated test reports)
   --timeout SECS     kill the re-run after SECS (default 120,
-                     max 3600; whole process group on Unix)
+                     max 3600; whole process group on Unix).
+                     Background children left in the group after
+                     the command exits are terminated too; if
+                     locus itself is killed, the group is killed
+                     with it (unix; a child that setsids away
+                     escapes, as with any process-group scheme)
 
 The re-run gets cwd as working directory, closed stdin, and a
 minimized environment (PATH/HOME/LANG/TMPDIR/CARGO_HOME/... only —

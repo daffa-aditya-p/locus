@@ -1,6 +1,6 @@
 # init di HOME segar
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ locus init
 LOCUS home: <sandbox>/home/.locus

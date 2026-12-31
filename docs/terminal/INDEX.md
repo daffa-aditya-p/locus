@@ -2,7 +2,7 @@
 
 Galeri seluruh halaman terminal Locus: semua perintah/subcommand CLI beserta
 output aslinya, layout Herdr + 8 mods, dan 8 workspace views dalam berbagai
-keadaan. Dicapture 2026-12-31 15:36 WIB dari `locus` @ `5074474` di HOME sandbox segar oleh
+keadaan. Dicapture 2026-12-31 15:37 WIB dari `locus` @ `80b300f` di HOME sandbox segar oleh
 [`scripts/capture-terminal.sh`](../../scripts/capture-terminal.sh) — jalankan
 ulang skrip itu untuk memperbarui galeri ini.
 

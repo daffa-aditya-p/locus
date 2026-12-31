@@ -1,6 +1,6 @@
 # inbox add (approval + decision) lalu list
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ locus inbox add 'Setujui push branch docs' --kind approval --agent sweet --summary 'Menunggu persetujuan user'; locus inbox add 'Pilih engine default' --kind decision; locus inbox list
 i-1  pending  Setujui push branch docs

@@ -1,6 +1,6 @@
 # Workspace view Issues (terisi)
 # label: MOCK STATE
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f
 
 Rekonstruksi layout herdr/app/layouts/locus.json (topbar 44px, agents 240px,
 center stack, inspector 280px, statusbar 28px) dengan label dari

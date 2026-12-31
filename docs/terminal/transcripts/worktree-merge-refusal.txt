@@ -1,11 +1,11 @@
 # worktree merge tanpa --approve (ditolak)
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ locus worktree merge --task t-2
 merge plan: task=t-2 kind=git
-  from: <sandbox>/home/.locus/worktrees/t-2 branch locus/t-2 (0 commit(s) ahead of base dbf7854545d7)
-  into: <sandbox>/proj branch master at dbf7854545d7
+  from: <sandbox>/home/.locus/worktrees/t-2 branch locus/t-2 (0 commit(s) ahead of base 7f72d3435129)
+  into: <sandbox>/proj branch master at 7f72d3435129
   dirty: worktree=0 source=0
   ignored in worktree: 0 (not carried by merge; remove will refuse without --force while they exist)
   result: branch already merged into source HEAD; nothing to do

@@ -1,6 +1,6 @@
 # Mod locus-kanban
 # label: MOCK STATE
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f
 
 Crop panel locus-kanban dari rekonstruksi layout (lihat view-kanban.txt).
 Source mod: herdr/app/mods/locus-kanban/main.js + mod.json.

@@ -1,6 +1,6 @@
 # Mod locus-inbox
 # label: MOCK STATE
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f
 
 Crop panel locus-inbox dari rekonstruksi layout (lihat view-inbox.txt).
 Source mod: herdr/app/mods/locus-inbox/main.js + mod.json.

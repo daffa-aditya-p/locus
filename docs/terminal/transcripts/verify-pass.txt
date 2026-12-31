@@ -1,6 +1,6 @@
 # verify PASS (bukti file + test-cmd dijalankan ulang)
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ locus verify t-1 --claim 'parser selesai' --files parser.txt --test-cmd 'grep -q v2 parser.txt' --approve
 verify t-1: claim "parser selesai"

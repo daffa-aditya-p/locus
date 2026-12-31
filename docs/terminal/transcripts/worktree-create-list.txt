@@ -1,10 +1,10 @@
 # worktree create + list + status
 # label: REAL
-# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+# dicapture: 2026-12-31 15:37 WIB dari locus @ 80b300f, HOME sandbox segar
 
 $ locus worktree create --task t-2 --cwd "$HOME/../proj"; locus worktree list; locus worktree status --task t-2
-worktree created: task=t-2 kind=git path=<sandbox>/home/.locus/worktrees/t-2 branch=locus/t-2 base=dbf7854545d7 source=<sandbox>/proj
-t-2 git path=<sandbox>/home/.locus/worktrees/t-2 branch=locus/t-2 dirty=0 ahead=0 ignored=0 base=dbf7854545d7 source=<sandbox>/proj
-t-2 git path=<sandbox>/home/.locus/worktrees/t-2 branch=locus/t-2 dirty=0 ahead=0 ignored=0 base=dbf7854545d7 source=<sandbox>/proj
-  created_at: 2026-12-31T08:36:46+00:00
+worktree created: task=t-2 kind=git path=<sandbox>/home/.locus/worktrees/t-2 branch=locus/t-2 base=7f72d3435129 source=<sandbox>/proj
+t-2 git path=<sandbox>/home/.locus/worktrees/t-2 branch=locus/t-2 dirty=0 ahead=0 ignored=0 base=7f72d3435129 source=<sandbox>/proj
+t-2 git path=<sandbox>/home/.locus/worktrees/t-2 branch=locus/t-2 dirty=0 ahead=0 ignored=0 base=7f72d3435129 source=<sandbox>/proj
+  created_at: 2026-12-31T08:37:16+00:00
 [exit 0]
