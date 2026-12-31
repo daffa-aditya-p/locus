@@ -39,7 +39,7 @@ pub use process::{
     RunOptions, DEFAULT_PATHEXT, MAX_RUN_TIMEOUT,
 };
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
