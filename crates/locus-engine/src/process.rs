@@ -3,12 +3,30 @@
 //! the child. Zero dormant processes: every path through
 //! [`run_command_spec`] `wait()`s the child.
 //!
-//! No external crates: `setsid`/`kill` are declared directly against libc
-//! (linked by default on unix targets) instead of depending on `libc`.
+//! Parent-death cleanup (QA-REL-02/AG-09): if locus itself dies
+//! (SIGTERM/SIGKILL/crash) while a worker is active, the worker must not
+//! be orphaned. On unix the spawned child gets two guards in `pre_exec`:
+//! 1. Linux only: `prctl(PR_SET_PDEATHSIG, SIGKILL)` so the kernel kills
+//!    the direct child when the spawning thread dies, plus a `getppid`
+//!    re-check closing the race where the parent died before `prctl`.
+//! 2. All unix (incl. macOS, which has no PDEATHSIG): a tiny watchdog
+//!    process forked into the child's session/group. It polls every
+//!    100 ms; if locus or the group leader dies, it SIGKILLs the whole
+//!    group (engine + grandchildren) and exits. It closes inherited fds
+//!    so it never holds the output pipes open. The watchdog lives only
+//!    as long as the worker — it is not a dormant process.
+//! Windows has neither mechanism here: parent death can orphan the
+//! child there (best-effort, documented; a Job Object would be needed).
+//! Note PDEATHSIG fires on death of the *spawning thread*, so spawn
+//! from a long-lived thread.
+//!
+//! No external crates: libc functions are declared directly (linked by
+//! default on unix targets) instead of depending on the `libc` crate.
 
 use std::io::{self, Read};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,9 +37,53 @@ mod sys {
     extern "C" {
         pub fn setsid() -> i32;
         pub fn kill(pid: i32, sig: i32) -> i32;
+        pub fn getpid() -> i32;
+        pub fn getppid() -> i32;
+        pub fn fork() -> i32;
+        pub fn close(fd: i32) -> i32;
+        pub fn _exit(status: i32) -> !;
+        pub fn signal(sig: i32, handler: usize) -> usize;
+        pub fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> i32;
+        pub fn sysconf(name: i32) -> i64;
+        #[cfg(target_os = "linux")]
+        pub fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn __errno_location() -> *mut i32;
+        #[cfg(target_os = "macos")]
+        pub fn __error() -> *mut i32;
+    }
+    #[repr(C)]
+    pub struct Timespec {
+        pub tv_sec: i64,
+        pub tv_nsec: i64,
     }
     pub const SIGTERM: i32 = 15;
     pub const SIGKILL: i32 = 9;
+    pub const ESRCH: i32 = 3;
+    #[cfg(target_os = "linux")]
+    pub const PR_SET_PDEATHSIG: i32 = 1;
+    // _SC_OPEN_MAX: 4 on Linux/glibc, 5 on macOS/BSD.
+    #[cfg(target_os = "linux")]
+    pub const SC_OPEN_MAX: i32 = 4;
+    #[cfg(not(target_os = "linux"))]
+    pub const SC_OPEN_MAX: i32 = 5;
+
+    pub fn errno() -> i32 {
+        #[cfg(target_os = "linux")]
+        // SAFETY: thread-local errno pointer from libc.
+        unsafe {
+            *__errno_location()
+        }
+        #[cfg(target_os = "macos")]
+        // SAFETY: thread-local errno pointer from libc.
+        unsafe {
+            *__error()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            ESRCH // other unix: treat any kill failure as "gone"
+        }
+    }
 }
 
 /// Captured result of a finished (or timed-out-and-killed) process.
@@ -35,6 +97,10 @@ pub struct ProcessOutput {
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub timed_out: bool,
+    /// True if a [`CancelToken`] cancelled the run (group terminated
+    /// the same way as on timeout). `pid == 0` means the token was
+    /// already cancelled before spawn and nothing was started.
+    pub cancelled: bool,
     /// True if a pipe stayed open past the post-exit grace period (e.g. a
     /// grandchild inherited stdout); captured bytes may be incomplete.
     pub output_incomplete: bool,
@@ -48,7 +114,7 @@ impl ProcessOutput {
         String::from_utf8_lossy(&self.stderr).into_owned()
     }
     pub fn success(&self) -> bool {
-        !self.timed_out && self.status_code == Some(0)
+        !self.timed_out && !self.cancelled && self.status_code == Some(0)
     }
 }
 
@@ -69,11 +135,36 @@ impl Default for RunOptions {
     }
 }
 
+/// Cooperative cancellation for [`run_command_spec_with_cancel`]:
+/// clone it, hand one clone to another thread, call [`CancelToken::cancel`]
+/// there; the run terminates the whole process group (SIGTERM, grace,
+/// SIGKILL) exactly like a timeout and returns `cancelled: true`.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
 /// Spawn a spec directly (no wrapping shell, so a native TUI keeps its
 /// terminal when the caller inherits stdio itself). This helper pipes
 /// stdout/stderr and nulls stdin — it is for headless/probe runs, NOT for
 /// interactive sessions. On unix the child calls `setsid`, becoming a
-/// session/group leader so the whole tree can be killed by group.
+/// session/group leader so the whole tree can be killed by group, and
+/// parent-death cleanup is armed (see module docs): if locus dies, the
+/// group is killed; if the leader exits, leftover group members are
+/// killed by the watchdog (zero-dormant policy — a helper that must
+/// outlive the engine has to `setsid` itself away).
 pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
     // Config-supplied env must not silently become a malformed
     // environment ("BAD=KEY=v") or fail deep inside spawn.
@@ -103,13 +194,72 @@ pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and touches no Rust state.
+        // SAFETY: getpid is a plain libc call.
+        let parent_pid = unsafe { sys::getpid() };
+        // SAFETY: everything in the closure is async-signal-safe libc
+        // calls on captured integers; no allocation, no Rust state.
+        // Runs in the forked child before exec.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if sys::setsid() == -1 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
+                    return Err(io::Error::last_os_error());
+                }
+                let engine_pid = sys::getpid();
+                #[cfg(target_os = "linux")]
+                {
+                    // Die with the spawning thread (SIGTERM/SIGKILL/
+                    // crash of locus all count). Fail the spawn if the
+                    // guarantee cannot be armed.
+                    if sys::prctl(sys::PR_SET_PDEATHSIG, sys::SIGKILL as u64, 0, 0, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // Classic race: parent died between fork and prctl,
+                    // so PDEATHSIG will never fire — we are already an
+                    // orphan; exit instead of running unsupervised.
+                    if sys::getppid() != parent_pid {
+                        sys::_exit(127);
+                    }
+                }
+                // Watchdog: covers grandchildren (PDEATHSIG only reaches
+                // the direct child and is cleared by fork) and unix
+                // without PDEATHSIG (macOS). Forked into the new
+                // session/group, so group kills reach it too.
+                match sys::fork() {
+                    -1 => Err(io::Error::last_os_error()),
+                    0 => {
+                        // Watchdog. Restore default SIGTERM (locus may
+                        // ignore it; the group TERM must reach us).
+                        sys::signal(sys::SIGTERM, 0); // SIG_DFL
+                        // Close inherited fds (output pipes, DB, ...) so
+                        // readers see EOF when the engine exits.
+                        let mut max_fd = sys::sysconf(sys::SC_OPEN_MAX);
+                        if !(3..=1_048_576).contains(&max_fd) {
+                            max_fd = 8192;
+                        }
+                        let mut fd = 3;
+                        while fd < max_fd as i32 {
+                            sys::close(fd);
+                            fd += 1;
+                        }
+                        let tick = sys::Timespec {
+                            tv_sec: 0,
+                            tv_nsec: 100_000_000,
+                        };
+                        loop {
+                            let leader_gone = sys::getppid() != engine_pid;
+                            let locus_gone = sys::kill(parent_pid, 0) == -1
+                                && sys::errno() == sys::ESRCH;
+                            if leader_gone || locus_gone {
+                                // Whole group: engine + grandchildren
+                                // (+ ourselves). A grandchild that
+                                // setsid'd away is out of reach.
+                                sys::kill(-engine_pid, sys::SIGKILL);
+                                sys::_exit(0);
+                            }
+                            sys::nanosleep(&tick, std::ptr::null_mut());
+                        }
+                    }
+                    _ => Ok(()), // engine: proceed to exec
                 }
             });
         }
@@ -121,6 +271,9 @@ pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
 /// group existed. The leader may already be reaped; leftover members
 /// keep the group alive under the same id.
 fn signal_group(pid: u32, hard: bool) -> bool {
+    if pid == 0 {
+        return false; // kill(0, ..) would target our own group
+    }
     #[cfg(unix)]
     {
         let sig = if hard { sys::SIGKILL } else { sys::SIGTERM };
@@ -136,6 +289,9 @@ fn signal_group(pid: u32, hard: bool) -> bool {
 }
 
 fn group_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(unix)]
     {
         // SAFETY: signal 0 performs existence/permission check only.
@@ -160,6 +316,9 @@ pub fn kill_process_group(child: &mut Child, hard: bool) {
 /// `/proc` cross-check on Linux; elsewhere always `false` = unknown→gone
 /// is NOT claimed, see note). Used by tests to prove reaping.
 pub fn process_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false; // kill(0, 0) checks our own group, not a process
+    }
     #[cfg(unix)]
     {
         // SAFETY: signal 0 performs existence/permission check only.
@@ -212,6 +371,39 @@ fn spawn_reader<R: Read + Send + 'static>(
 /// reaped on every path — no zombies, no dormant group members that obey
 /// SIGKILL.
 pub fn run_command_spec(spec: &CommandSpec, opts: &RunOptions) -> io::Result<ProcessOutput> {
+    run_inner(spec, opts, None)
+}
+
+/// Like [`run_command_spec`], but another thread can cancel the run via
+/// `token` (checked every poll tick, ~5 ms): the group gets SIGTERM,
+/// a short grace, then SIGKILL, and the output has `cancelled: true`.
+/// A token cancelled before spawn starts nothing (`pid == 0`).
+pub fn run_command_spec_with_cancel(
+    spec: &CommandSpec,
+    opts: &RunOptions,
+    token: &CancelToken,
+) -> io::Result<ProcessOutput> {
+    run_inner(spec, opts, Some(token))
+}
+
+fn run_inner(
+    spec: &CommandSpec,
+    opts: &RunOptions,
+    cancel: Option<&CancelToken>,
+) -> io::Result<ProcessOutput> {
+    if cancel.is_some_and(|t| t.is_cancelled()) {
+        return Ok(ProcessOutput {
+            pid: 0,
+            status_code: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            timed_out: false,
+            cancelled: true,
+            output_incomplete: false,
+        });
+    }
     let mut child = spawn_command_spec(spec)?;
     let pid = child.id();
     let (tx, rx) = mpsc::channel::<(bool, Vec<u8>, bool)>();
@@ -228,12 +420,16 @@ pub fn run_command_spec(spec: &CommandSpec, opts: &RunOptions) -> io::Result<Pro
 
     let deadline = Instant::now() + opts.timeout;
     let mut timed_out = false;
+    let mut cancelled = false;
     let status = 'outer: loop {
         match child.try_wait()? {
             Some(s) => break s,
             None => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
+                if cancel.is_some_and(|t| t.is_cancelled()) {
+                    cancelled = true;
+                }
+                if cancelled || Instant::now() >= deadline {
+                    timed_out = !cancelled;
                     kill_process_group(&mut child, false);
                     let grace_end = Instant::now() + Duration::from_millis(300);
                     loop {
@@ -256,7 +452,7 @@ pub fn run_command_spec(spec: &CommandSpec, opts: &RunOptions) -> io::Result<Pro
     // is a no-op then) — explicit for the zero-dormant guarantee.
     let _ = child.wait();
 
-    if timed_out {
+    if timed_out || cancelled {
         // The leader may have died on SIGTERM during the grace period
         // while a grandchild ignored it; SIGKILL the leftover group
         // unconditionally so a timeout never leaves orphans.
@@ -322,6 +518,7 @@ pub fn run_command_spec(spec: &CommandSpec, opts: &RunOptions) -> io::Result<Pro
         stdout_truncated: got.stdout_truncated,
         stderr_truncated: got.stderr_truncated,
         timed_out,
+        cancelled,
         output_incomplete: got.received < readers,
     })
 }

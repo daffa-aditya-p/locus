@@ -66,6 +66,7 @@ fn summarize_codex_output_reads_process_stdout() {
         stdout_truncated: false,
         stderr_truncated: false,
         timed_out: true,
+        cancelled: false,
         output_incomplete: false,
     };
     let s = summarize_codex_output(&output);

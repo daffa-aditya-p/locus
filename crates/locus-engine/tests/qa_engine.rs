@@ -453,6 +453,7 @@ mod parser_qa {
             stdout_truncated: false,
             stderr_truncated: false,
             timed_out,
+            cancelled: false,
             output_incomplete: false,
         }
     }
