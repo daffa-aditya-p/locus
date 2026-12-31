@@ -178,3 +178,21 @@ fn mcp_render_allowlist_dan_disabled() {
     assert!(!out.contains("github"), "disabled server ter-render: {out}");
     assert!(out.contains("/tmp/ws"), "{{workspace}} tidak diganti: {out}");
 }
+
+#[test]
+fn approval_request_traversal_ditolak() {
+    let h = TempHome::new("trav");
+    ok(&h.0, &["init"]);
+    let dir = h.0.join(".approval-requests");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("req-1.txt"),
+        "id=req-../../config.toml\nkind=push\nagent=sweet\ncwd=/tmp\ncommand=git push\n",
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(h.0.join("config.toml")).unwrap();
+    let list = ok(&h.0, &["approval", "list"]);
+    assert!(list.contains("no pending"), "{list}");
+    assert_ne!(code(&h.0, &["approval", "grant", "req-../../config.toml", "--yes"]), 0);
+    assert_eq!(std::fs::read_to_string(h.0.join("config.toml")).unwrap(), before);
+}

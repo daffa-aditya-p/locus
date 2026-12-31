@@ -46,41 +46,52 @@ case "$prog" in
   git)
     sub=""; prev=""
     for a in "$@"; do
-      case "$prev" in -C|-c) prev=""; continue;; esac
-      case "$a" in -C|-c) prev="$a";; -*) ;; *) sub="$a"; break;; esac
+      case "$prev" in -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--exec-path) prev=""; continue;; esac
+      case "$a" in -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--exec-path) prev="$a";; -*) ;; *) sub="$a"; break;; esac
     done
     case "$sub" in
       push) kind=push;;
       merge) kind=merge;;
       reset) for a in "$@"; do [ "$a" = "--hard" ] && kind=destructive_fs; done;;
       clean) for a in "$@"; do case "$a" in -*f*) kind=destructive_fs;; esac; done;;
-      branch) for a in "$@"; do [ "$a" = "-D" ] && kind=destructive_fs; done;;
+      branch) for a in "$@"; do case "$a" in -D|--delete) kind=destructive_fs;; esac; done;;
+      checkout|restore) for a in "$@"; do case "$a" in .|--) kind=destructive_fs;; esac; done;;
+      stash) for a in "$@"; do [ "$a" = "clear" ] && kind=destructive_fs; done;;
     esac;;
   gh)
-    case "$1 $2" in
-      "pr create") kind=create_pr;;
-      "pr merge") kind=merge;;
-      "repo delete"|"release delete") kind=destructive_fs;;
+    sub=""; prev=""
+    for a in "$@"; do
+      case "$prev" in --repo|-R|--hostname) prev=""; continue;; esac
+      case "$a" in --repo|-R|--hostname) prev="$a";; -*) ;; *) sub="$sub $a";; esac
+    done
+    case "$sub" in
+      " pr create"*) kind=create_pr;;
+      " pr merge"*) kind=merge;;
+      " repo delete"*|" release delete"*) kind=destructive_fs;;
+      " api"*)
+        for a in "$@"; do case "$a" in -X|--method) kind=sensitive_transmission;; -XPOST|-XPUT|-XPATCH|-XDELETE|--method=POST|--method=PUT|--method=PATCH|--method=DELETE|-f|-F|--field*|--raw-field*) kind=sensitive_transmission;; esac; done;;
     esac;;
   sudo|doas|pkexec) kind=privileged_command;;
   rm)
     for a in "$@"; do case "$a" in -*r*|-*R*|--recursive) kind=destructive_fs;; esac; done;;
   chmod|chown|chgrp) kind=permission_change;;
   curl)
-    for a in "$@"; do case "$a" in -d|--data|--data-*|-F|--form|-T|--upload-file|--json) kind=sensitive_transmission;; esac; done;;
+    for a in "$@"; do case "$a" in -d*|--data|--data=*|--data-*|-F*|--form|--form=*|-T*|--upload-file|--upload-file=*|--json|--json=*) kind=sensitive_transmission;; esac; done;;
   wget)
-    for a in "$@"; do case "$a" in --post-data|--post-file|--body-data|--body-file) kind=sensitive_transmission;; esac; done;;
+    for a in "$@"; do case "$a" in --post-data|--post-data=*|--post-file|--post-file=*|--body-data|--body-data=*|--body-file|--body-file=*) kind=sensitive_transmission;; esac; done;;
   ssh|sftp) kind=sensitive_transmission;;
   scp|rsync)
     for a in "$@"; do case "$a" in *:*) kind=sensitive_transmission;; esac; done;;
   npm|pnpm|yarn|pip|pip3|gem|brew|cargo)
-    case "$1" in install|add|i) kind=skill_install;; esac;;
+    for a in "$@"; do
+      case "$a" in -*) ;; install|add|i) kind=skill_install; break;; *) break;; esac
+    done;;
 esac
 # Cari binary asli: PATH tanpa direktori shim.
 real=""
 oldifs=$IFS; IFS=:
 for d in $PATH; do
-  [ "$d" = "$LOCUS_SHIM_DIR" ] && continue
+  [ "$d" = "__SHIM_DIR__" ] && continue
   if [ -x "$d/$prog" ]; then real="$d/$prog"; break; fi
 done
 IFS=$oldifs
@@ -88,28 +99,34 @@ if [ -z "$kind" ]; then
   [ -n "$real" ] || { echo "locus shim: $prog not found in PATH" >&2; exit 127; }
   exec "$real" "$@"
 fi
-case ",$LOCUS_DENIED_KINDS," in
+case ",__DENIED_KINDS__," in
   *",$kind,"*)
-    echo "locus approval: $kind is DENIED by policy for agent $LOCUS_AGENT_ID; not executed: $prog $*" >&2
+    echo "locus approval: $kind is DENIED by policy for agent __AGENT_ID__; not executed: $prog $*" >&2
     exit 126;;
 esac
-hash=$(printf '%s|%s|%s|%s' "$kind" "$prog" "$*" "$(pwd)" | cksum | cut -d' ' -f1)
-grant="$LOCUS_APPROVAL_HOME/.approval-grants/$hash"
-if [ -f "$grant" ]; then
+hash=$({ printf '%s\0%s\0%s\0%s\0' "$kind" "__AGENT_ID__" "$prog" "$(pwd)"; for a in "$@"; do printf '%s\0' "$a"; done; } | cksum | cut -d' ' -f1)
+grant="__APPROVAL_HOME__/.approval-grants/$hash"
+if [ -f "$grant" ] && [ -n "$(find "$grant" -mmin +60 2>/dev/null)" ]; then
   rm -f "$grant"
+  echo "locus approval: grant for $kind expired (>60m); request again" >&2
+fi
+if [ -f "$grant" ] && mv "$grant" "$grant.consumed.$$" 2>/dev/null; then
+  rm -f "$grant.consumed.$$"
   echo "locus approval: consuming one-time grant for $kind: $prog $*" >&2
   [ -n "$real" ] || { echo "locus shim: $prog not found in PATH" >&2; exit 127; }
   exec "$real" "$@"
 fi
-mkdir -p "$LOCUS_APPROVAL_HOME/.approval-requests"
-req="$LOCUS_APPROVAL_HOME/.approval-requests/req-$hash.txt"
+mkdir -p "__APPROVAL_HOME__/.approval-requests" || { echo "locus approval: cannot write request dir; NOT executed: $prog $*" >&2; exit 126; }
+req="__APPROVAL_HOME__/.approval-requests/req-$hash.txt"
+quoted="$prog"
+for a in "$@"; do quoted="$quoted '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"; done
 {
   echo "id=req-$hash"
   echo "kind=$kind"
-  echo "agent=$LOCUS_AGENT_ID"
+  echo "agent=__AGENT_ID__"
   echo "cwd=$(pwd)"
-  echo "command=$prog $*"
-} > "$req"
+  echo "command=$quoted"
+} > "$req" || { echo "locus approval: request write failed; NOT executed: $prog $*" >&2; exit 126; }
 echo "locus approval: $kind requires user approval; NOT executed: $prog $*" >&2
 echo "request req-$hash written; ask the user to run: locus approval grant req-$hash --yes" >&2
 echo "then retry the exact same command (grant is one-time and bound to it)." >&2
@@ -162,9 +179,15 @@ pub fn install_shims(
             .join(format!("shims-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir)
             .map_err(|e| io_err(&format!("create {}", dir.display()), e))?;
+        let quote = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`");
+        let script = SHIM_SCRIPT
+            .replace("__SHIM_DIR__", &quote(&dir.display().to_string()))
+            .replace("__APPROVAL_HOME__", &quote(&home.display().to_string()))
+            .replace("__AGENT_ID__", &quote(agent_id))
+            .replace("__DENIED_KINDS__", &denied.join(","));
         for name in SHIMMED {
             let path = dir.join(name);
-            std::fs::write(&path, SHIM_SCRIPT)
+            std::fs::write(&path, &script)
                 .map_err(|e| io_err(&format!("write shim {}", path.display()), e))?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .map_err(|e| io_err(&format!("chmod shim {}", path.display()), e))?;
@@ -183,15 +206,7 @@ pub fn install_shims(
         };
         spec.env.retain(|(k, _)| k != "PATH");
         spec.env.push(("PATH".into(), new_path));
-        spec.env
-            .push(("LOCUS_SHIM_DIR".into(), dir.display().to_string()));
-        spec.env.push((
-            "LOCUS_APPROVAL_HOME".into(),
-            home.display().to_string(),
-        ));
         spec.env.push(("LOCUS_AGENT_ID".into(), agent_id.to_string()));
-        spec.env
-            .push(("LOCUS_DENIED_KINDS".into(), denied.join(",")));
         Ok(Some(ShimGuard { dir }))
     }
 }
@@ -226,6 +241,20 @@ fn load_requests(home: &Path) -> CliResult<Vec<Request>> {
                 .unwrap_or("")
                 .to_string()
         };
+        // id dari isi file tidak dipercaya: harus req-<digit> dan
+        // sama dengan nama file, kalau tidak grant/deny bisa
+        // diarahkan keluar direktori via path traversal.
+        let file_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let valid_id = file_id
+            .strip_prefix("req-")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if !valid_id || get("id") != file_id {
+            continue;
+        }
         let req = Request {
             id: get("id"),
             kind: get("kind"),
@@ -238,6 +267,15 @@ fn load_requests(home: &Path) -> CliResult<Vec<Request>> {
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
+    for w in out.windows(2) {
+        if w[0].id == w[1].id {
+            return Err(CliError::runtime(format!(
+                "duplicate approval request id {}; resolve manually in {}",
+                w[0].id,
+                dir.display()
+            )));
+        }
+    }
     Ok(out)
 }
 
@@ -310,14 +348,17 @@ pub fn cmd_approval(home: &Path, rest: &[String]) -> CliResult<()> {
             }
             // Policy deny tidak bisa di-override grant.
             let (cfg, _) = load_config(home)?;
-            if let (Some(kind), Some(agent)) = (ActionKind::parse(&req.kind), cfg.agent(&req.agent))
-            {
-                if ApprovalPolicy::from_config(&cfg).decide(kind, agent) == Decision::Deny {
-                    return Err(CliError::runtime(format!(
-                        "{} is denied by policy for {}; grant refused",
-                        req.kind, req.agent
-                    )));
-                }
+            let kind = ActionKind::parse(&req.kind).ok_or_else(|| {
+                CliError::runtime(format!("request {id} has unknown kind {:?}; grant refused", req.kind))
+            })?;
+            let agent = cfg.agent(&req.agent).ok_or_else(|| {
+                CliError::runtime(format!("request {id} has unknown agent {:?}; grant refused", req.agent))
+            })?;
+            if ApprovalPolicy::from_config(&cfg).decide(kind, agent) == Decision::Deny {
+                return Err(CliError::runtime(format!(
+                    "{} is denied by policy for {}; grant refused",
+                    req.kind, req.agent
+                )));
             }
             let hash = id.strip_prefix("req-").unwrap_or(id);
             ensure_home(&grants_dir(home))?;
