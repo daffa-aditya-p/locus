@@ -27,7 +27,8 @@ use locus_core::{
     normalize_title, Decision, LifecycleState, Priority, Task, TomlValue,
 };
 use locus_engine::{
-    adapter_for, run_command_spec, run_program, AttemptOutcome, Checkpoint as EngineCheckpoint,
+    adapter_for, run_command_spec, run_command_spec_interactive, run_program, AttemptOutcome,
+    Checkpoint as EngineCheckpoint,
     EngineKind, FallbackChain, FallbackOutcome, HeadlessOpts, LaunchParams, RunOptions,
     SandboxPreference,
 };
@@ -3821,12 +3822,11 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 println!("note [{}]: {note}", kind.as_str());
             }
             println!("command: {} {}", spec.program, spec.args.join(" "));
-            let mut cmd = std::process::Command::new(&spec.program);
-            cmd.args(&spec.args).envs(spec.env.iter().cloned());
-            if let Some(cwd) = &spec.cwd {
-                cmd.current_dir(cwd);
-            }
-            match cmd.status() {
+            // QA-REV-01: interactive spawn goes through the engine
+            // process mechanism (setsid + PDEATHSIG + watchdog,
+            // inherited stdio) — a bare Command::status() orphaned
+            // the engine when locus was kill -9'd.
+            match run_command_spec_interactive(&spec) {
                 Ok(status) => {
                     println!("[{} exited: {status}]", kind.as_str());
                     return if status.success() {

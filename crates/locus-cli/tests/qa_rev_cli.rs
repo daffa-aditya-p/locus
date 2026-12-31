@@ -201,3 +201,71 @@ fn rev05_wrong_type_tasks_inbox_is_corrupt_and_not_overwritten() {
     assert_ne!(out.status.code(), Some(0), "status=42 diterima: {}", combined(&out));
     assert!(combined(&out).contains("corrupt"), "{}", combined(&out));
 }
+
+/// QA-REV-01: launch interaktif normal tetap jalan dengan stdio inherit
+/// (output engine terlihat), dan kill -9 locus interaktif membunuh
+/// engine (dulu: orphan PPID=1, slot cap bebas).
+#[cfg(unix)]
+#[test]
+fn rev01_interactive_engine_dies_with_locus() {
+    let h = TempHome::new("rev01");
+    init(&h.0);
+    let (bin_dir, record) = fake_engine(&h.0);
+
+    // Interaktif normal: selesai, output inherit terlihat.
+    let out = launch_cmd(
+        &h.0,
+        &bin_dir,
+        &record,
+        "0",
+        &["launch", "--agent", "sweet", "--approve"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "interaktif normal gagal: {}", combined(&out));
+    assert!(combined(&out).contains("fake-engine-done"), "{}", combined(&out));
+    assert_eq!(record_lines(&record).len(), 1);
+
+    // Interaktif tidur lama; kill -9 locus di tengah.
+    let mut locus_child = launch_cmd(
+        &h.0,
+        &bin_dir,
+        &record,
+        "60",
+        &["launch", "--agent", "sweet", "--approve"],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let engine_pid: u32 = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let lines = record_lines(&record);
+            if lines.len() >= 2 {
+                break lines[1].split('|').next().unwrap().parse().unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline, "engine interaktif tidak start");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let alive = |pid: u32| std::path::Path::new(&format!("/proc/{pid}")).exists();
+    assert!(alive(engine_pid), "engine harus hidup sebelum kill");
+    let killed = Command::new("kill")
+        .args(["-9", &locus_child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let _ = locus_child.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while alive(engine_pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "engine interaktif {engine_pid} orphan setelah locus kill -9"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Slot worker bebas lagi (flock dilepas kernel).
+    let status = ok(&h.0, &["status"]);
+    assert!(status.contains("workers: 0/2"), "status setelah kill: {status}");
+}

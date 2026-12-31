@@ -25,7 +25,7 @@
 //! default on unix targets) instead of depending on the `libc` crate.
 
 use std::io::{self, Read};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -173,6 +173,27 @@ impl CancelToken {
 /// killed by the watchdog (zero-dormant policy — a helper that must
 /// outlive the engine has to `setsid` itself away).
 pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
+    spawn_inner(spec, false)
+}
+
+/// Like [`spawn_command_spec`] but stdin/stdout/stderr are inherited
+/// (the terminal), for interactive engine sessions (QA-REV-01). The
+/// parent-death guards are identical: own session/group via `setsid`,
+/// Linux `PR_SET_PDEATHSIG`, and the watchdog that SIGKILLs the whole
+/// group if locus dies — an interactive engine can no longer outlive
+/// a `kill -9`'d locus as an orphan holding no worker slot.
+///
+/// Trade-off of `setsid`: the child keeps the inherited stdio *fds*
+/// (a TUI reads/writes the terminal through them) but has no
+/// controlling terminal, so terminal-generated signals (Ctrl-C,
+/// resize, Ctrl-Z) are delivered to locus's foreground group, not the
+/// engine's. [`run_command_spec_interactive`] forwards those signals
+/// to the engine group while it waits.
+pub fn spawn_command_spec_inherited(spec: &CommandSpec) -> io::Result<Child> {
+    spawn_inner(spec, true)
+}
+
+fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool) -> io::Result<Child> {
     // Config-supplied env must not silently become a malformed
     // environment ("BAD=KEY=v") or fail deep inside spawn.
     for (key, value) in &spec.env {
@@ -190,11 +211,16 @@ pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
         ));
     }
     let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args)
-        .envs(spec.env.iter().cloned())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(&spec.args).envs(spec.env.iter().cloned());
+    if inherit_stdio {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+    } else {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
     if let Some(cwd) = &spec.cwd {
         cmd.current_dir(cwd);
     }
@@ -532,6 +558,122 @@ fn run_inner(
         cancelled,
         output_incomplete: got.received < readers,
     })
+}
+
+/// Spawn interactive (inherited stdio, same parent-death guards as
+/// headless — QA-REV-01) and wait for exit. Leftover group members
+/// after a normal exit are terminated/killed (zero-dormant policy,
+/// same as [`run_command_spec`]); the watchdog does the same if the
+/// leader dies first. Terminal signals locus receives while waiting
+/// (SIGINT/SIGQUIT/SIGTERM/SIGWINCH/SIGTSTP/SIGCONT) are forwarded to
+/// the engine group, since `setsid` moved the engine out of the
+/// terminal's foreground group; a second SIGTERM hard-kills the group.
+/// Spawn from a long-lived thread (PDEATHSIG is per-thread).
+pub fn run_command_spec_interactive(spec: &CommandSpec) -> io::Result<ExitStatus> {
+    let mut child = spawn_command_spec_inherited(spec)?;
+    let pid = child.id();
+    #[cfg(unix)]
+    let _forwarding = signal_forward::install(pid);
+    let status = child.wait();
+    #[cfg(unix)]
+    drop(_forwarding);
+    let status = status?;
+    if group_exists(pid) {
+        signal_group(pid, false);
+        thread::sleep(Duration::from_millis(300));
+        if group_exists(pid) {
+            signal_group(pid, true);
+        }
+    }
+    Ok(status)
+}
+
+/// Forward terminal signals to the interactive child's group.
+/// One interactive run per process at a time gets forwarding (the
+/// handler needs the pgid in a static); a concurrent second run
+/// simply doesn't forward — its parent-death guards still apply.
+#[cfg(unix)]
+mod signal_forward {
+    use super::sys;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    static PGID: AtomicI32 = AtomicI32::new(0);
+    static TERM_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    const SIGINT: i32 = 2;
+    const SIGQUIT: i32 = 3;
+    #[cfg(target_os = "macos")]
+    const SIGTSTP: i32 = 18;
+    #[cfg(not(target_os = "macos"))]
+    const SIGTSTP: i32 = 20;
+    const SIGCONT: i32 = 19;
+    const SIGSTOP: i32 = 17;
+    const SIGWINCH: i32 = 28;
+    const SIG_IGN: usize = 1;
+
+    extern "C" fn handler(sig: i32) {
+        let pgid = PGID.load(Ordering::SeqCst);
+        if pgid <= 0 {
+            return;
+        }
+        // Async-signal-safe only: kill() on captured integers.
+        unsafe {
+            if sig == sys::SIGTERM && TERM_COUNT.fetch_add(1, Ordering::SeqCst) >= 1 {
+                sys::kill(-pgid, sys::SIGKILL);
+            } else if sig == SIGTSTP {
+                sys::kill(-pgid, SIGTSTP);
+                sys::kill(sys::getpid(), SIGSTOP);
+            } else {
+                sys::kill(-pgid, sig);
+            }
+        }
+    }
+
+    pub struct Guard {
+        installed: Vec<(i32, usize)>,
+        active: bool,
+    }
+
+    pub fn install(pid: u32) -> Guard {
+        if PGID
+            .compare_exchange(0, pid as i32, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Guard {
+                installed: Vec::new(),
+                active: false,
+            };
+        }
+        TERM_COUNT.store(0, Ordering::SeqCst);
+        let mut installed = Vec::new();
+        for sig in [SIGINT, SIGQUIT, sys::SIGTERM, SIGWINCH, SIGTSTP, SIGCONT] {
+            // SAFETY: plain libc call; handler is async-signal-safe.
+            let old = unsafe { sys::signal(sig, handler as *const () as usize) };
+            if old == SIG_IGN {
+                // Caller deliberately ignores this signal; keep it so.
+                unsafe { sys::signal(sig, SIG_IGN) };
+            } else {
+                installed.push((sig, old));
+            }
+        }
+        Guard {
+            installed,
+            active: true,
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            for (sig, old) in self.installed.drain(..) {
+                // SAFETY: restoring the disposition we replaced.
+                unsafe { sys::signal(sig, old) };
+            }
+            PGID.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Convenience: run `program args...` with the same guarantees.
