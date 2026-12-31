@@ -84,7 +84,8 @@ pid-reuse window, backup rename fallback race, no dir fsync).
 ## Round 3 (2026-12-31, base 2ba6e2e)
 
 6 parallel fixers in isolated worktrees, integrated by cherry-pick
-(13 commits incl. merge fix), suite 206→271 passed 0 failed 1 ignored,
+(13 commits incl. merge fix), suite 206→271 passed 0 failed 1 ignored
+(303 after review fixes),
 clippy 0. Closed: QA-AG-11 verifier gate (`locus verify`: claimed
 files must be git-changed, declared test command rerun by verifier
 under --approve, fake claim/files/output/test-report rejected in real
@@ -102,7 +103,22 @@ awaits CI, no target in VM; PERF-02 parallel probe (doctor hang
 109.3→96-103ms same corpus; exact-bm25 floor ~90-96ms, schema
 unchanged after detail=column etc. measured worse). BLOCKED items
 unchanged: authenticated engines, Herdr visual, gh success, laptop
-numbers. Independent review of round 3 follows integration.
+numbers. Independent review (finder != verifier) then falsified
+several claims: P1 snapshot merge wrote outside source via symlinked
+parent dir (+hardlink victim); P2 verifier WEAK downgrade in git
+repos (GIT_DIR/PATH), evidence not rechecked after test, lifecycle/
+dependency bypass, subdir path escape; forged worktrees.toml records
+drove remove/merge; probing ran engines in invoker cwd with full env
+(test pollution reproduced); memory title could close the delimiter
+block; Windows lock 30s age-break could break live locks during long
+snapshot holds; remove silently discarded ignored/mode/excluded
+work. All fixed in 13 review-fix commits with regression tests
+(303 passed, clippy 0, no pollution). Residuals honestly kept:
+verifier has no baseline (stale dirty file + trivial test passes;
+evidence consistency only, PASS no expiry, assignee unenforced
+without --agent); Windows lock rename-claim window narrowed, not
+eliminated, and Windows compile still awaits CI; snapshot merge
+TOCTOU narrowed not eliminated; FTS at exact-bm25 floor.
 
 ## Blockers / next
 

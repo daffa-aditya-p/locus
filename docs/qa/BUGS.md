@@ -75,9 +75,11 @@ FIXED; cancel token + parser error caps FIXED. Real codex unauth:
 QA-HER-01 schema999/future-ts FIXED; 02 inspector wrong agent FIXED;
 03-07 install/measure/shellcheck FIXED; 08/09 CI assets job, SHA pins,
 cache split, persist-credentials false, space/unicode smoke FIXED
-(not yet run on GitHub); 10 docs FIXED. Round3: Windows lock stale-claim race FIXED (atomic rename claim +
+(not yet run on GitHub); 10 docs FIXED. Round3: Windows lock stale-claim race NARROWED (atomic rename claim +
 ownership token, content+mtime verify, restore on mismatch; drop
-removes only own token incl. worker slots), PATHEXT FIXED (env order
+removes only own token incl. worker slots; review-fix: pid locks
+never age-broken — only proven-dead pid via CSV tasklist, inconclusive
+waits; rename window vs third entrant remains), PATHEXT FIXED (env order
 parsed, .com, spawn resolves .cmd/.bat shims; empty PATH entry not
 cwd, deliberate). Not yet compile-proven on Windows (no target in VM;
 CI is the proof). OPEN: mods hardcode ~/.locus; memory find_age still

@@ -8,8 +8,13 @@
   snapshot caps 5k files/256MiB, non-UTF8 paths refused.
 - Memory injection headless-only; interactive launch injects nothing.
 - Herdr visual/keyboard BLOCKED headless; screenshot unimplemented.
-- Windows/macOS CI-only; lock race/PATHEXT fixed round3 but Windows
-  compile unproven until CI; no PDEATHSIG equivalent.
+- Windows/macOS CI-only; lock race narrowed (rename-claim window vs
+  third entrant remains), PATHEXT fixed round3, Windows compile
+  unproven until CI; no PDEATHSIG equivalent.
+- Verifier has no task-start baseline: pre-existing dirty file +
+  trivial test passes; PASS verdicts do not expire.
+- Snapshot merge/remove TOCTOU vs active worker narrowed, not
+  eliminated; old-format snapshot manifests miss mode-only changes.
 - CLI principal=user: --approve/--yes are self-asserted flags, not
   per-agent authentication; malicious process as user can pass them.
 - Pre-redaction memory DBs may hold plaintext secrets; rotate.

@@ -2,10 +2,10 @@
 VERIFIED real / PARTIAL / MOCK-TESTED fault-injection only / BLOCKED / FAILED.
 
 Counts: baseline 116 passed, clippy 2 warnings → after QA 206 passed
-0 failed, clippy 0 → round 3: 271 passed, 0 failed, 1 ignored
-(FTS bench), clippy 0. New: qa_agentic, qa_reliability, qa_fix_cli,
+0 failed, clippy 0 → round 3: 271 passed → 303 passed after independent-review fixes,
+0 failed, 1 ignored (FTS bench), clippy 0. New: qa_agentic, qa_reliability, qa_fix_cli,
 qa_rev_cli, qa_core, qa_security, qa_engine, qa_fix_engine,
-qa_rev_engine, memory regressions. Skipped: none in cargo suite.
+qa_rev_engine, memory regressions. Skipped: 1 ignored FTS bench only.
 Blocked not run: authenticated engines, gh success, Herdr GUI,
 real Windows/macOS, laptop numbers, age passphrase.
 
@@ -17,14 +17,14 @@ real Windows/macOS, laptop numbers, age passphrase.
 | cap-2 + approval launch | MOCK-TESTED (fake engine; flock/grant real) |
 | Michie autonomous routing | PARTIAL manual assignment only |
 | worker fixture work (Sweet/Suro/Alexandra/Dipan) | BLOCKED no auth engine |
-| wrong-output detection | VERIFIED evidence gate round3 (fake claim/files/test-report rejected, real git fixtures); semantic correctness not claimed |
+| wrong-output detection | PARTIAL evidence gate round3+review-fix (claim-only/clean-tree/mode-only/symlink/submodule/fake output rejected, post-test recheck, lifecycle/deps enforced); NO baseline — stale dirty file + trivial test passes; semantic correctness not claimed |
 | interrupted cleanup | MOCK-TESTED PDEATHSIG/watchdog |
 | codex probe/auth-fail/parser | VERIFIED unauth; authenticated BLOCKED |
 | agy/opencode | MOCK-TESTED / real BLOCKED |
 | Herdr mods/layout/plugin/state/dormant | VERIFIED headless; visual BLOCKED |
 | GitHub PR/issues | PARTIAL unauth verified, success BLOCKED |
 | age encrypted backup | VERIFIED API / FAILED CLI surface |
-| Windows/macOS | PARTIAL CI only; lock race + PATHEXT fixed round3, Windows compile awaits CI |
+| Windows/macOS | PARTIAL CI only; lock race narrowed + PATHEXT round3, Windows compile awaits CI |
 | same-repo isolation | VERIFIED round3 (worktree+snapshot, parallel launch --isolate, conflict merge refusal) |
 
 Reproduce:
