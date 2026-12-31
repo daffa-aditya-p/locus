@@ -35,3 +35,13 @@ Reproduce:
   ./target/release/locus --home $H launch --agent sweet --headless --prompt x
   # refused without --approve, summary printed, nothing spawned
   scripts/measure.sh target/release/locus
+
+## Production qualification round (branch kualifikasi-produksi)
+See PRODUCTION-QUALIFICATION.md + THREAT-MODEL.md. Identity/display
+name VERIFIED (legacy config migration, rename preserves id/
+namespace/permissions); api engine MOCK-TESTED loopback, provider
+BLOCKED (no credential in env); identity injection headless
+PARTIAL (interactive none); memory delete/encrypted-backup CLI
+VERIFIED; state status assigned-vs-working VERIFIED; doctor
+unwired-key warning VERIFIED; mutation testing 4 killed +
+1 survived-equivalent (backup hard-link guard).

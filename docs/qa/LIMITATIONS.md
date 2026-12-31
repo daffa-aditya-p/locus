@@ -1,7 +1,7 @@
 # QA limitations — not proven (2026-12-31)
 - No authenticated engine (codex unauth 401 loop; agy/opencode absent;
   gh unauth). Worker fixture work BLOCKED; mocks fault-injection only.
-- No autonomous Michie. Verifier gate checks evidence consistency
+- No autonomous coordinator loop (manual assignment). Verifier gate checks evidence consistency
   (files changed, test rerun), not semantic correctness; a worker can
   change the wrong file and declare a weak test.
 - Worktree merge needs git >=2.38 (merge-tree) + configured identity;
@@ -20,7 +20,10 @@
 - Pre-redaction memory DBs may hold plaintext secrets; rotate.
 - VM numbers upper bounds; laptop idle target unmeasured; common-word
   FTS ~96-103ms@100k at exact-bm25 floor, add fsync floor OPEN.
-- age backup API-only (no CLI); inbox no sender; FTS keyword only
+- age backup now in CLI (backup --recipient / restore --identity);
+  inbox no sender; MCP/messaging unwired; approval policy enforced
+  only at launch, not inside engine runs; API engine text-only
+  (no tool loop), provider E2E BLOCKED on credential; FTS keyword only
   (no fuzzy/phrase/supersede); interactive engine no controlling tty;
   mock-probe test flake under parallel load (pre-existing).
 
