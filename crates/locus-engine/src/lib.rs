@@ -34,7 +34,7 @@ pub use fallback::{AttemptOutcome, Checkpoint, FallbackChain, FallbackOutcome};
 pub use mcp::{render_mcp_config, McpRenderError, McpServer, McpTransport};
 pub use process::{
     kill_process_group, process_exists, run_command_spec, run_command_spec_with_cancel, run_program,
-    spawn_command_spec, CancelToken, ProcessOutput, RunOptions,
+    spawn_command_spec, CancelToken, ProcessOutput, RunOptions, MAX_RUN_TIMEOUT,
 };
 
 use std::path::{Path, PathBuf};

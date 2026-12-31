@@ -3479,6 +3479,14 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
     if timeout_secs == 0 {
         return Err(CliError::usage("--timeout must be at least 1"));
     }
+    // QA-REV-06: reject absurd timeouts as a usage error *before*
+    // approval/spawn; u64::MAX used to overflow Instant after spawn.
+    if timeout_secs > locus_engine::MAX_RUN_TIMEOUT.as_secs() {
+        return Err(CliError::usage(format!(
+            "--timeout must be at most {} seconds (got {timeout_secs})",
+            locus_engine::MAX_RUN_TIMEOUT.as_secs()
+        )));
+    }
     let sandbox = match args.flag("sandbox") {
         None | Some("workspace-write") => CliSandbox::WorkspaceWrite,
         Some("read-only") => CliSandbox::ReadOnly,

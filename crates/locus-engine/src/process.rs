@@ -119,6 +119,12 @@ impl ProcessOutput {
     }
 }
 
+/// Upper bound for a single run's timeout (QA-REV-06). A caller
+/// passing `Duration::from_secs(u64::MAX)` used to panic on
+/// `Instant::now() + timeout` *after* spawn, orphaning the child.
+/// Timeouts above this are clamped, never overflow.
+pub const MAX_RUN_TIMEOUT: Duration = Duration::from_secs(86_400);
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub timeout: Duration,
@@ -419,7 +425,11 @@ fn run_inner(
     }
     drop(tx);
 
-    let deadline = Instant::now() + opts.timeout;
+    // Clamp + checked_add (QA-REV-06): no timeout value, however
+    // absurd, may panic after the child has spawned.
+    let deadline = Instant::now()
+        .checked_add(opts.timeout.min(MAX_RUN_TIMEOUT))
+        .unwrap_or_else(|| Instant::now() + MAX_RUN_TIMEOUT);
     let mut timed_out = false;
     let mut cancelled = false;
     let status = 'outer: loop {
