@@ -1,5 +1,5 @@
 //! QA3 memlaunch: memory budget wiring into `locus launch`.
-//! Fake codex = fault injection only (captures the prompt argv),
+//! Fake codex = fault injection only (captures the prompt stdin),
 //! never evidence of agentic capability. Legacy-plaintext secret
 //! redaction at assembly time is covered by unit tests in
 //! src/memlaunch.rs (the CLI test crate has no rusqlite to plant a
@@ -55,7 +55,7 @@ fn ok(home: &Path, args: &[&str]) -> String {
 }
 
 /// Init + point every agent at codex + install a fake codex that
-/// captures its last argv (the headless prompt) to `capture`.
+/// captures stdin (the headless prompt; argv carries only `-`) to `capture`.
 #[cfg(unix)]
 fn setup_fake_codex(home: &Path) -> (PathBuf, String) {
     use std::os::unix::fs::PermissionsExt;
@@ -73,8 +73,7 @@ fn setup_fake_codex(home: &Path) -> (PathBuf, String) {
         "#!/bin/sh\n\
          if [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.0.0-fake'; exit 0; fi\n\
          if [ \"$1\" = \"--help\" ]; then echo 'usage: codex exec resume mcp --json -s --sandbox'; exit 0; fi\n\
-         for a in \"$@\"; do last=\"$a\"; done\n\
-         printf '%s' \"$last\" > \"$LOCUS_TEST_CAPTURE\"\n\
+         cat > \"$LOCUS_TEST_CAPTURE\"\n\
          echo fake-done\n",
     )
     .unwrap();
