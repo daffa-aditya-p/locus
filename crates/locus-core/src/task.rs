@@ -146,6 +146,13 @@ pub struct Task {
     /// Ids of tasks that must complete (checkpoint + dormant) first.
     pub depends_on: Vec<String>,
     pub checkpoint: Option<Checkpoint>,
+    /// True only when the current run actually completed (checkpoint
+    /// stored via [`TaskQueue::complete`] and then dormant). A retained
+    /// checkpoint alone is resume context, NOT completion: after a
+    /// requeue + cancel/fail the old checkpoint must not satisfy
+    /// dependents. Restoring a persisted completed task sets this
+    /// explicitly; it is never inferred from `checkpoint.is_some()`.
+    pub completed: bool,
 }
 
 impl Task {
@@ -161,6 +168,7 @@ impl Task {
             created_seq: 0,
             depends_on: Vec::new(),
             checkpoint: None,
+            completed: false,
         }
     }
 
@@ -187,7 +195,7 @@ impl Task {
     /// Completed = went through checkpoint and is dormant again, with the
     /// checkpoint retained. This is what satisfies a dependency.
     pub fn is_completed(&self) -> bool {
-        self.state.is_dormant() && self.checkpoint.is_some()
+        self.completed && self.state.is_dormant() && self.checkpoint.is_some()
     }
 }
 
@@ -284,6 +292,17 @@ pub struct DeadlockReport {
 #[derive(Debug, Clone)]
 pub struct TaskQueue {
     tasks: Vec<Task>,
+    /// id -> position in `tasks` (kept in sync on insert/remove).
+    /// Without it every lookup is a linear scan and building a
+    /// 2000-task queue took ~14s in a debug build.
+    index: std::collections::HashMap<String, usize>,
+    /// (normalized title, normalized assignee) per task, parallel to
+    /// `tasks`, so duplicate checks never re-normalize existing titles.
+    dup_keys: Vec<(String, String)>,
+    /// How many queued tasks depend on each id. A cycle through a new
+    /// task is impossible unless some queued task already depends on
+    /// its id, so insert can skip the DFS in the common case.
+    dep_refs: std::collections::HashMap<String, usize>,
     max_concurrent_workers: usize,
     coordinator_id: Option<String>,
     next_seq: u64,
@@ -294,6 +313,9 @@ impl TaskQueue {
     pub fn new(max_concurrent_workers: usize) -> Self {
         TaskQueue {
             tasks: Vec::new(),
+            index: std::collections::HashMap::new(),
+            dup_keys: Vec::new(),
+            dep_refs: std::collections::HashMap::new(),
             max_concurrent_workers,
             coordinator_id: None,
             next_seq: 1,
@@ -340,23 +362,41 @@ impl TaskQueue {
     }
 
     pub fn get(&self, id: &str) -> Option<&Task> {
-        self.tasks.iter().find(|t| t.id == id)
+        self.index.get(id).map(|&i| &self.tasks[i])
     }
 
     fn get_mut(&mut self, id: &str) -> Option<&mut Task> {
-        self.tasks.iter_mut().find(|t| t.id == id)
+        let i = *self.index.get(id)?;
+        Some(&mut self.tasks[i])
     }
 
     /// Remove a task entirely (e.g. after archival). Dependents will then
     /// report it as a missing dependency.
     pub fn remove(&mut self, id: &str) -> Option<Task> {
-        let pos = self.tasks.iter().position(|t| t.id == id)?;
-        Some(self.tasks.remove(pos))
+        let pos = *self.index.get(id)?;
+        let removed = self.tasks.remove(pos);
+        self.dup_keys.remove(pos);
+        for dep in &removed.depends_on {
+            if let Some(n) = self.dep_refs.get_mut(dep) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        // Positions after `pos` shifted; rebuild the index.
+        self.index.clear();
+        for (i, t) in self.tasks.iter().enumerate() {
+            self.index.insert(t.id.clone(), i);
+        }
+        Some(removed)
     }
 
     fn is_coordinator_task(&self, task: &Task) -> bool {
+        // Same normalization as duplicate detection: ids are
+        // case/whitespace-insensitive, so "Michie" is the coordinator
+        // (and counts exempt), not an extra worker.
         match (&self.coordinator_id, &task.assignee) {
-            (Some(coord), Some(assignee)) => coord == assignee,
+            (Some(coord), Some(assignee)) => {
+                coord.trim().eq_ignore_ascii_case(assignee.trim())
+            }
             _ => false,
         }
     }
@@ -387,9 +427,35 @@ impl TaskQueue {
         if self.get(&task.id).is_some() {
             return Err(QueueError::DuplicateId(task.id.clone()));
         }
+        // Dependency ids must be real ids; duplicates collapse so unmet
+        // lists and cycle checks stay exact.
+        let mut deps: Vec<String> = Vec::new();
+        for dep in &task.depends_on {
+            if dep.trim().is_empty() {
+                return Err(QueueError::InvalidTask(
+                    "dependency id must not be empty".into(),
+                ));
+            }
+            if !deps.contains(dep) {
+                deps.push(dep.clone());
+            }
+        }
+        task.depends_on = deps;
         self.check_duplicate(&task, None)?;
         if let Some(cycle) = self.find_cycle_through(&task) {
             return Err(QueueError::CycleDetected(cycle));
+        }
+        // A task inserted already running/waiting claims its
+        // dependencies were met before it started; enforce that claim
+        // instead of letting insert bypass the dependency gate.
+        if task.state.is_active() || task.state.is_waiting() {
+            let unmet = self.unmet_dependencies(&task);
+            if !unmet.is_empty() {
+                return Err(QueueError::DependenciesNotMet {
+                    task_id: task.id.clone(),
+                    unmet,
+                });
+            }
         }
         if task.state.is_active()
             && !self.is_coordinator_task(&task)
@@ -403,6 +469,14 @@ impl TaskQueue {
         task.created_seq = self.next_seq;
         self.next_seq += 1;
         let id = task.id.clone();
+        self.dup_keys.push((
+            normalize_title(&task.title),
+            normalize_assignee(&task.assignee),
+        ));
+        for dep in &task.depends_on {
+            *self.dep_refs.entry(dep.clone()).or_insert(0) += 1;
+        }
+        self.index.insert(id.clone(), self.tasks.len());
         self.tasks.push(task);
         Ok(id)
     }
@@ -413,13 +487,13 @@ impl TaskQueue {
         }
         let title = normalize_title(&task.title);
         let assignee = normalize_assignee(&task.assignee);
-        for existing in &self.tasks {
+        for (i, existing) in self.tasks.iter().enumerate() {
             if Some(existing.id.as_str()) == exclude_id {
                 continue;
             }
             if existing.state.is_open()
-                && normalize_title(&existing.title) == title
-                && normalize_assignee(&existing.assignee) == assignee
+                && self.dup_keys[i].0 == title
+                && self.dup_keys[i].1 == assignee
             {
                 return Err(QueueError::DuplicateTask {
                     existing_id: existing.id.clone(),
@@ -429,43 +503,80 @@ impl TaskQueue {
         Ok(())
     }
 
-    /// DFS from `new_task` through dependency edges; returns the cycle path
-    /// if following dependencies leads back to a task already on the path.
+    /// Iterative DFS from `new_task` through dependency edges; returns
+    /// the cycle path if following dependencies leads back onto the
+    /// current path. Uses the maintained id index and an explicit
+    /// stack: a long dependency chain must neither overflow the call
+    /// stack nor degrade to cubic time (the old recursive version
+    /// took ~97s to build a 2000-task chain in a debug build).
     fn find_cycle_through(&self, new_task: &Task) -> Option<Vec<String>> {
-        fn deps_of<'a>(queue: &'a TaskQueue, new_task: &'a Task, id: &str) -> Option<&'a [String]> {
-            if id == new_task.id {
-                Some(&new_task.depends_on)
-            } else {
-                queue.get(id).map(|t| t.depends_on.as_slice())
-            }
+        if new_task.depends_on.iter().any(|d| d == &new_task.id) {
+            return Some(vec![new_task.id.clone(), new_task.id.clone()]);
         }
-        fn dfs(
-            queue: &TaskQueue,
-            new_task: &Task,
-            id: &str,
-            path: &mut Vec<String>,
-            done: &mut Vec<String>,
-        ) -> Option<Vec<String>> {
-            if let Some(pos) = path.iter().position(|p| p == id) {
-                let mut cycle = path[pos..].to_vec();
-                cycle.push(id.to_string());
-                return Some(cycle);
+        // Nobody queued depends on the new id: no path back to it.
+        // (Also covers check_deadlock, where the task is already
+        // queued and counts its own dependents via dep_refs.)
+        let refs = self.dep_refs.get(&new_task.id).copied().unwrap_or(0);
+        let self_queued = self.index.contains_key(&new_task.id);
+        if refs == 0 && !self_queued {
+            return None;
+        }
+        // Node ids: 0..tasks.len() are queued tasks, tasks.len() is the
+        // new task. Colors: 0 unvisited, 1 on path, 2 done.
+        let new_idx = self.tasks.len();
+        let deps_of = |i: usize| -> &[String] {
+            if i == new_idx {
+                &new_task.depends_on
+            } else {
+                &self.tasks[i].depends_on
             }
-            if done.iter().any(|d| d == id) {
-                return None;
+        };
+        let id_of = |i: usize| -> &str {
+            if i == new_idx {
+                &new_task.id
+            } else {
+                &self.tasks[i].id
             }
-            let deps = deps_of(queue, new_task, id)?;
-            path.push(id.to_string());
-            for dep in deps {
-                if let Some(cycle) = dfs(queue, new_task, dep, path, done) {
+        };
+        let mut color = vec![0u8; new_idx + 1];
+        let mut path: Vec<usize> = Vec::new();
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        color[new_idx] = 1;
+        path.push(new_idx);
+        stack.push((new_idx, 0));
+        while let Some(&(node, idx)) = stack.last() {
+            let children = deps_of(node);
+            if idx >= children.len() {
+                color[node] = 2;
+                path.pop();
+                stack.pop();
+                continue;
+            }
+            stack.last_mut().unwrap().1 += 1;
+            let dep_id = children[idx].as_str();
+            let dep = if dep_id == new_task.id {
+                Some(new_idx)
+            } else {
+                self.index.get(dep_id).copied()
+            };
+            let Some(dep) = dep else { continue }; // missing dep: leaf
+            match color[dep] {
+                1 => {
+                    let pos = path.iter().position(|&p| p == dep).unwrap_or(0);
+                    let mut cycle: Vec<String> =
+                        path[pos..].iter().map(|&p| id_of(p).to_string()).collect();
+                    cycle.push(dep_id.to_string());
                     return Some(cycle);
                 }
+                0 => {
+                    color[dep] = 1;
+                    path.push(dep);
+                    stack.push((dep, 0));
+                }
+                _ => {}
             }
-            path.pop();
-            done.push(id.to_string());
-            None
         }
-        dfs(self, new_task, &new_task.id.clone(), &mut Vec::new(), &mut Vec::new())
+        None
     }
 
     /// Dependency ids of `task` that are not completed (missing counts).
@@ -516,6 +627,11 @@ impl TaskQueue {
             Some(t) => {
                 matches!(t.state, LifecycleState::Queued | LifecycleState::Dormant)
                     && self.deps_satisfied(t)
+                    && {
+                        let mut probe = t.clone();
+                        probe.state = LifecycleState::Starting;
+                        self.check_duplicate(&probe, Some(id)).is_ok()
+                    }
                     && (self.is_coordinator_task(t)
                         || self.active_worker_count() < self.max_concurrent_workers)
             }
@@ -542,6 +658,11 @@ impl TaskQueue {
                 unmet,
             });
         }
+        // Starting a dormant task opens it: same duplicate rule as
+        // insert/requeue, or two identical open tasks can coexist.
+        let mut probe = task.clone();
+        probe.state = LifecycleState::Starting;
+        self.check_duplicate(&probe, Some(id))?;
         if !self.is_coordinator_task(task)
             && self.active_worker_count() >= self.max_concurrent_workers
         {
@@ -551,7 +672,9 @@ impl TaskQueue {
             });
         }
         // Dormant -> Starting and Queued -> Starting are both legal edges.
-        self.get_mut(id).unwrap().state = LifecycleState::Starting;
+        let t = self.get_mut(id).unwrap();
+        t.state = LifecycleState::Starting;
+        t.completed = false;
         Ok(())
     }
 
@@ -578,6 +701,26 @@ impl TaskQueue {
                 to,
             });
         }
+        // The generic transition must not bypass the gates `start`
+        // enforces: entering Starting from Queued/Dormant requires met
+        // dependencies, and entering an open state from Dormant/Failed
+        // requires the duplicate-open check.
+        if to == LifecycleState::Starting
+            && matches!(task.state, LifecycleState::Queued | LifecycleState::Dormant)
+        {
+            let unmet = self.unmet_dependencies(task);
+            if !unmet.is_empty() {
+                return Err(QueueError::DependenciesNotMet {
+                    task_id: id.to_string(),
+                    unmet,
+                });
+            }
+        }
+        if to.is_open() && !task.state.is_open() {
+            let mut probe = task.clone();
+            probe.state = to;
+            self.check_duplicate(&probe, Some(id))?;
+        }
         if to.is_active()
             && !task.state.is_active()
             && !self.is_coordinator_task(task)
@@ -588,7 +731,16 @@ impl TaskQueue {
                 active: self.active_worker_count(),
             });
         }
-        self.get_mut(id).unwrap().state = to;
+        let from = self.get(id).unwrap().state;
+        let t = self.get_mut(id).unwrap();
+        t.state = to;
+        // Completion marker survives only Checkpoint -> Dormant (the
+        // finish step, after `complete` stored+marked the checkpoint).
+        // Every other move — cancel, fail, requeue, restart — clears
+        // it, so a retained checkpoint can never re-satisfy dependents.
+        if !(from == LifecycleState::Checkpoint && to == LifecycleState::Dormant) {
+            t.completed = false;
+        }
         Ok(())
     }
 
@@ -598,10 +750,27 @@ impl TaskQueue {
         let task = self
             .get(id)
             .ok_or_else(|| QueueError::NotFound(id.to_string()))?;
+        // Only a run that actually worked can complete. Completing
+        // from Cancelling or WaitingApproval/WaitingInput would mark
+        // cancelled/denied work as done and unblock dependents on
+        // partial results; those paths checkpoint for context via a
+        // plain transition and go dormant NOT completed. A caller
+        // whose approval was granted resumes to Working first.
+        if !matches!(
+            task.state,
+            LifecycleState::Working | LifecycleState::Verifying | LifecycleState::Checkpoint
+        ) {
+            return Err(QueueError::InvalidTransition {
+                from: task.state,
+                to: LifecycleState::Checkpoint,
+            });
+        }
         if task.state != LifecycleState::Checkpoint {
             self.transition(id, LifecycleState::Checkpoint)?;
         }
-        self.get_mut(id).unwrap().checkpoint = Some(checkpoint);
+        let t = self.get_mut(id).unwrap();
+        t.checkpoint = Some(checkpoint);
+        t.completed = true;
         Ok(())
     }
 
@@ -679,7 +848,9 @@ impl TaskQueue {
         let mut probe = task.clone();
         probe.state = LifecycleState::Queued;
         self.check_duplicate(&probe, Some(id))?;
-        self.get_mut(id).unwrap().state = LifecycleState::Queued;
+        let t = self.get_mut(id).unwrap();
+        t.state = LifecycleState::Queued;
+        t.completed = false;
         Ok(())
     }
 
@@ -708,6 +879,8 @@ impl TaskQueue {
                 });
             }
         }
+        let pos = *self.index.get(id).unwrap();
+        self.dup_keys[pos].1 = normalize_assignee(&probe.assignee);
         self.get_mut(id).unwrap().assignee = probe.assignee;
         Ok(())
     }
