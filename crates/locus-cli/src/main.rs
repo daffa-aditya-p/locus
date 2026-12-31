@@ -34,6 +34,7 @@ use locus_engine::{
 };
 use locus_memory::{MemoryStore, NewEntry, Trust};
 
+mod coord;
 mod verify;
 mod worktree;
 mod memlaunch;
@@ -5009,6 +5010,8 @@ fn run(argv: &[String]) -> CliResult<()> {
         // github menulis github.json + state.json; tanpa lock ia
         // balapan dengan mutasi lain yang me-refresh state.
         "github" => true,
+        "message" => tail.first().map(|s| s.as_str()) == Some("send"),
+        "coordinate" => !tail.iter().any(|a| a == "--dry-run"),
         _ => false,
     };
     let _home_lock = if mutating && !tail.iter().any(|a| a == "--help" || a == "-h") {
@@ -5068,6 +5071,8 @@ fn run(argv: &[String]) -> CliResult<()> {
             &resolve_home(explicit_home.as_deref())?,
             &parse_args(&tail, &["agent", "prompt", "timeout", "cwd", "sandbox", "task"], &["headless", "approve", "isolate", "no-memory"])?,
         ),
+        "message" => coord::cmd_message(&resolve_home(explicit_home.as_deref())?, &tail),
+        "coordinate" => coord::cmd_coordinate(&resolve_home(explicit_home.as_deref())?, &tail),
         "state" => cmd_state(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &[], &[])?),
         "worktree" => worktree::cmd_worktree(&resolve_home(explicit_home.as_deref())?, &tail),
         other => Err(CliError::usage(format!(
