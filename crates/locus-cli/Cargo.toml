@@ -1,0 +1,15 @@
+[package]
+name = "locus-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "locus"
+path = "src/main.rs"
+
+[dependencies]
+locus-core = { path = "../locus-core" }
+locus-memory = { path = "../locus-memory" }
+locus-engine = { path = "../locus-engine" }

@@ -1,0 +1,10 @@
+[package]
+name = "locus-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+locus-core = { path = "../locus-core" }
+rusqlite = { version = "0.32", features = ["bundled"] }
