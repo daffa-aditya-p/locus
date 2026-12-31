@@ -1033,6 +1033,144 @@ fn read_state(home: &Path) -> Option<(Json, i64)> {
 
 const STATE_FRESH_SECS: i64 = 120;
 
+
+// ---------------------------------------------------------------- worker slots
+
+/// Live worker-slot accounting for `launch` (QA-AG-01). Before this,
+/// launch never recorded that a worker was running: three concurrent
+/// worker launches all spawned despite max_concurrent_workers=2, and
+/// `status`/`agents` reported 0/2 dormant while engines were running.
+///
+/// One slot file per allowed worker (`<home>/.worker-slot-<i>.lock`),
+/// flock-held for the whole launch on Unix (kernel releases it even
+/// on kill -9, same reasoning as HomeLock). The file content is the
+/// agent id, trusted only while the flock is held. Non-Unix falls
+/// back to create_new files removed on drop (a killed holder can
+/// leave a stale slot there; delete the file to recover).
+struct WorkerSlot {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+#[cfg(not(unix))]
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn worker_slot_path(home: &Path, i: usize) -> PathBuf {
+    home.join(format!(".worker-slot-{i}.lock"))
+}
+
+#[cfg(unix)]
+fn try_flock(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+        Ok(true)
+    } else {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(false)
+        } else {
+            Err(e)
+        }
+    }
+}
+
+/// Agent ids whose launch currently holds a worker slot. Read-only:
+/// never creates slot files. Probing briefly flock()s a free slot,
+/// so acquirers retry briefly (see acquire_worker_slot).
+fn live_worker_agents(home: &Path, limit: usize) -> Vec<String> {
+    let mut live = Vec::new();
+    for i in 0..limit {
+        let path = worker_slot_path(home, i);
+        #[cfg(unix)]
+        {
+            let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path)
+            else {
+                continue;
+            };
+            match try_flock(&file) {
+                Ok(true) => {} // free; drop releases the probe lock
+                Ok(false) => {
+                    let id = std::fs::read_to_string(&path)
+                        .map(|t| t.trim().to_string())
+                        .unwrap_or_default();
+                    live.push(if id.is_empty() { "?".into() } else { id });
+                }
+                Err(_) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if path.exists() {
+                let id = std::fs::read_to_string(&path)
+                    .map(|t| t.trim().to_string())
+                    .unwrap_or_default();
+                live.push(if id.is_empty() { "?".into() } else { id });
+            }
+        }
+    }
+    live
+}
+
+fn acquire_worker_slot(home: &Path, limit: usize, agent_id: &str) -> CliResult<WorkerSlot> {
+    ensure_home(home)?;
+    // Brief retry: a status probe may hold a free slot for microseconds.
+    for _ in 0..50 {
+        for i in 0..limit {
+            let path = worker_slot_path(home, i);
+            #[cfg(unix)]
+            {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(|e| io_err(&format!("open {}", path.display()), e))?;
+                match try_flock(&file) {
+                    Ok(true) => {
+                        let _ = file.set_len(0);
+                        let _ = file.seek(SeekFrom::Start(0));
+                        let _ = writeln!(file, "{agent_id}");
+                        return Ok(WorkerSlot { _file: file });
+                    }
+                    Ok(false) => continue,
+                    Err(e) => return Err(io_err(&format!("flock {}", path.display()), e)),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                use std::io::Write;
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(mut f) => {
+                        let _ = writeln!(f, "{agent_id}");
+                        return Ok(WorkerSlot { path });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(io_err(&format!("create {}", path.display()), e)),
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let live = live_worker_agents(home, limit);
+    Err(CliError::runtime(format!(
+        "worker limit reached: {}/{limit} workers already running ({}) —          wait for one to finish before launching {agent_id}",
+        live.len(),
+        live.join(", ")
+    )))
+}
+
 // ---------------------------------------------------------------- commands: init/doctor/agents/status
 
 fn cmd_init(home: &Path, args: &Args) -> CliResult<()> {
@@ -1227,6 +1365,7 @@ fn cmd_agents(home: &Path, args: &Args) -> CliResult<()> {
     }
     let (cfg, source) = load_config(home)?;
     let state = read_state(home).filter(|(_, age)| *age <= STATE_FRESH_SECS);
+    let live = live_worker_agents(home, cfg.max_concurrent_workers);
     println!("roster source: {source}");
     match &state {
         Some((_, age)) => println!("status source: state.json ({age}s old)"),
@@ -1244,6 +1383,9 @@ fn cmd_agents(home: &Path, args: &Args) -> CliResult<()> {
                     }
                 }
             }
+        }
+        if live.iter().any(|id| id == &a.id) {
+            status = "working".into();
         }
         let fallback = if a.fallback_engines.is_empty() {
             "-".to_string()
@@ -1307,30 +1449,43 @@ fn cmd_status(home: &Path, args: &Args) -> CliResult<()> {
                             .count()
                     })
                     .unwrap_or(0);
-                println!("LOCUS {active}/{limit} workers | {open_tasks} open tasks | {pending} inbox");
+                let live = live_worker_agents(home, limit).len() as i64;
+                println!(
+                    "LOCUS {}/{limit} workers | {open_tasks} open tasks | {pending} inbox",
+                    active.max(live)
+                );
             }
-            None => println!("LOCUS 0/{limit} (no live state)"),
+            None => {
+                let live = live_worker_agents(home, limit).len();
+                if live > 0 {
+                    println!("LOCUS {live}/{limit} workers (live launches; no fresh state)");
+                } else {
+                    println!("LOCUS 0/{limit} (no live state)");
+                }
+            }
         }
         return Ok(());
     }
     let tasks = load_tasks(home, &cfg)?;
     let inbox = load_inbox(home)?;
+    let live = live_worker_agents(home, limit);
+    let active = active_workers(&cfg, &tasks).max(live.len());
     match fresh {
-        Some((json, age)) => {
-            let active = json
-                .get("usage")
-                .and_then(|u| u.get("workers_active"))
-                .and_then(|v| v.as_num())
-                .unwrap_or(0.0) as i64;
-            println!("workers: {active}/{limit} active (state.json, {age}s old)");
+        Some((_, age)) => {
+            println!(
+                "workers: {active}/{limit} active (live launches: {}; state.json, {age}s old)",
+                live.len()
+            );
         }
         None => {
             let why = match &state {
                 Some((_, age)) => format!("state.json stale, {age}s old"),
                 None => "no state.json".to_string(),
             };
-            println!("workers: 0/{limit} (no live state — {why}; persisted active tasks: {})",
-                active_workers(&cfg, &tasks));
+            println!(
+                "workers: {active}/{limit} active (live launches: {}; no fresh state — {why})",
+                live.len()
+            );
         }
     }
     let open = tasks.iter().filter(|r| matches!(r.status.as_str(), "todo" | "in_progress" | "blocked")).count();
@@ -1897,9 +2052,12 @@ fn cmd_summary(home: &Path, args: &Args) -> CliResult<()> {
     let inbox = load_inbox(home)?;
     println!("workspace: {} (config: {source})", cfg.workspace_name);
     println!(
-        "workers: {}/{} active (persisted tasks)",
-        active_workers(&cfg, &tasks),
-        cfg.max_concurrent_workers
+        "workers: {}/{} active (live launches: {}; persisted active tasks: {})",
+        active_workers(&cfg, &tasks)
+            .max(live_worker_agents(home, cfg.max_concurrent_workers).len()),
+        cfg.max_concurrent_workers,
+        live_worker_agents(home, cfg.max_concurrent_workers).len(),
+        active_workers(&cfg, &tasks)
     );
     for status in ["todo", "in_progress", "blocked", "done", "cancelled"] {
         println!(
@@ -2602,6 +2760,12 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             agent.engine_chain()
         )));
     }
+    // Cap: workers hold a slot for the whole launch; coordinator exempt.
+    let _worker_slot = if agent.is_coordinator() {
+        None
+    } else {
+        Some(acquire_worker_slot(home, cfg.max_concurrent_workers, &agent.id)?)
+    };
     println!(
         "launching {} ({}) via chain: {}",
         agent.name,
