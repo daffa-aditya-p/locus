@@ -28,7 +28,7 @@
 
 set -eu
 
-PREFIX="${HOME}/.local"
+PREFIX=""
 MODE="source"
 VERSION=""
 RELEASE_URL=""
@@ -115,7 +115,12 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-[ -n "$PREFIX" ] || die "--prefix must not be empty"
+# HOME is only required once a default path actually needs it, so
+# --help works in a bare environment (env -u HOME ... --help).
+if [ -z "$PREFIX" ]; then
+    [ -n "${HOME:-}" ] || die "HOME is not set; pass --prefix DIR (and LOCUS_HOME) explicitly"
+    PREFIX="${HOME}/.local"
+fi
 
 # --- detect OS / arch -------------------------------------------------
 
@@ -139,14 +144,33 @@ BIN_NAME="locus"
 [ "$OS" = "windows" ] && BIN_NAME="locus.exe"
 BIN_DIR="${PREFIX}/bin"
 BIN_DEST="${BIN_DIR}/${BIN_NAME}"
-LOCUS_HOME="${HOME}/.locus"
-HERDR_APP_HOME="${HOME}/.config/herdr-app"
+# Respect the same overrides the locus CLI and herdr-app honour.
+# (Assigning LOCUS_HOME unconditionally here also overwrote the exported
+# variable, so `locus init` below silently used ~/.locus even when the
+# user had set LOCUS_HOME elsewhere.)
+if [ -z "${LOCUS_HOME:-}" ]; then
+    [ -n "${HOME:-}" ] || die "HOME is not set; set LOCUS_HOME explicitly"
+    LOCUS_HOME="${HOME}/.locus"
+fi
+if [ -z "${HERDR_APP_HOME:-}" ]; then
+    if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        HERDR_APP_HOME="${XDG_CONFIG_HOME}/herdr-app"
+    elif [ -n "${HOME:-}" ]; then
+        HERDR_APP_HOME="${HOME}/.config/herdr-app"
+    else
+        die "HOME is not set; set HERDR_APP_HOME explicitly"
+    fi
+fi
 
 # Release asset naming must match .github/workflows/release.yml.
 ASSET="${OS}-${ARCH}"
-if [ "$OS" = "linux" ] && [ "$ARCH" = "arm64" ]; then
-    # No linux-arm64 archive is published; say so instead of 404ing.
-    [ "$MODE" = "release" ] && die "no prebuilt linux-arm64 archive is published; use --from-source"
+if [ "$MODE" = "release" ]; then
+    case "$ASSET" in
+        linux-x86_64|macos-x86_64|macos-arm64|windows-x86_64) ;;
+        # No linux-arm64 / windows-arm64 archive is published (see
+        # release.yml matrix); say so instead of 404ing.
+        *) die "no prebuilt ${ASSET} archive is published; use --from-source" ;;
+    esac
 fi
 
 # Where the source/assets live: repo checkout (script in scripts/)
@@ -186,7 +210,11 @@ cleanup() {
     fi
     return 0
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# A bare INT/TERM trap that only cleans up would let the script carry on
+# after Ctrl-C; exit so the EXIT trap runs and nothing half-installs.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 BIN_SRC=""
 
@@ -195,7 +223,17 @@ if [ "$MODE" = "source" ]; then
     command -v cargo >/dev/null 2>&1 || die "cargo not found on PATH; install Rust (https://rustup.rs) or use --version once a release exists"
     note "building locus from source in ${SRC_ROOT} (cargo build --release -p locus-cli)..."
     ( cd "$SRC_ROOT" && cargo build --release -p locus-cli )
-    BIN_SRC="${SRC_ROOT}/target/release/${BIN_NAME}"
+    # cargo honours CARGO_TARGET_DIR (relative = relative to the build
+    # directory); looking only under SRC_ROOT/target would miss it.
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+        case "$CARGO_TARGET_DIR" in
+            /*) TARGET_DIR="$CARGO_TARGET_DIR" ;;
+            *)  TARGET_DIR="${SRC_ROOT}/${CARGO_TARGET_DIR}" ;;
+        esac
+    else
+        TARGET_DIR="${SRC_ROOT}/target"
+    fi
+    BIN_SRC="${TARGET_DIR}/release/${BIN_NAME}"
     [ -f "$BIN_SRC" ] || die "build finished but ${BIN_SRC} does not exist; not installing anything"
 else
     if [ -z "$RELEASE_URL" ]; then
@@ -212,6 +250,10 @@ else
     command -v tar >/dev/null 2>&1 || die "tar not found on PATH; cannot unpack a release archive"
     TMP_DIR="$(mktemp -d)"
     ARCHIVE="${TMP_DIR}/locus.tar.gz"
+    case "$RELEASE_URL" in
+        https://*) ;;
+        *) die "release URL must be https:// (got '${RELEASE_URL}'); refusing to download a binary over plain http" ;;
+    esac
     note "downloading ${RELEASE_URL} ..."
     if command -v curl >/dev/null 2>&1; then
         curl -fL --proto '=https' -o "$ARCHIVE" "$RELEASE_URL" \
@@ -233,8 +275,12 @@ fi
 # --- install the binary -----------------------------------------------
 
 mkdir -p "$BIN_DIR" || die "cannot create ${BIN_DIR} (check permissions; try --prefix with a writable directory)"
-cp "$BIN_SRC" "$BIN_DEST" || die "cannot copy binary to ${BIN_DEST}"
-chmod +x "$BIN_DEST" 2>/dev/null || true
+# Install via temp + rename: cp directly over a running locus truncates
+# the live binary (ETXTBSY / corruption); rename swaps it atomically.
+BIN_TMP="${BIN_DEST}.tmp.$$"
+cp "$BIN_SRC" "$BIN_TMP" || die "cannot copy binary to ${BIN_TMP}"
+chmod +x "$BIN_TMP" || die "cannot make ${BIN_TMP} executable"
+mv "$BIN_TMP" "$BIN_DEST" || die "cannot install binary to ${BIN_DEST}"
 note "installed: ${BIN_DEST}"
 
 case ":${PATH}:" in
@@ -244,11 +290,18 @@ esac
 
 # --- initialise ~/.locus ----------------------------------------------
 
+INIT_FAILED=0
 if "$BIN_DEST" init; then
     note "initialised: ${LOCUS_HOME} (via 'locus init')"
 else
     printf 'install.sh: warning: "%s init" failed; creating %s as a plain directory instead. Run locus doctor/init yourself and check the output.\n' "$BIN_DEST" "$LOCUS_HOME" >&2
     mkdir -p "$LOCUS_HOME"
+    INIT_FAILED=1
+fi
+if [ -n "${HOME:-}" ] && [ "$LOCUS_HOME" != "${HOME}/.locus" ]; then
+    note "warning: LOCUS_HOME is ${LOCUS_HOME}, but the Herdr mods read"
+    note "  ~/.locus/state.json (hardcoded); the panels will show state"
+    note "  unavailable until the mods learn LOCUS_HOME."
 fi
 
 # Copy a file/dir only if the destination is absent; never overwrite.
@@ -306,5 +359,9 @@ elif [ -n "$SRC_ROOT" ] && [ -d "${SRC_ROOT}/herdr/app" ]; then
 fi
 
 note ""
+if [ "$INIT_FAILED" -eq 1 ]; then
+    printf 'install.sh: installed the binary but "locus init" failed; fix that first, then re-run.\n' >&2
+    exit 1
+fi
 note "done. Next: locus doctor   (probes Herdr + engine CLIs, reports gaps)"
 note "      then: locus launch"

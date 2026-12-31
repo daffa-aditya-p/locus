@@ -42,6 +42,12 @@ case "${1:-}" in
         ;;
 esac
 
+if [ $# -gt 1 ]; then
+    printf 'measure.sh: error: expected at most one binary path, got %s arguments\n' "$#" >&2
+    usage >&2
+    exit 2
+fi
+
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
 
@@ -140,8 +146,13 @@ else
     PID=$!
     SAMPLES=""
     COUNT=0
+    ITER=0
     # 25 * 0.2s = 5s cap; a healthy short-lived status exits sooner.
-    while [ "$COUNT" -lt 25 ]; do
+    # ITER caps the loop even if no RSS sample is ever readable (e.g. a
+    # zombie child whose /proc entry has no VmRSS and still answers
+    # kill -0) — counting only samples could spin forever.
+    while [ "$ITER" -lt 25 ]; do
+        ITER=$((ITER + 1))
         if [ ! -r "/proc/${PID}/status" ]; then
             break
         fi
