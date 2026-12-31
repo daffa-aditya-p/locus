@@ -1,0 +1,57 @@
+# UNVERIFIED against real Herdr install, API from docs audit 2026-12-31.
+# Herdr TUI plugin manifest for LOCUS. Documented (audit section 6b):
+# id/name/version/min_herdr_version required; [[build]]/[[startup]]/
+# [[actions]]/[[events]]/[[panes]]/[[link_handlers]] sections exist;
+# commands are argv arrays with NO shell expansion.
+# UNKNOWN: exact field names inside [[actions]]/[[panes]] entries beyond
+# that (id/title/command below are the plausible shape, to confirm against
+# https://herdr.dev/tui/docs/plugins/ on a real install), and the current
+# Herdr version ("0.7.0" is the audit's manifest-example value, not
+# current-version evidence).
+# Plugins are unsandboxed and run as your user. Install for local dev with
+# `herdr plugin link <path-to-this-dir>`; invoke with
+# `herdr plugin action invoke <id>` (exact syntax unverified).
+# Every action calls the `locus` CLI binary (proposed surface, see README);
+# argv arrays only, never a shell string.
+
+id = "locus"
+name = "LOCUS"
+version = "0.1.0"
+min_herdr_version = "0.7.0"
+
+[[actions]]
+id = "status"
+title = "LOCUS: status"
+command = ["locus", "status"]
+
+[[actions]]
+id = "agents"
+title = "LOCUS: agents"
+command = ["locus", "agents"]
+
+[[actions]]
+id = "board"
+title = "LOCUS: board"
+command = ["locus", "board"]
+
+[[actions]]
+id = "inbox"
+title = "LOCUS: inbox"
+command = ["locus", "inbox"]
+
+[[actions]]
+id = "summary"
+title = "LOCUS: summary"
+command = ["locus", "summary"]
+
+# Panes are terminal panes running the locus CLI (plugin v1 has no native
+# non-terminal UI, per audit). Field shape unverified, same caveat as above.
+[[panes]]
+id = "board"
+title = "LOCUS Board"
+command = ["locus", "board"]
+
+[[panes]]
+id = "inbox"
+title = "LOCUS Inbox"
+command = ["locus", "inbox"]

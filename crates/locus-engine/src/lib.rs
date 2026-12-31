@@ -1,1 +1,879 @@
-//! placeholder — implemented in wave 2
+//! locus-engine: adapters for external agent CLIs (`agy`, `codex`,
+//! `opencode`) plus an honest ExternalApi stub, a no-duplicate-execution
+//! fallback chain, process-group management, and MCP config rendering.
+//!
+//! Flag surface is taken ONLY from `docs/research/engine-clis-audit.md`
+//! (2026-12-31). Anything the audit marks UNKNOWN is either omitted (with
+//! a note on the returned [`CommandSpec`]) or refused — never guessed.
+//! Key traps encoded here:
+//! - agy headless soft-denies approval-needing actions and still exits 0;
+//!   callers must verify effects, not just exit code.
+//! - codex `exec` defaults to a read-only sandbox; we pass `-s` explicitly.
+//! - opencode has NO OS sandbox, permissive defaults, a v1/v2 split, and
+//!   `run` can wait forever on background jobs — impose a timeout via
+//!   [`process::run_command_spec`].
+//! - All three may attach to a shared daemon/server; isolation flags exist
+//!   (`agy --no-server`, `codex --no-daemon`, `opencode --standalone`) but
+//!   exact placement/behaviour is version-scoped — see notes, probe first.
+//!
+//! `build_*` methods are pure (no IO, no probing): call [`EngineAdapter::probe`]
+//! first and only invoke flags the probe confirmed. Interactive specs are
+//! a direct argv for the engine binary — no wrapping shell — so the caller
+//! can spawn with an inherited TTY and preserve the native terminal.
+
+pub mod fallback;
+pub mod mcp;
+pub mod process;
+
+pub use fallback::{AttemptOutcome, Checkpoint, FallbackChain, FallbackOutcome};
+pub use mcp::{render_mcp_config, McpRenderError, McpServer, McpTransport};
+pub use process::{process_exists, run_command_spec, run_program, spawn_command_spec, ProcessOutput, RunOptions};
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EngineKind {
+    Agy,
+    Codex,
+    OpenCode,
+    ExternalApi,
+}
+
+impl EngineKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EngineKind::Agy => "agy",
+            EngineKind::Codex => "codex",
+            EngineKind::OpenCode => "opencode",
+            EngineKind::ExternalApi => "external-api",
+        }
+    }
+}
+
+/// What a probe found. Booleans derive from `--help` token parsing, not
+/// from documentation hopes; `notes` carries version traps/uncertainty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capabilities {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub headless: bool,
+    pub json_output: bool,
+    pub session_resume: bool,
+    pub mcp: bool,
+    pub sandbox: bool,
+    pub notes: Vec<String>,
+}
+
+impl Capabilities {
+    fn not_installed(note: String) -> Self {
+        Self {
+            installed: false,
+            version: None,
+            headless: false,
+            json_output: false,
+            session_resume: false,
+            mcp: false,
+            sandbox: false,
+            notes: vec![note],
+        }
+    }
+}
+
+/// A directly-spawnable command. `program` is the engine binary itself
+/// (never `sh -c ...`) so interactive runs keep the native terminal.
+/// `notes` records omitted UNKNOWN mappings / traps for the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<PathBuf>,
+    pub notes: Vec<String>,
+}
+
+impl CommandSpec {
+    fn new(program: String) -> Self {
+        Self {
+            program,
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+            notes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeMode {
+    None,
+    ContinueLast,
+    Session(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxPreference {
+    /// Engine default (codex headless: made explicit read-only).
+    Inherit,
+    /// Sandbox on, engine's own notion (agy `--sandbox`).
+    Enabled,
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionPreference {
+    Inherit,
+    Default,
+    Plan,
+    AcceptEdits,
+    /// Auto-approve within the engine's documented mechanism. For
+    /// agy/codex this maps to their `--dangerously-*` flags ONLY when
+    /// `dangerously_skip_permissions` is also set; otherwise the milder
+    /// documented mode is used and a note explains. opencode: `--auto`.
+    Auto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchParams {
+    pub cwd: Option<PathBuf>,
+    pub model: Option<String>,
+    pub initial_prompt: Option<String>,
+    pub resume: ResumeMode,
+    pub sandbox: SandboxPreference,
+    pub permission: PermissionPreference,
+    pub dangerously_skip_permissions: bool,
+    pub env: Vec<(String, String)>,
+}
+
+impl Default for LaunchParams {
+    fn default() -> Self {
+        Self {
+            cwd: None,
+            model: None,
+            initial_prompt: None,
+            resume: ResumeMode::None,
+            sandbox: SandboxPreference::Inherit,
+            permission: PermissionPreference::Inherit,
+            dangerously_skip_permissions: false,
+            env: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessOpts {
+    pub cwd: Option<PathBuf>,
+    pub model: Option<String>,
+    pub resume: ResumeMode,
+    pub sandbox: SandboxPreference,
+    pub permission: PermissionPreference,
+    pub dangerously_skip_permissions: bool,
+    /// Request structured JSON output where the audit documents it.
+    pub json_output: bool,
+    /// Engine-side print timeout in seconds (agy `--print-timeout` only;
+    /// codex/opencode have no documented equivalent — use process timeout).
+    pub print_timeout_secs: Option<u64>,
+    pub env: Vec<(String, String)>,
+}
+
+impl Default for HeadlessOpts {
+    fn default() -> Self {
+        Self {
+            cwd: None,
+            model: None,
+            resume: ResumeMode::None,
+            sandbox: SandboxPreference::Inherit,
+            permission: PermissionPreference::Inherit,
+            dangerously_skip_permissions: false,
+            json_output: true,
+            print_timeout_secs: None,
+            env: Vec::new(),
+        }
+    }
+}
+
+pub trait EngineAdapter {
+    fn kind(&self) -> EngineKind;
+    /// `None` for ExternalApi (no binary).
+    fn binary_name(&self) -> Option<&str>;
+    /// Locate binary + run ONLY `--version`/`--help` with a timeout.
+    /// Never runs the agent itself, never touches auth.
+    fn probe(&self) -> Capabilities;
+    fn build_interactive_command(&self, params: &LaunchParams) -> CommandSpec;
+    /// `None` if headless is unsupported/unknown for this engine.
+    fn build_headless_command(&self, task_prompt: &str, opts: &HeadlessOpts) -> Option<CommandSpec>;
+}
+
+pub fn adapter_for(kind: EngineKind) -> Box<dyn EngineAdapter> {
+    match kind {
+        EngineKind::Agy => Box::new(AgyAdapter::new()),
+        EngineKind::Codex => Box::new(CodexAdapter::new()),
+        EngineKind::OpenCode => Box::new(OpenCodeAdapter::new()),
+        EngineKind::ExternalApi => Box::new(ExternalApiAdapter::new()),
+    }
+}
+
+// ---------------------------------------------------------------- probe
+
+#[derive(Debug, Clone)]
+struct ProbeConfig {
+    binary_override: Option<PathBuf>,
+    timeout: Duration,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            binary_override: None,
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// Locate a binary: explicit override, else PATH, else audit-documented
+/// fallback install locations (`~/.local/bin/agy`, `~/.opencode/bin/opencode`).
+fn locate_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Option<PathBuf> {
+    if let Some(p) = &cfg.binary_override {
+        return if is_executable_file(p) {
+            Some(p.clone())
+        } else {
+            None
+        };
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        let fallbacks: &[PathBuf] = match kind {
+            EngineKind::Agy => &[home.join(".local/bin/agy")],
+            EngineKind::OpenCode => &[home.join(".opencode/bin/opencode")],
+            _ => &[],
+        };
+        for cand in fallbacks {
+            if is_executable_file(cand) {
+                return Some(cand.clone());
+            }
+        }
+    }
+    None
+}
+
+fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities {
+    let Some(path) = locate_binary(kind, name, cfg) else {
+        return Capabilities::not_installed(format!(
+            "{name} not found on PATH{}",
+            if cfg.binary_override.is_some() {
+                " (binary override not an executable file)"
+            } else {
+                ""
+            }
+        ));
+    };
+    let opts = RunOptions {
+        timeout: cfg.timeout,
+        max_output_bytes: 64 * 1024,
+    };
+    let prog = path.to_string_lossy().into_owned();
+    // Only --version / --help. Never the agent, never login/models/doctor.
+    let version_out = run_program(&prog, &["--version"], &opts);
+    let help_out = run_program(&prog, &["--help"], &opts);
+
+    let mut notes = vec![format!("binary: {}", path.display())];
+    let version = match &version_out {
+        Ok(o) => {
+            let text = format!("{}{}", o.stdout_lossy(), o.stderr_lossy());
+            let line = text.lines().next().unwrap_or("").trim().to_string();
+            if line.is_empty() {
+                notes.push("--version produced no output; version UNKNOWN".into());
+                None
+            } else {
+                Some(line)
+            }
+        }
+        Err(e) => {
+            notes.push(format!("--version failed to run: {e}"));
+            None
+        }
+    };
+    let help = match &help_out {
+        Ok(o) => format!("{}{}", o.stdout_lossy(), o.stderr_lossy()).to_lowercase(),
+        Err(e) => {
+            notes.push(format!("--help failed to run: {e}; capabilities UNKNOWN"));
+            String::new()
+        }
+    };
+    let has = |tok: &str| help.contains(tok);
+
+    let mut caps = Capabilities {
+        installed: true,
+        version,
+        headless: false,
+        json_output: false,
+        session_resume: false,
+        mcp: has("mcp"),
+        sandbox: false,
+        notes,
+    };
+    match kind {
+        EngineKind::Agy => {
+            caps.headless = has("--print") || has("-p");
+            caps.json_output = has("--output-format");
+            caps.session_resume = has("--continue") || has("--conversation");
+            caps.sandbox = has("--sandbox");
+            caps.notes.push(
+                "agy headless soft-denies approval-needing actions and exits 0; \
+                 verify effects + stderr/status, not exit code alone"
+                    .into(),
+            );
+            caps.notes.push(
+                "agy may attach to a shared local server (--no-server isolates); \
+                 behaviour under many spawns UNKNOWN per audit"
+                    .into(),
+            );
+        }
+        EngineKind::Codex => {
+            caps.headless = has("exec");
+            caps.json_output = has("--json");
+            caps.session_resume = has("resume");
+            caps.sandbox = has("--sandbox") || has("-s");
+            caps.notes.push(
+                "codex exec defaults to read-only sandbox; exit-code table UNKNOWN per audit"
+                    .into(),
+            );
+        }
+        EngineKind::OpenCode => {
+            caps.headless = has("run");
+            caps.json_output = has("--format");
+            caps.session_resume = has("--continue") || has("--session");
+            caps.sandbox = false; // audit: no OS sandbox, ever
+            let major = caps
+                .version
+                .as_deref()
+                .and_then(|v| {
+                    v.split(|c: char| !c.is_ascii_digit())
+                        .find(|t| !t.is_empty())
+                        .and_then(|t| t.parse::<u32>().ok())
+                });
+            caps.notes.push(match major {
+                Some(1) => "opencode v1 detected: legacy config/MCP dialect; v1/v2 differ".into(),
+                Some(2) => "opencode v2 detected: mcp.servers dialect; v1 plugins do not run".into(),
+                _ => "opencode major version UNKNOWN from --version; v1/v2 uncertainty — \
+                      probe subcommand --help before relying on flags"
+                    .into(),
+            });
+            caps.notes.push(
+                "opencode has NO OS sandbox and permissive defaults; run waits \
+                 indefinitely on background jobs — impose process timeout"
+                    .into(),
+            );
+        }
+        EngineKind::ExternalApi => unreachable!("external api has no binary to probe"),
+    }
+    if help.is_empty() {
+        caps.notes
+            .push("help text empty: capability booleans are UNKNOWN, reported false".into());
+    }
+    caps
+}
+
+// ---------------------------------------------------------------- agy
+
+#[derive(Debug, Clone, Default)]
+pub struct AgyAdapter {
+    cfg: ProbeConfig,
+}
+
+impl AgyAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Injectable binary path for tests / non-PATH installs.
+    pub fn with_binary_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cfg.binary_override = Some(path.into());
+        self
+    }
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.cfg.timeout = timeout;
+        self
+    }
+    fn program(&self) -> String {
+        self.cfg
+            .binary_override
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "agy".into())
+    }
+    fn apply_common(&self, spec: &mut CommandSpec, model: &Option<String>, resume: &ResumeMode, sandbox: SandboxPreference, permission: PermissionPreference, dangerous: bool) {
+        if let Some(m) = model {
+            spec.args.push("--model".into());
+            spec.args.push(m.clone());
+        }
+        match resume {
+            ResumeMode::None => {}
+            ResumeMode::ContinueLast => spec.args.push("--continue".into()),
+            ResumeMode::Session(id) => {
+                spec.args.push("--conversation".into());
+                spec.args.push(id.clone());
+            }
+        }
+        // --mode default|accept-edits|auto|plan (audit)
+        let mode = match permission {
+            PermissionPreference::Inherit => None,
+            PermissionPreference::Default => Some("default"),
+            PermissionPreference::Plan => Some("plan"),
+            PermissionPreference::AcceptEdits => Some("accept-edits"),
+            PermissionPreference::Auto => Some("auto"),
+        };
+        if let Some(mode) = mode {
+            spec.args.push("--mode".into());
+            spec.args.push(mode.into());
+        }
+        match sandbox {
+            SandboxPreference::Inherit | SandboxPreference::DangerFullAccess => {}
+            SandboxPreference::Enabled
+            | SandboxPreference::ReadOnly
+            | SandboxPreference::WorkspaceWrite => {
+                spec.args.push("--sandbox".into());
+                if sandbox != SandboxPreference::Enabled {
+                    spec.notes.push(
+                        "agy --sandbox is a terminal sandbox, not a read-only/workspace-write \
+                         level; exact equivalence UNKNOWN"
+                            .into(),
+                    );
+                }
+            }
+        }
+        if dangerous {
+            spec.args.push("--dangerously-skip-permissions".into());
+        }
+    }
+}
+
+impl EngineAdapter for AgyAdapter {
+    fn kind(&self) -> EngineKind {
+        EngineKind::Agy
+    }
+    fn binary_name(&self) -> Option<&str> {
+        Some("agy")
+    }
+    fn probe(&self) -> Capabilities {
+        probe_binary(EngineKind::Agy, "agy", &self.cfg)
+    }
+    fn build_interactive_command(&self, params: &LaunchParams) -> CommandSpec {
+        let mut spec = CommandSpec::new(self.program());
+        spec.cwd = params.cwd.clone();
+        spec.env = params.env.clone();
+        self.apply_common(&mut spec, &params.model, &params.resume, params.sandbox, params.permission, params.dangerously_skip_permissions);
+        if let Some(prompt) = &params.initial_prompt {
+            // -i/--prompt-interactive: initial prompt, then stay interactive
+            spec.args.push("-i".into());
+            spec.args.push(prompt.clone());
+        }
+        spec
+    }
+    fn build_headless_command(&self, task_prompt: &str, opts: &HeadlessOpts) -> Option<CommandSpec> {
+        let mut spec = CommandSpec::new(self.program());
+        spec.cwd = opts.cwd.clone();
+        spec.env = opts.env.clone();
+        spec.args.push("-p".into());
+        spec.args.push(task_prompt.to_string());
+        spec.args.push("--output-format".into());
+        spec.args.push(if opts.json_output { "json" } else { "text" }.into());
+        if let Some(secs) = opts.print_timeout_secs {
+            spec.args.push("--print-timeout".into());
+            spec.args.push(format!("{secs}s"));
+        }
+        self.apply_common(&mut spec, &opts.model, &opts.resume, opts.sandbox, opts.permission, opts.dangerously_skip_permissions);
+        spec.notes.push(
+            "soft-deny trap: approval-needing actions may be denied with exit 0; \
+             check status/stderr and verify workspace effects"
+                .into(),
+        );
+        Some(spec)
+    }
+}
+
+// ---------------------------------------------------------------- codex
+
+#[derive(Debug, Clone, Default)]
+pub struct CodexAdapter {
+    cfg: ProbeConfig,
+}
+
+impl CodexAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_binary_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cfg.binary_override = Some(path.into());
+        self
+    }
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.cfg.timeout = timeout;
+        self
+    }
+    fn program(&self) -> String {
+        self.cfg
+            .binary_override
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "codex".into())
+    }
+    fn apply_sandbox_permission(&self, spec: &mut CommandSpec, sandbox: SandboxPreference, permission: PermissionPreference, dangerous: bool, headless: bool) {
+        // -s/--sandbox read-only|workspace-write|danger-full-access (audit)
+        let level = match sandbox {
+            SandboxPreference::Inherit => {
+                if headless {
+                    Some("read-only") // exec default, made explicit
+                } else {
+                    None
+                }
+            }
+            SandboxPreference::Enabled | SandboxPreference::ReadOnly => Some("read-only"),
+            SandboxPreference::WorkspaceWrite => Some("workspace-write"),
+            SandboxPreference::DangerFullAccess => Some("danger-full-access"),
+        };
+        if let Some(level) = level {
+            spec.args.push("-s".into());
+            spec.args.push(level.into());
+        }
+        // -a/--ask-for-approval on-request|never (local 0.164 help per audit)
+        match permission {
+            PermissionPreference::Inherit => {}
+            PermissionPreference::Default => {
+                spec.args.push("-a".into());
+                spec.args.push("on-request".into());
+            }
+            PermissionPreference::Auto => {
+                spec.args.push("-a".into());
+                spec.args.push("never".into());
+            }
+            PermissionPreference::Plan | PermissionPreference::AcceptEdits => {
+                spec.notes.push(
+                    "codex has no documented plan/accept-edits approval flag in audit; \
+                     mapping UNKNOWN, omitted"
+                        .into(),
+                );
+            }
+        }
+        if dangerous {
+            spec.args
+                .push("--dangerously-bypass-approvals-and-sandbox".into());
+        }
+    }
+}
+
+impl EngineAdapter for CodexAdapter {
+    fn kind(&self) -> EngineKind {
+        EngineKind::Codex
+    }
+    fn binary_name(&self) -> Option<&str> {
+        Some("codex")
+    }
+    fn probe(&self) -> Capabilities {
+        probe_binary(EngineKind::Codex, "codex", &self.cfg)
+    }
+    fn build_interactive_command(&self, params: &LaunchParams) -> CommandSpec {
+        let mut spec = CommandSpec::new(self.program());
+        spec.cwd = params.cwd.clone();
+        spec.env = params.env.clone();
+        match &params.resume {
+            ResumeMode::None => {}
+            ResumeMode::ContinueLast => {
+                spec.args.push("resume".into());
+                spec.args.push("--last".into());
+            }
+            ResumeMode::Session(id) => {
+                spec.args.push("resume".into());
+                spec.args.push(id.clone());
+            }
+        }
+        if let Some(m) = &params.model {
+            spec.args.push("-m".into());
+            spec.args.push(m.clone());
+        }
+        self.apply_sandbox_permission(&mut spec, params.sandbox, params.permission, params.dangerously_skip_permissions, false);
+        if let Some(prompt) = &params.initial_prompt {
+            spec.args.push(prompt.clone()); // codex [PROMPT] / resume [ID] [PROMPT]
+        }
+        spec
+    }
+    fn build_headless_command(&self, task_prompt: &str, opts: &HeadlessOpts) -> Option<CommandSpec> {
+        let mut spec = CommandSpec::new(self.program());
+        spec.cwd = opts.cwd.clone();
+        spec.env = opts.env.clone();
+        spec.args.push("exec".into());
+        match &opts.resume {
+            ResumeMode::None => {}
+            ResumeMode::ContinueLast => {
+                spec.args.push("resume".into());
+                spec.args.push("--last".into());
+            }
+            ResumeMode::Session(id) => {
+                spec.args.push("resume".into());
+                spec.args.push(id.clone());
+            }
+        }
+        if opts.json_output {
+            spec.args.push("--json".into()); // JSONL event stream
+        }
+        if let Some(m) = &opts.model {
+            spec.args.push("-m".into());
+            spec.args.push(m.clone());
+        }
+        self.apply_sandbox_permission(&mut spec, opts.sandbox, opts.permission, opts.dangerously_skip_permissions, true);
+        if opts.print_timeout_secs.is_some() {
+            spec.notes.push(
+                "codex exec timeout flag UNKNOWN in audit; enforce via process timeout".into(),
+            );
+        }
+        spec.args.push(task_prompt.to_string());
+        Some(spec)
+    }
+}
+
+// ---------------------------------------------------------------- opencode
+
+#[derive(Debug, Clone, Default)]
+pub struct OpenCodeAdapter {
+    cfg: ProbeConfig,
+}
+
+impl OpenCodeAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_binary_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cfg.binary_override = Some(path.into());
+        self
+    }
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.cfg.timeout = timeout;
+        self
+    }
+    fn program(&self) -> String {
+        self.cfg
+            .binary_override
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "opencode".into())
+    }
+    fn apply_common(&self, spec: &mut CommandSpec, model: &Option<String>, resume: &ResumeMode, sandbox: SandboxPreference, permission: PermissionPreference, dangerous: bool) {
+        if let Some(m) = model {
+            spec.args.push("--model".into());
+            spec.args.push(m.clone());
+        }
+        match resume {
+            ResumeMode::None => {}
+            ResumeMode::ContinueLast => spec.args.push("--continue".into()),
+            ResumeMode::Session(id) => {
+                spec.args.push("--session".into());
+                spec.args.push(id.clone());
+            }
+        }
+        if sandbox != SandboxPreference::Inherit {
+            spec.notes.push(
+                "opencode has NO OS sandbox (audit); sandbox preference cannot be honoured \
+                 by flags — isolation must come from LOCUS (container/VM/worktree)"
+                    .into(),
+            );
+        }
+        match permission {
+            PermissionPreference::Inherit | PermissionPreference::Default => {}
+            PermissionPreference::Auto => spec.args.push("--auto".into()),
+            PermissionPreference::Plan | PermissionPreference::AcceptEdits => {
+                spec.notes.push(
+                    "opencode permission posture is config rules, not a CLI flag in audit; \
+                     plan/accept-edits mapping UNKNOWN, omitted"
+                        .into(),
+                );
+            }
+        }
+        if dangerous {
+            // No --dangerously-* equivalent documented; --auto is the ceiling.
+            if permission != PermissionPreference::Auto {
+                spec.args.push("--auto".into());
+            }
+            spec.notes.push(
+                "no opencode --dangerously-* flag documented; --auto (approve not-explicitly-denied) used"
+                    .into(),
+            );
+        }
+    }
+}
+
+impl EngineAdapter for OpenCodeAdapter {
+    fn kind(&self) -> EngineKind {
+        EngineKind::OpenCode
+    }
+    fn binary_name(&self) -> Option<&str> {
+        Some("opencode")
+    }
+    fn probe(&self) -> Capabilities {
+        probe_binary(EngineKind::OpenCode, "opencode", &self.cfg)
+    }
+    fn build_interactive_command(&self, params: &LaunchParams) -> CommandSpec {
+        let mut spec = CommandSpec::new(self.program());
+        spec.cwd = params.cwd.clone();
+        spec.env = params.env.clone();
+        self.apply_common(&mut spec, &params.model, &params.resume, params.sandbox, params.permission, params.dangerously_skip_permissions);
+        if params.resume != ResumeMode::None {
+            spec.notes.push(
+                "bare-TUI --continue/--session documented for v1/mini; v2 bare TUI UNKNOWN per audit — probe first"
+                    .into(),
+            );
+        }
+        if params.initial_prompt.is_some() {
+            // --prompt documented for `mini` only; bare TUI UNKNOWN.
+            spec.notes.push(
+                "opencode bare-TUI initial-prompt flag UNKNOWN in audit (only mini --prompt); omitted"
+                    .into(),
+            );
+        }
+        spec.notes
+            .push("opencode v1/v2 share the binary name; detect major version via probe".into());
+        spec
+    }
+    fn build_headless_command(&self, task_prompt: &str, opts: &HeadlessOpts) -> Option<CommandSpec> {
+        let mut spec = CommandSpec::new(self.program());
+        spec.cwd = opts.cwd.clone();
+        spec.env = opts.env.clone();
+        spec.args.push("run".into());
+        if opts.json_output {
+            spec.args.push("--format".into());
+            spec.args.push("json".into()); // NDJSON; event schema UNKNOWN per audit
+        }
+        self.apply_common(&mut spec, &opts.model, &opts.resume, opts.sandbox, opts.permission, opts.dangerously_skip_permissions);
+        if opts.print_timeout_secs.is_some() {
+            spec.notes.push(
+                "opencode run has no documented timeout flag and waits on background jobs; \
+                 enforce via process timeout + group kill"
+                    .into(),
+            );
+        }
+        spec.args.push(task_prompt.to_string());
+        spec.notes.push(
+            "run --format json event schema UNKNOWN per audit; parse defensively".into(),
+        );
+        Some(spec)
+    }
+}
+
+// ---------------------------------------------------------------- external api
+
+/// Honest stub boundary: no binary, no HTTP client in this crate.
+/// Headless returns a spec DESCRIBING the required env configuration;
+/// its program is a non-existent placeholder and must not be spawned.
+/// A future HTTP implementation replaces this adapter behind the trait.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalApiAdapter {
+    /// Test injection: override endpoint-configured detection.
+    endpoint_configured_override: Option<bool>,
+}
+
+impl ExternalApiAdapter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_endpoint_configured(mut self, configured: bool) -> Self {
+        self.endpoint_configured_override = Some(configured);
+        self
+    }
+    /// Env vars a real implementation would require. Values are never
+    /// read into specs/logs by this stub (endpoint name only).
+    pub fn required_env_vars(&self) -> Vec<&'static str> {
+        vec![
+            "LOCUS_EXTERNAL_API_ENDPOINT",
+            "LOCUS_EXTERNAL_API_KEY_ENV",
+            "LOCUS_EXTERNAL_API_MODEL",
+        ]
+    }
+    fn stub_spec(&self, cwd: Option<PathBuf>, model: &Option<String>) -> CommandSpec {
+        let mut spec = CommandSpec::new("locus-external-api-stub".into());
+        spec.cwd = cwd;
+        spec.env = self
+            .required_env_vars()
+            .iter()
+            .map(|k| {
+                let v = if *k == "LOCUS_EXTERNAL_API_MODEL" {
+                    model.clone().unwrap_or_default()
+                } else {
+                    String::new() // caller fills; stub never reads secrets
+                };
+                (k.to_string(), v)
+            })
+            .collect();
+        spec.notes.push(
+            "STUB: no HTTP client implemented; program is a placeholder, do not spawn. \
+             Required env: LOCUS_EXTERNAL_API_ENDPOINT, LOCUS_EXTERNAL_API_KEY_ENV \
+             (name of env var holding the key), LOCUS_EXTERNAL_API_MODEL"
+                .into(),
+        );
+        spec
+    }
+}
+
+impl EngineAdapter for ExternalApiAdapter {
+    fn kind(&self) -> EngineKind {
+        EngineKind::ExternalApi
+    }
+    fn binary_name(&self) -> Option<&str> {
+        None
+    }
+    fn probe(&self) -> Capabilities {
+        let configured = self.endpoint_configured_override.unwrap_or_else(|| {
+            std::env::var_os("LOCUS_EXTERNAL_API_ENDPOINT")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        });
+        Capabilities {
+            installed: configured,
+            version: None,
+            headless: false, // stub: no HTTP client yet
+            json_output: false,
+            session_resume: false,
+            mcp: false,
+            sandbox: false,
+            notes: vec![
+                if configured {
+                    "endpoint env present (value not read)".into()
+                } else {
+                    "LOCUS_EXTERNAL_API_ENDPOINT not set".into()
+                },
+                "ExternalApi is a stub boundary; headless execution not implemented".into(),
+            ],
+        }
+    }
+    fn build_interactive_command(&self, params: &LaunchParams) -> CommandSpec {
+        let mut spec = self.stub_spec(params.cwd.clone(), &params.model);
+        spec.notes
+            .push("ExternalApi has no interactive TUI".into());
+        spec
+    }
+    fn build_headless_command(&self, _task_prompt: &str, opts: &HeadlessOpts) -> Option<CommandSpec> {
+        // Spec describing required env config only; see stub_spec notes.
+        Some(self.stub_spec(opts.cwd.clone(), &opts.model))
+    }
+}

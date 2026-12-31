@@ -1,0 +1,56 @@
+# LOCUS MCP servers — example definitions.
+#
+# On-demand only: LOCUS spawns a server for one task and tears it down after.
+# No permanent MCP processes. Secrets are environment-variable REFERENCES
+# (env_refs) — never put a token value in this file.
+# Rendering these definitions into each engine's MCP dialect is
+# locus-engine's job; this file is the single source of truth.
+# Values are TOML-subset only: strings, ints, bools, string arrays,
+# [sections] and [[array-tables]].
+
+# --- filesystem: scoped file access -------------------------------------
+# Scope is the task workspace, injected at spawn time via {workspace}.
+# Never root this at the home directory.
+[[servers]]
+name = "filesystem"
+enabled = false
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "{workspace}"]
+env_refs = []
+scope = "task-workspace"
+
+# --- github: repo / issue / PR status -----------------------------------
+# Read-oriented by default in LOCUS; write actions (push, PR, comment)
+# remain approval gates regardless of what the server allows.
+# Use a narrowly scoped token (single repo, least privilege) in the env var.
+[[servers]]
+name = "github"
+enabled = false
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env_refs = ["GITHUB_TOKEN"]
+scope = "configured-repos"
+
+# --- fetch: read public web pages ---------------------------------------
+# Public URLs only. No logins, no form submission, no PKL/company data
+# in URLs or queries (see skills/pkl-workspace).
+[[servers]]
+name = "fetch"
+enabled = false
+transport = "stdio"
+command = "uvx"
+args = ["mcp-server-fetch"]
+env_refs = []
+scope = "public-web"
+
+# --- per-agent allowlists ------------------------------------------------
+# Must match profiles/*.md `mcp:` frontmatter and config [[agents]] `mcp`.
+# An agent can only spawn servers listed here; widening is an approval gate.
+[allowlists]
+michie = ["filesystem", "github"]
+sweet = ["filesystem", "github", "fetch"]
+suro = ["filesystem", "fetch"]
+alexandra = ["fetch", "filesystem"]
+dipan = ["filesystem", "fetch"]

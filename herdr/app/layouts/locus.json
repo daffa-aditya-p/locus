@@ -1,0 +1,69 @@
+{
+  "title": "Locus — One workspace. Multiple minds.",
+  "type": "column",
+  "id": "locus-root",
+  "gap": 0,
+  "options": [
+    {
+      "id": "show_inspector",
+      "label": "Show inspector",
+      "type": "switch",
+      "default": true
+    },
+    {
+      "id": "default_view",
+      "label": "Default view",
+      "type": "choice",
+      "choices": ["Terminal", "Board", "Inbox", "Kanban", "Summary"],
+      "default": "Terminal"
+    }
+  ],
+  "children": [
+    {
+      "type": "block",
+      "id": "locus-topbar",
+      "size": { "px": 44 },
+      "resizable": false,
+      "content": { "kind": "mod", "name": "locus-topbar" }
+    },
+    {
+      "type": "row",
+      "id": "locus-main-row",
+      "size": { "weight": 1 },
+      "gap": 0,
+      "children": [
+        {
+          "type": "block",
+          "id": "locus-agents",
+          "size": { "px": 240 },
+          "min": 160,
+          "max": 360,
+          "resizable": true,
+          "content": { "kind": "mod", "name": "locus-agents" }
+        },
+        {
+          "type": "block",
+          "id": "locus-center-terminal",
+          "size": { "weight": 1 },
+          "content": { "kind": "terminal", "name": "Michie", "title": "Michie" }
+        },
+        {
+          "type": "block",
+          "id": "locus-inspector",
+          "size": { "px": 280 },
+          "min": 200,
+          "max": 420,
+          "resizable": true,
+          "content": { "kind": "mod", "name": "locus-inspector" }
+        }
+      ]
+    },
+    {
+      "type": "block",
+      "id": "locus-statusbar",
+      "size": { "px": 28 },
+      "resizable": false,
+      "content": { "kind": "mod", "name": "locus-statusbar" }
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+# UNVERIFIED against real Herdr install, API from docs audit 2026-12-31.
+# LOCUS fragment for the Herdr TUI stack (~/.config/herdr/config.toml).
+# This is a FRAGMENT to merge into an existing config, not a full config:
+# Herdr TUI works with no config, and `herdr --default-config` prints the
+# real defaults on the laptop. Only audit-documented keys are used.
+# Unknowns (commented, not guessed): tab_bar_position values, theme names,
+# keybinding overrides for LOCUS actions, exact custom-token styling syntax.
+# After merging: `herdr server reload-config` reloads most UI settings.
+
+[ui]
+# Documented: status_indicators = "symbols" (audit section 11).
+status_indicators = "symbols"
+# Documented: tab_bar_right entries {type=zoom|hostname|datetime|text|command};
+# a command entry shows the last line of its output (ESC stripped).
+# `locus status --oneline` is the PROPOSED LOCUS CLI surface (see README);
+# until the locus binary implements it, this entry will show nothing useful.
+tab_bar_right = [
+  { type = "text", text = "locus." },
+  { type = "command", command = "locus status --oneline", interval_seconds = 5 },
+  { type = "datetime", format = "%H:%M" },
+]
+# tab_bar_position = ???  # key documented, allowed values UNKNOWN in audit
+
+# Documented sidebar row layouts (audit section 11). Tokens observed:
+# state_icon, machine, workspace, tab, agent, branch, git_status, plus
+# custom $name metadata tokens reported via pane.report_agent /
+# `herdr pane report-metadata --token k=v` (exact token names for LOCUS
+# are ours to choose when the status bridge is built; not set here).
+[ui.sidebar.agents]
+rows = [["state_icon", "machine", "workspace", "tab"], ["agent"]]
+
+[ui.sidebar.spaces]
+rows = [["state_icon", "workspace"], ["branch", "git_status"]]
