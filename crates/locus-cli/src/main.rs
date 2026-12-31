@@ -4139,6 +4139,33 @@ fn agent_identity_block(agent: &locus_core::AgentProfile) -> String {
     out
 }
 
+/// Environment handed to an engine process: an allowlist, not the
+/// invoker's full env (which may hold unrelated tokens). Engine
+/// provider keys are included because the engine needs its own
+/// credential; anything else requires explicit opt-in via
+/// LOCUS_ENGINE_ENV_PASSTHROUGH=name1,name2.
+fn engine_env() -> Vec<(String, String)> {
+    const ALLOW: &[&str] = &[
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM",
+        "COLORTERM", "TMPDIR", "TZ", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+        "XDG_CACHE_HOME", "SystemRoot", "PATHEXT", "APPDATA",
+        "LOCALAPPDATA", "USERPROFILE",
+        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+        "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY",
+    ];
+    let mut names: Vec<String> = ALLOW.iter().map(|s| s.to_string()).collect();
+    if let Ok(extra) = std::env::var("LOCUS_ENGINE_ENV_PASSTHROUGH") {
+        names.extend(extra.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()));
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in std::env::vars() {
+        if names.iter().any(|n| n == &k) || k.starts_with("LC_") {
+            out.push((k, v));
+        }
+    }
+    out
+}
+
 fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
     if args.help() {
         println!("usage: locus launch [--agent ID] [--approve] [--cwd DIR] [--sandbox read-only|workspace-write] [--task ID] [--isolate] [--headless --prompt P] [--timeout SECS] [--no-memory]\n\nLaunch an agent (default: coordinator) on its engine chain,\ntrying fallbacks when a binary is missing. Interactive inherits\nstdio; headless runs via the fallback chain. The whole engine\nchain is probed in parallel first (5s budget per engine); for\nheadless, --timeout is the TOTAL budget for probe + run, and\nthe probe share is capped at half of it so the run keeps the\nrest. Interactive probing is capped at 5s per engine.\nDangerously-skip-permissions flags are never added.\n\nApproval (QA-SEC-07): spawning an autonomous agent process is a\nsensitive action, so EVERY launch (worker and coordinator alike;\nApprovalPolicy has no coordinator exemption, only the worker cap\ndoes) needs explicit `--approve`. Without it, locus prints the\nexact agent/engine-chain/cwd/sandbox that would run and exits 1\nwithout spawning anything. With it, a single-use ApprovalGrant\nbound to agent + engine chain + cwd + sandbox is minted via\nApprovalPolicy and consumed immediately before spawn. A policy or\nper-agent deny of privileged_command blocks launch even with\n--approve (config can add gates, never remove the hard floor).\n\n--cwd defaults to the current directory and must exist.\n--sandbox defaults to workspace-write (codex `-s workspace-write`,\nagy `--sandbox`); opencode has no OS sandbox and says so.\n--task ID binds the launch to an existing task: dependencies must\nbe done, assignee (if set) must match the agent, and the task is\nmarked in_progress (cap-2 enforced) just before spawn; it stays\nin_progress until `task done`/`task cancel`, even if every engine\nturns out unavailable.\n\n--isolate (requires --task; isolation is per task) runs the engine\nin a per-task git worktree or snapshot of --cwd instead of --cwd\nitself (CORE-X1: parallel workers on one repo never share a cwd);\nsee `locus worktree --help`. The approval summary shows the\nisolated path; it is created only after approval passes, and\nreused on later launches of the same task.\n\nMemory (headless only): a delimited reference-data block (pinned\ncore agent:+global, retrieved agent:+global+shared; never another\nagent's namespace) is prepended to --prompt, sized by the [memory]\ncore_tokens/retrieved_tokens budgets and secret-redacted. The\nretrieval query is the --task title when bound, else the prompt.\nThe approval summary shows memory counts only, never content.\n--no-memory opts out. Interactive launches inject nothing (no\nuniform prompt to prepend to) and the summary says so. A missing\nmemory.db launches with memory: none and creates nothing.");
@@ -4351,12 +4378,27 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         }
         cwd = actual;
     }
+    // Grant binds the exact payload: prompt hash (FNV-1a, binding
+    // not secrecy), task, mode, model, timeout — not just agent/cwd.
+    let prompt_hash = {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in prompt.as_deref().unwrap_or("").bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    };
     let grant_target = format!(
-        "launch:{}:{}:{}:{}",
+        "launch:{}:{}:{}:{}:{}:{:016x}:{}:{}:{}",
         agent.id,
         chain_label,
         cwd.display(),
-        sandbox.as_str()
+        sandbox.as_str(),
+        if headless { "headless" } else { "interactive" },
+        prompt_hash,
+        task_id.as_deref().unwrap_or("-"),
+        agent.model.as_deref().unwrap_or("-"),
+        timeout_secs
     );
     let mut grant = ApprovalGrant::new(
         ActionKind::PrivilegedCommand,
@@ -4535,7 +4577,7 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 dangerously_skip_permissions: false,
                 ..HeadlessOpts::default()
             };
-            let spec = match adapter.build_headless_command(&prompt, &opts) {
+            let mut spec = match adapter.build_headless_command(&prompt, &opts) {
                 Some(s) => s,
                 None => {
                     return AttemptOutcome::FailedBeforeSideEffects {
@@ -4543,6 +4585,8 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                     }
                 }
             };
+            spec.env = engine_env();
+            spec.env_clear = true;
             for note in &spec.notes {
                 println!("note [{}]: {note}", kind.as_str());
             }
@@ -4664,7 +4708,9 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 dangerously_skip_permissions: false,
                 ..LaunchParams::default()
             };
-            let spec = adapter.build_interactive_command(&params);
+            let mut spec = adapter.build_interactive_command(&params);
+            spec.env = engine_env();
+            spec.env_clear = true;
             for note in &spec.notes {
                 println!("note [{}]: {note}", kind.as_str());
             }

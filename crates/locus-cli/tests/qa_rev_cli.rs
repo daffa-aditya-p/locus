@@ -97,7 +97,8 @@ fn launch_cmd(home: &Path, bin_dir: &Path, record: &Path, sleep: &str, args: &[&
     let mut cmd = locus(home, args);
     cmd.env("PATH", path_env)
         .env("FAKE_RECORD", record)
-        .env("FAKE_SLEEP", sleep);
+        .env("FAKE_SLEEP", sleep)
+        .env("LOCUS_ENGINE_ENV_PASSTHROUGH", "FAKE_RECORD,FAKE_SLEEP");
     cmd
 }
 

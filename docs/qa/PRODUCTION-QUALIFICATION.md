@@ -104,3 +104,19 @@ release binary.
 Authenticated engine E2E; Herdr visual; laptop numbers; in-run
 approval/MCP/messaging/coordinator-loop design work; CI on this
 branch (parent pushes).
+
+## Audit round incorporation (security/reliability/reviewer)
+
+Fixed after independent audits: checkpoint completion bypass,
+cloneable approval grant, identity delimiter forgery, API key
+backslash/globbing/fallback semantics, bidi display names, engine
+env allowlist (passthrough opt-in), grant bound to prompt hash/
+task/mode/model/timeout, installer SHA256SUMS verification +
+link/traversal archive rejection, encrypted-backup temp 0600.
+Still open (documented, not hidden): self-asserted --approve
+(no human-presence proof), prompt in engine argv, memory-add
+trust=user poisoning surface, coordinator never shows working in
+state.json, restore WAL/TOCTOU/concurrent-connection gaps, home
+lock coverage/inode replacement, estimator divergence core vs
+memory, verify-runner orphan weakness, worktree crash journal,
+atomic-write dir fsync. These keep the verdict at candidate.

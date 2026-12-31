@@ -397,6 +397,7 @@ fn mock_headless_run_captures_json_stdout() {
         env: vec![],
         cwd: None,
         notes: vec![],
+        env_clear: false,
     };
     let out = run_command_spec(&spec, &RunOptions::default()).unwrap();
     assert!(out.success());
@@ -419,6 +420,7 @@ fn mock_failing_binary_reports_exit_code() {
         env: vec![],
         cwd: None,
         notes: vec![],
+        env_clear: false,
     };
     let out = run_command_spec(&spec, &RunOptions::default()).unwrap();
     assert_eq!(out.status_code, Some(3));
@@ -443,6 +445,7 @@ fn mock_sleeping_binary_timeout_kills_group_and_reaps_child() {
         env: vec![],
         cwd: None,
         notes: vec![],
+        env_clear: false,
     };
     let opts = RunOptions {
         timeout: Duration::from_millis(300),
@@ -472,6 +475,7 @@ fn mock_output_capture_is_bounded_with_truncation_flag() {
         env: vec![],
         cwd: None,
         notes: vec![],
+        env_clear: false,
     };
     let opts = RunOptions {
         timeout: Duration::from_secs(10),

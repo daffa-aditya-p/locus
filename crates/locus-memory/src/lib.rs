@@ -2344,6 +2344,7 @@ impl MemoryStore {
         let tmp = temp_sibling(src);
         let result = (|| -> Result<()> {
             run_age_passphrase(&age, &["-d", "-o"], &tmp, src, passphrase)?;
+            restrict_temp(&tmp);
             self.restore_from(&tmp)
         })();
         let _ = std::fs::remove_file(&tmp);
@@ -2369,6 +2370,7 @@ impl MemoryStore {
         let tmp = temp_sibling(dest);
         let result = (|| -> Result<()> {
             self.backup_to(&tmp)?;
+            restrict_temp(&tmp);
             run_age(&age, &["-r", recipient, "-o"], dest, &tmp)
         })();
         let _ = std::fs::remove_file(&tmp);
@@ -2392,11 +2394,23 @@ impl MemoryStore {
         let identity = identity_file.as_ref().to_string_lossy().into_owned();
         let result = (|| -> Result<()> {
             run_age(&age, &["-d", "-i", &identity, "-o"], &tmp, src)?;
+            restrict_temp(&tmp);
             self.restore_from(&tmp)
         })();
         let _ = std::fs::remove_file(&tmp);
         result
     }
+}
+
+/// Restrict a plaintext temp DB to owner-only (unix).
+fn restrict_temp(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn item_cost(entry: &Entry) -> usize {

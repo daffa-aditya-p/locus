@@ -117,6 +117,7 @@ fn launch_with_fake(
     locus(home, args)
         .env("PATH", path_env)
         .env("FAKE_RECORD", record)
+        .env("LOCUS_ENGINE_ENV_PASSTHROUGH", "FAKE_RECORD")
         .output()
         .unwrap()
 }

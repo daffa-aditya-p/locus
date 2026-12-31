@@ -94,6 +94,7 @@ fn launch(home: &Path, capture: &Path, path_env: &str, args: &[&str]) -> Output 
     locus(home, args)
         .env("PATH", path_env)
         .env("LOCUS_TEST_CAPTURE", capture)
+        .env("LOCUS_ENGINE_ENV_PASSTHROUGH", "LOCUS_TEST_CAPTURE")
         .output()
         .unwrap()
 }

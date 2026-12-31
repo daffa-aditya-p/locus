@@ -335,7 +335,7 @@ fn program_for_spawn(spec: &CommandSpec) -> String {
 /// killed by the watchdog (zero-dormant policy — a helper that must
 /// outlive the engine has to `setsid` itself away).
 pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
-    spawn_inner(spec, false, false)
+    spawn_inner(spec, false, spec.env_clear)
 }
 
 /// Like [`spawn_command_spec`] but stdin/stdout/stderr are inherited
@@ -352,7 +352,7 @@ pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
 /// engine's. [`run_command_spec_interactive`] forwards those signals
 /// to the engine group while it waits.
 pub fn spawn_command_spec_inherited(spec: &CommandSpec) -> io::Result<Child> {
-    spawn_inner(spec, true, false)
+    spawn_inner(spec, true, spec.env_clear)
 }
 
 fn spawn_inner(spec: &CommandSpec, inherit_stdio: bool, env_clear: bool) -> io::Result<Child> {
@@ -620,7 +620,7 @@ fn run_inner(
             output_incomplete: false,
         });
     }
-    let mut child = spawn_inner(spec, false, env_clear)?;
+    let mut child = spawn_inner(spec, false, env_clear || spec.env_clear)?;
     let pid = child.id();
     let (tx, rx) = mpsc::channel::<(bool, Vec<u8>, bool)>();
     let mut readers = 0usize;
@@ -882,6 +882,7 @@ pub fn run_program(
         env: Vec::new(),
         cwd: None,
         notes: Vec::new(),
+        env_clear: false,
     };
     run_command_spec(&spec, opts)
 }

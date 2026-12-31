@@ -259,12 +259,38 @@ else
         curl -fL --proto '=https' -o "$ARCHIVE" "$RELEASE_URL" \
             || die "download failed (does that release exist yet?): ${RELEASE_URL}"
     elif command -v wget >/dev/null 2>&1; then
-        wget -O "$ARCHIVE" "$RELEASE_URL" \
+        wget --https-only -O "$ARCHIVE" "$RELEASE_URL" \
             || die "download failed (does that release exist yet?): ${RELEASE_URL}"
     else
         die "neither curl nor wget found on PATH; download ${RELEASE_URL} manually"
     fi
-    note "note: verify the archive against SHA256SUMS from the same release before trusting it."
+    # Verify against SHA256SUMS from the same release directory;
+    # refuse to install an unverified binary.
+    SUMS_URL="${RELEASE_URL%/*}/SHA256SUMS"
+    SUMS="${TMP_DIR}/SHA256SUMS"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL --proto '=https' -o "$SUMS" "$SUMS_URL" || die "could not download SHA256SUMS; refusing unverified archive"
+    else
+        wget --https-only -O "$SUMS" "$SUMS_URL" || die "could not download SHA256SUMS; refusing unverified archive"
+    fi
+    ARCHIVE_NAME="${RELEASE_URL##*/}"
+    EXPECTED="$(awk -v n="$ARCHIVE_NAME" '$2 == n || $2 == "*" n {print $1}' "$SUMS" | head -n 1)"
+    [ -n "$EXPECTED" ] || die "SHA256SUMS has no entry for ${ARCHIVE_NAME}; refusing"
+    if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        ACTUAL="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
+    else
+        die "no sha256sum/shasum available; refusing unverified archive"
+    fi
+    [ "$ACTUAL" = "$EXPECTED" ] || die "checksum mismatch for ${ARCHIVE_NAME}; refusing to install"
+    note "checksum verified: ${ARCHIVE_NAME}"
+    if tar -tzf "$ARCHIVE" | grep -q '^/\|\.\./'; then
+        die "archive contains absolute/traversal paths; refusing"
+    fi
+    if tar -tvzf "$ARCHIVE" | grep -q '^[lh]'; then
+        die "archive contains links; refusing"
+    fi
     tar -xzf "$ARCHIVE" -C "$TMP_DIR" || die "could not unpack ${ARCHIVE} (expected a .tar.gz release archive)"
     # Archive contains one top directory locus-<tag>-<asset>/.
     BIN_SRC="$(find "$TMP_DIR" -maxdepth 2 -name "$BIN_NAME" -type f | head -n 1)"

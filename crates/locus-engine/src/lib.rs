@@ -109,6 +109,8 @@ pub struct CommandSpec {
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     pub notes: Vec<String>,
+    /// Spawn with only `env` (no inherited environment).
+    pub env_clear: bool,
 }
 
 impl CommandSpec {
@@ -119,6 +121,7 @@ impl CommandSpec {
             env: Vec::new(),
             cwd: None,
             notes: Vec::new(),
+            env_clear: false,
         }
     }
 }
@@ -481,6 +484,7 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
             env: probe_env.clone(),
             cwd: Some(probe_dir.path.clone()),
             notes: Vec::new(),
+            env_clear: false,
         };
         run_command_spec_isolated(
             &spec,
