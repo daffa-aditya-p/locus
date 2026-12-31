@@ -1,0 +1,135 @@
+# LOCUS example configuration.
+#
+# Copy to your real config location and edit. Agent entries mirror
+# profiles/*.md frontmatter; keep profile, this file, and
+# mcp/servers.example.toml allowlists in sync.
+# TOML-subset only (what the locus-core parser accepts): [sections],
+# [[array-tables]], strings, ints, bools, and string arrays.
+# No floats, no null, no inline tables, no dotted keys.
+# Secrets never appear here — reference environment variables by name.
+
+[workspace]
+# Root that agents work under. Task workspaces/worktrees are created inside.
+root = "~/workspace/locus-work"
+# Isolated PKL internship workspace (see skills/pkl-workspace).
+pkl_root = "~/workspace/locus-work/pkl"
+# Default language for conversation and reports (ISO code).
+language = "id"
+timezone = "Asia/Jakarta"
+
+[concurrency]
+# Hard cap on workers running at the same time. Michie queues the rest.
+max_concurrent_workers = 2
+# Workers may not spawn sub-workers unless a plan explicitly allows it.
+allow_sub_workers = false
+
+[memory]
+# Injected-memory recall budget per task, in tokens.
+# Parser aliases (locus-core config.rs): coordinator_budget_tokens ->
+# retrieved_tokens, worker_budget_tokens -> core_tokens. Canonical
+# core_tokens/retrieved_tokens keys win if both are present.
+coordinator_budget_tokens = 4096
+worker_budget_tokens = 2048
+# Namespace holding cross-agent facts; only the coordinator writes it.
+shared_namespace = "shared"
+
+[approval]
+# require_for_* flags map onto the core require_approval list
+# (require_for_mcp_install gates as skill_install; unknown flags error).
+# Every flag here is an approval gate: true means the action always needs
+# explicit user approval (see skills/locus-approval-gate). Turning one off
+# is a permission change and itself needs user approval.
+require_for_push = true
+require_for_merge = true
+require_for_pull_request = true
+require_for_privileged = true
+require_for_destructive = true
+require_for_outside_scope = true
+require_for_sensitive_transmission = true
+require_for_skill_install = true
+require_for_mcp_install = true
+require_for_permission_change = true
+require_for_spending = true
+
+[mcp]
+# Servers spawn per task and are torn down after; never permanent.
+on_demand = true
+# Definitions and allowlists live in mcp/servers.example.toml.
+servers_file = "mcp/servers.example.toml"
+
+# --- agents ---------------------------------------------------------------
+# model = "" means "engine default" (profile model: null). Set a model only
+# after verifying it exists on your install/account.
+# engine: agy | codex | opencode | api. Note the unresolved agy
+# third-party-launcher ToS question in docs/research/engine-clis-audit.md;
+# switch agy agents to another engine if you have not confirmed the terms.
+
+[[agents]]
+id = "michie"
+name = "Michie"
+role = "coordinator"
+specialty = "task decomposition, delegation, verification, user communication"
+language = "id"
+engine = "agy"
+fallback = "codex"
+model = ""
+profile = "profiles/michie.md"
+memory_namespace = "michie"
+skills = ["locus-handoff", "locus-approval-gate", "locus-memory", "git-worktree-isolation", "michie-briefing", "sija-tutoring", "pkl-workspace"]
+mcp = ["filesystem", "github"]
+
+[[agents]]
+id = "sweet"
+name = "Sweet"
+role = "worker"
+specialty = "software engineering"
+language = "id"
+engine = "codex"
+fallback = "opencode"
+model = ""
+profile = "profiles/sweet.md"
+memory_namespace = "sweet"
+skills = ["locus-handoff", "locus-approval-gate", "locus-memory", "git-worktree-isolation", "sweet-code-review", "pkl-workspace"]
+mcp = ["filesystem", "github", "fetch"]
+
+[[agents]]
+id = "suro"
+name = "Suro"
+role = "worker"
+specialty = "AI/ML and mathematics"
+language = "id"
+engine = "opencode"
+fallback = "codex"
+model = ""
+profile = "profiles/suro.md"
+memory_namespace = "suro"
+skills = ["locus-handoff", "locus-approval-gate", "locus-memory", "git-worktree-isolation", "suro-ml-experiments", "sija-tutoring"]
+mcp = ["filesystem", "fetch"]
+
+[[agents]]
+id = "alexandra"
+name = "Alexandra"
+role = "worker"
+specialty = "deep research"
+language = "id"
+engine = "agy"
+fallback = "opencode"
+model = ""
+profile = "profiles/alexandra.md"
+memory_namespace = "alexandra"
+skills = ["locus-handoff", "locus-approval-gate", "locus-memory", "alexandra-deep-research", "sija-tutoring"]
+mcp = ["fetch", "filesystem"]
+
+[[agents]]
+id = "dipan"
+name = "Dipan"
+role = "worker"
+specialty = "design"
+language = "id"
+engine = "agy"
+fallback = "opencode"
+model = ""
+profile = "profiles/dipan.md"
+memory_namespace = "dipan"
+skills = ["locus-handoff", "locus-approval-gate", "locus-memory", "dipan-design-review"]
+mcp = ["filesystem", "fetch"]

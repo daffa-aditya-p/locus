@@ -1,0 +1,842 @@
+//! LOCUS workspace configuration: defaults, TOML load, TOML render.
+//!
+//! Canonical TOML shape (what [`Config::to_toml_string`] emits and
+//! [`Config::from_toml_str`] reads; unknown keys are ignored for forward
+//! compatibility, wrong types/values are line-numbered errors):
+//!
+//! ```toml
+//! [workspace]
+//! name = "locus"
+//! max_concurrent_workers = 2
+//!
+//! [memory]
+//! core_tokens = 2048
+//! retrieved_tokens = 4096
+//!
+//! [messaging]
+//! max_messages_per_task = 100
+//!
+//! [approvals]
+//! require_approval = ["push", "merge", ...]
+//! deny = []
+//!
+//! [[agents]]
+//! id = "michie"
+//! name = "Michie"
+//! role = "coordinator"
+//! specialty = "..."
+//! personality = "..."
+//! language = "id"
+//! engine = "agy"
+//! fallback_engines = ["claude"]
+//! # model = "..."            # omitted when None
+//! memory_namespace = "michie"
+//! skills = []
+//! mcp_servers = []
+//! permissions = ["read", "write"]
+//! denied_actions = []
+//! ```
+//!
+//! Lenient on input: the authored example shape (`config/locus.example.toml`)
+//! is also accepted — `[concurrency] max_concurrent_workers`,
+//! `[memory] coordinator_budget_tokens` (alias of `retrieved_tokens`) /
+//! `worker_budget_tokens` (alias of `core_tokens`), `[approval]`
+//! `require_for_*` booleans (mapped onto `require_approval`; canonical
+//! `[approvals]` lists apply first, flags then add/remove), and per-agent
+//! `fallback = "codex"` / `mcp = [...]` aliases. Canonical keys win over
+//! budget aliases when both are present.
+//!
+//! Lenient on input: `max_concurrent_workers`/`workspace_name` may also be
+//! top-level keys, agents may be `[[agent]]` or `[agents.<id>]` sections,
+//! and a config with no agents at all gets the default roster. If
+//! `[approvals]` is present but a list is omitted, that list keeps its
+//! default. At most one coordinator is allowed.
+
+use crate::agent::{AgentProfile, Role};
+use crate::approval::{ActionKind, ApprovalSettings};
+use crate::toml::{parse_spanned, quote, quote_array, ConfigError, SKind, SNode};
+use std::collections::BTreeMap;
+
+/// Default cap on simultaneously active workers (coordinator exempt).
+pub const DEFAULT_MAX_CONCURRENT_WORKERS: usize = 2;
+/// Default always-loaded core memory budget, in estimated tokens.
+pub const DEFAULT_CORE_TOKENS: usize = 2048;
+/// Default retrieved-memory budget per task, in estimated tokens.
+pub const DEFAULT_RETRIEVED_TOKENS: usize = 4096;
+/// Default runaway guard: max messages logged per task.
+pub const DEFAULT_MAX_MESSAGES_PER_TASK: usize = 100;
+
+/// Memory budgets, in estimated tokens (see [`crate::estimate_tokens`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryBudgets {
+    /// Always-loaded core memory (identity, standing instructions).
+    pub core_tokens: usize,
+    /// Memory retrieved per task.
+    pub retrieved_tokens: usize,
+}
+
+impl Default for MemoryBudgets {
+    fn default() -> Self {
+        MemoryBudgets {
+            core_tokens: DEFAULT_CORE_TOKENS,
+            retrieved_tokens: DEFAULT_RETRIEVED_TOKENS,
+        }
+    }
+}
+
+/// Whole-workspace configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub workspace_name: String,
+    /// Max workers active at once (Starting/Working/Verifying/Checkpoint/
+    /// Recovering). The coordinator never counts against this.
+    pub max_concurrent_workers: usize,
+    pub memory: MemoryBudgets,
+    /// Runaway guard for the message bus, per task.
+    pub max_messages_per_task: usize,
+    pub agents: Vec<AgentProfile>,
+    pub approvals: ApprovalSettings,
+}
+
+impl Config {
+    /// The default LOCUS roster: Michie (coordinator) plus workers
+    /// Sweet, Suro, Alexandra, and Dipan. All configurable via TOML.
+    pub fn default_locus() -> Config {
+        Config {
+            workspace_name: "locus".to_string(),
+            max_concurrent_workers: DEFAULT_MAX_CONCURRENT_WORKERS,
+            memory: MemoryBudgets::default(),
+            max_messages_per_task: DEFAULT_MAX_MESSAGES_PER_TASK,
+            agents: default_agents(),
+            approvals: ApprovalSettings::default(),
+        }
+    }
+
+    /// Parse a config from TOML-subset text. See module docs for the shape.
+    pub fn from_toml_str(input: &str) -> Result<Config, ConfigError> {
+        let root = parse_spanned(input)?;
+        let mut cfg = Config::default_locus();
+        // Agents are replaced wholesale if the file defines any.
+
+        if let Some(node) = root.get("workspace_name") {
+            cfg.workspace_name = as_string(node, "workspace_name")?;
+        }
+        if let Some(node) = root.get("max_concurrent_workers") {
+            cfg.max_concurrent_workers = as_positive_usize(node, "max_concurrent_workers")?;
+        }
+        if let Some(ws) = table_of(&root, "workspace")? {
+            if let Some(node) = ws.get("name") {
+                cfg.workspace_name = as_string(node, "workspace.name")?;
+            }
+            if let Some(node) = ws.get("max_concurrent_workers") {
+                cfg.max_concurrent_workers =
+                    as_positive_usize(node, "workspace.max_concurrent_workers")?;
+            }
+        }
+        if let Some(conc) = table_of(&root, "concurrency")? {
+            if let Some(node) = conc.get("max_concurrent_workers") {
+                cfg.max_concurrent_workers =
+                    as_positive_usize(node, "concurrency.max_concurrent_workers")?;
+            }
+        }
+        if let Some(mem) = table_of(&root, "memory")? {
+            // Authored-example aliases first; canonical keys below win.
+            if let Some(node) = mem.get("worker_budget_tokens") {
+                cfg.memory.core_tokens =
+                    as_positive_usize(node, "memory.worker_budget_tokens")?;
+            }
+            if let Some(node) = mem.get("coordinator_budget_tokens") {
+                cfg.memory.retrieved_tokens =
+                    as_positive_usize(node, "memory.coordinator_budget_tokens")?;
+            }
+            if let Some(node) = mem.get("core_tokens") {
+                cfg.memory.core_tokens = as_positive_usize(node, "memory.core_tokens")?;
+            }
+            if let Some(node) = mem.get("retrieved_tokens") {
+                cfg.memory.retrieved_tokens =
+                    as_positive_usize(node, "memory.retrieved_tokens")?;
+            }
+        }
+        if let Some(msg) = table_of(&root, "messaging")? {
+            if let Some(node) = msg.get("max_messages_per_task") {
+                cfg.max_messages_per_task = as_usize(node, "messaging.max_messages_per_task")?;
+            }
+        }
+        if let Some(ap) = table_of(&root, "approvals")? {
+            if let Some(node) = ap.get("require_approval") {
+                cfg.approvals.require_approval =
+                    as_action_kinds(node, "approvals.require_approval")?;
+            }
+            if let Some(node) = ap.get("deny") {
+                cfg.approvals.deny = as_action_kinds(node, "approvals.deny")?;
+            }
+        }
+        // Authored-example shape: [approval] require_for_* = true/false.
+        // Applied after [approvals] so a flag can add/remove one kind
+        // without restating the whole list. Unknown flags are errors
+        // (a typo must not silently drop a gate). `require_for_mcp_install`
+        // has no dedicated ActionKind; installing an MCP server is
+        // installing new code/instructions, so it gates as SkillInstall
+        // and only ever adds (never removes a skill-install gate).
+        if let Some(ap) = table_of(&root, "approval")? {
+            for (key, node) in ap {
+                let Some(suffix) = key.strip_prefix("require_for_") else {
+                    continue; // forward-compatible unknown keys
+                };
+                let required = as_bool(node, &format!("approval.{key}"))?;
+                let (kind, add_only) = match suffix {
+                    "push" => (ActionKind::Push, false),
+                    "merge" => (ActionKind::Merge, false),
+                    "pull_request" | "create_pr" | "pr" => (ActionKind::CreatePr, false),
+                    "privileged" | "privileged_command" => {
+                        (ActionKind::PrivilegedCommand, false)
+                    }
+                    "destructive" | "destructive_fs" => (ActionKind::DestructiveFs, false),
+                    "outside_scope" | "outside_scope_fs" => {
+                        (ActionKind::OutsideScopeFs, false)
+                    }
+                    "sensitive_transmission" => (ActionKind::SensitiveTransmission, false),
+                    "skill_install" => (ActionKind::SkillInstall, false),
+                    "mcp_install" => (ActionKind::SkillInstall, true),
+                    "permission_change" => (ActionKind::PermissionChange, false),
+                    "spending" => (ActionKind::Spending, false),
+                    _ => {
+                        return Err(ConfigError::at_line(
+                            node.line,
+                            format!("approval.{key}: unknown approval flag"),
+                        ))
+                    }
+                };
+                if required {
+                    if !cfg.approvals.require_approval.contains(&kind) {
+                        cfg.approvals.require_approval.push(kind);
+                    }
+                } else if !add_only {
+                    cfg.approvals.require_approval.retain(|k| *k != kind);
+                }
+            }
+        }
+
+        for key in ["agents", "agent"] {
+            match root.get(key) {
+                Some(SNode {
+                    kind: SKind::Tables(list),
+                    ..
+                }) => {
+                    cfg.agents = list
+                        .iter()
+                        .map(|t| agent_from_table(t, None))
+                        .collect::<Result<_, _>>()?;
+                }
+                Some(SNode {
+                    kind: SKind::Table(map),
+                    ..
+                }) => {
+                    // [agents.<id>] sections; BTreeMap => alphabetical order.
+                    let mut agents = Vec::new();
+                    for (id, node) in map {
+                        match &node.kind {
+                            SKind::Table(t) => agents.push(agent_from_table(t, Some(id))?),
+                            _ => {
+                                return Err(ConfigError::at_line(
+                                    node.line,
+                                    format!("agents.{id} must be a table"),
+                                ))
+                            }
+                        }
+                    }
+                    cfg.agents = agents;
+                }
+                Some(SNode {
+                    kind: SKind::Arr(items),
+                    line,
+                }) => {
+                    if items.is_empty() {
+                        cfg.agents = Vec::new();
+                    } else {
+                        return Err(ConfigError::at_line(
+                            *line,
+                            format!("`{key}` must be [[{key}]] tables, not an array of values"),
+                        ));
+                    }
+                }
+                Some(node) => {
+                    return Err(ConfigError::at_line(
+                        node.line,
+                        format!("`{key}` must be [[{key}]] tables or [{key}.<id>] sections"),
+                    ))
+                }
+                None => {}
+            }
+        }
+        // Absent agents => default roster, by design.
+
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Structural validation shared by TOML loading and hand-built configs:
+    /// non-empty unique agent ids, at most one coordinator, positive caps
+    /// and budgets, parseable denied-action names.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_concurrent_workers == 0 {
+            return Err(ConfigError::msg(
+                "max_concurrent_workers must be at least 1",
+            ));
+        }
+        if self.memory.core_tokens == 0 || self.memory.retrieved_tokens == 0 {
+            return Err(ConfigError::msg("memory token budgets must be positive"));
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        let mut coordinators = 0;
+        for agent in &self.agents {
+            if agent.id.trim().is_empty() {
+                return Err(ConfigError::msg("agent id must not be empty"));
+            }
+            if seen.contains(&agent.id.as_str()) {
+                return Err(ConfigError::msg(format!(
+                    "duplicate agent id {:?}",
+                    agent.id
+                )));
+            }
+            seen.push(&agent.id);
+            if agent.is_coordinator() {
+                coordinators += 1;
+            }
+            for denied in &agent.denied_actions {
+                if ActionKind::parse(denied).is_none() {
+                    return Err(ConfigError::msg(format!(
+                        "agent {:?}: unknown denied action {denied:?}",
+                        agent.id
+                    )));
+                }
+            }
+        }
+        if coordinators > 1 {
+            return Err(ConfigError::msg(
+                "at most one coordinator agent is allowed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Render as canonical TOML. `Config::from_toml_str(&cfg.to_toml_string())`
+    /// round-trips to an equal config.
+    pub fn to_toml_string(&self) -> String {
+        let mut out = String::new();
+        if self.agents.is_empty() {
+            out.push_str("agents = []\n\n");
+        }
+        out.push_str("[workspace]\n");
+        out.push_str(&format!("name = {}\n", quote(&self.workspace_name)));
+        out.push_str(&format!(
+            "max_concurrent_workers = {}\n\n",
+            self.max_concurrent_workers
+        ));
+        out.push_str("[memory]\n");
+        out.push_str(&format!("core_tokens = {}\n", self.memory.core_tokens));
+        out.push_str(&format!(
+            "retrieved_tokens = {}\n\n",
+            self.memory.retrieved_tokens
+        ));
+        out.push_str("[messaging]\n");
+        out.push_str(&format!(
+            "max_messages_per_task = {}\n\n",
+            self.max_messages_per_task
+        ));
+        out.push_str("[approvals]\n");
+        out.push_str(&format!(
+            "require_approval = {}\n",
+            quote_array(&kind_names(&self.approvals.require_approval))
+        ));
+        out.push_str(&format!(
+            "deny = {}\n",
+            quote_array(&kind_names(&self.approvals.deny))
+        ));
+        for a in &self.agents {
+            out.push_str("\n[[agents]]\n");
+            out.push_str(&format!("id = {}\n", quote(&a.id)));
+            out.push_str(&format!("name = {}\n", quote(&a.name)));
+            out.push_str(&format!("role = {}\n", quote(a.role.as_str())));
+            out.push_str(&format!("specialty = {}\n", quote(&a.specialty)));
+            out.push_str(&format!("personality = {}\n", quote(&a.personality)));
+            out.push_str(&format!("language = {}\n", quote(&a.language)));
+            out.push_str(&format!("engine = {}\n", quote(&a.engine)));
+            out.push_str(&format!(
+                "fallback_engines = {}\n",
+                quote_array(&a.fallback_engines)
+            ));
+            if let Some(model) = &a.model {
+                out.push_str(&format!("model = {}\n", quote(model)));
+            }
+            out.push_str(&format!(
+                "memory_namespace = {}\n",
+                quote(&a.memory_namespace)
+            ));
+            out.push_str(&format!("skills = {}\n", quote_array(&a.skills)));
+            out.push_str(&format!("mcp_servers = {}\n", quote_array(&a.mcp_servers)));
+            out.push_str(&format!("permissions = {}\n", quote_array(&a.permissions)));
+            out.push_str(&format!(
+                "denied_actions = {}\n",
+                quote_array(&a.denied_actions)
+            ));
+        }
+        out
+    }
+
+    /// The coordinator profile, if one is configured.
+    pub fn coordinator(&self) -> Option<&AgentProfile> {
+        self.agents.iter().find(|a| a.is_coordinator())
+    }
+
+    /// Look up an agent by id.
+    pub fn agent(&self, id: &str) -> Option<&AgentProfile> {
+        self.agents.iter().find(|a| a.id == id)
+    }
+
+    /// All worker profiles, in config order.
+    pub fn workers(&self) -> Vec<&AgentProfile> {
+        self.agents.iter().filter(|a| !a.is_coordinator()).collect()
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config::default_locus()
+    }
+}
+
+fn kind_names(kinds: &[ActionKind]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for k in kinds {
+        let name = k.as_str().to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn default_agents() -> Vec<AgentProfile> {
+    let mut michie = AgentProfile::new("michie", "Michie", Role::Coordinator);
+    michie.specialty = "coordination, planning, delegation, verification".into();
+    michie.personality =
+        "Calm coordinator. Breaks work into small verified tasks, delegates to workers, \
+         checks results before reporting. Speaks Indonesian with the user."
+            .into();
+    michie.language = "id".into();
+    michie.fallback_engines = vec!["claude".into()];
+    michie.skills = vec!["planning".into(), "verification".into()];
+    michie.permissions = vec![
+        "read".into(),
+        "write".into(),
+        "delegate".into(),
+        "approve".into(),
+    ];
+
+    let worker = |id: &str, name: &str, specialty: &str, personality: &str, skills: &[&str]| {
+        let mut a = AgentProfile::new(id, name, Role::Worker);
+        a.specialty = specialty.into();
+        a.personality = personality.into();
+        a.language = "id".into();
+        a.fallback_engines = vec!["claude".into()];
+        a.skills = skills.iter().map(|s| s.to_string()).collect();
+        a.permissions = vec!["read".into(), "write".into(), "execute".into()];
+        a
+    };
+
+    vec![
+        michie,
+        worker(
+            "sweet",
+            "Sweet",
+            "frontend, UI, design",
+            "Detail-oriented builder for interfaces; cares about how things look and feel.",
+            &["frontend", "ui-design"],
+        ),
+        worker(
+            "suro",
+            "Suro",
+            "backend, systems, infrastructure",
+            "Pragmatic systems engineer; prefers simple, verified, boring solutions.",
+            &["backend", "systems"],
+        ),
+        worker(
+            "alexandra",
+            "Alexandra",
+            "research, analysis, writing",
+            "Thorough researcher; separates evidence from inference and cites sources.",
+            &["research", "writing"],
+        ),
+        worker(
+            "dipan",
+            "Dipan",
+            "testing, QA, verification, devops",
+            "Skeptical verifier; tries to falsify claims and reproduces bugs before fixing.",
+            &["testing", "verification"],
+        ),
+    ]
+}
+
+// --- TOML node -> typed value helpers (line-numbered type errors) ---
+
+fn table_of<'a>(
+    root: &'a BTreeMap<String, SNode>,
+    key: &str,
+) -> Result<Option<&'a BTreeMap<String, SNode>>, ConfigError> {
+    match root.get(key) {
+        None => Ok(None),
+        Some(SNode {
+            kind: SKind::Table(t),
+            ..
+        }) => Ok(Some(t)),
+        Some(node) => Err(ConfigError::at_line(
+            node.line,
+            format!("`{key}` must be a [{key}] section"),
+        )),
+    }
+}
+
+fn type_name(node: &SNode) -> &'static str {
+    match node.kind {
+        SKind::Str(_) => "string",
+        SKind::Int(_) => "integer",
+        SKind::Bool(_) => "boolean",
+        SKind::Arr(_) => "array",
+        SKind::Table(_) => "table",
+        SKind::Tables(_) => "array of tables",
+    }
+}
+
+fn as_string(node: &SNode, field: &str) -> Result<String, ConfigError> {
+    match &node.kind {
+        SKind::Str(s) => Ok(s.clone()),
+        _ => Err(ConfigError::at_line(
+            node.line,
+            format!("{field} must be a string, got {}", type_name(node)),
+        )),
+    }
+}
+
+fn as_usize(node: &SNode, field: &str) -> Result<usize, ConfigError> {
+    match &node.kind {
+        SKind::Int(i) if *i >= 0 => Ok(*i as usize),
+        SKind::Int(i) => Err(ConfigError::at_line(
+            node.line,
+            format!("{field} must not be negative, got {i}"),
+        )),
+        _ => Err(ConfigError::at_line(
+            node.line,
+            format!("{field} must be an integer, got {}", type_name(node)),
+        )),
+    }
+}
+
+fn as_positive_usize(node: &SNode, field: &str) -> Result<usize, ConfigError> {
+    let v = as_usize(node, field)?;
+    if v == 0 {
+        return Err(ConfigError::at_line(
+            node.line,
+            format!("{field} must be at least 1"),
+        ));
+    }
+    Ok(v)
+}
+
+fn as_bool(node: &SNode, field: &str) -> Result<bool, ConfigError> {
+    match &node.kind {
+        SKind::Bool(b) => Ok(*b),
+        _ => Err(ConfigError::at_line(
+            node.line,
+            format!("{field} must be a boolean, got {}", type_name(node)),
+        )),
+    }
+}
+
+fn as_string_vec(node: &SNode, field: &str) -> Result<Vec<String>, ConfigError> {
+    match &node.kind {
+        SKind::Arr(items) => items
+            .iter()
+            .map(|item| as_string(item, field))
+            .collect::<Result<_, _>>(),
+        _ => Err(ConfigError::at_line(
+            node.line,
+            format!(
+                "{field} must be an array of strings, got {}",
+                type_name(node)
+            ),
+        )),
+    }
+}
+
+fn as_action_kinds(node: &SNode, field: &str) -> Result<Vec<ActionKind>, ConfigError> {
+    let names = as_string_vec(node, field)?;
+    let mut kinds = Vec::new();
+    for name in &names {
+        match ActionKind::parse(name) {
+            Some(k) => {
+                if !kinds.contains(&k) {
+                    kinds.push(k);
+                }
+            }
+            None => {
+                return Err(ConfigError::at_line(
+                    node.line,
+                    format!("{field}: unknown action kind {name:?}"),
+                ))
+            }
+        }
+    }
+    Ok(kinds)
+}
+
+fn agent_from_table(
+    t: &BTreeMap<String, SNode>,
+    id_from_section: Option<&str>,
+) -> Result<AgentProfile, ConfigError> {
+    let id = match t.get("id") {
+        Some(node) => as_string(node, "agents.id")?,
+        None => match id_from_section {
+            Some(id) => id.to_string(),
+            None => {
+                return Err(ConfigError::msg(
+                    "[[agents]] entry is missing required `id`",
+                ))
+            }
+        },
+    };
+    if id.trim().is_empty() {
+        return Err(ConfigError::msg("agent id must not be empty"));
+    }
+    let name = match t.get("name") {
+        Some(node) => as_string(node, "agents.name")?,
+        None => id.clone(),
+    };
+    let role = match t.get("role") {
+        Some(node) => {
+            let s = as_string(node, "agents.role")?;
+            Role::parse(&s).ok_or_else(|| {
+                ConfigError::at_line(
+                    node.line,
+                    format!("agents.role must be \"coordinator\" or \"worker\", got {s:?}"),
+                )
+            })?
+        }
+        None => Role::Worker,
+    };
+
+    let mut a = AgentProfile::new(id, name, role);
+    if let Some(node) = t.get("specialty") {
+        a.specialty = as_string(node, "agents.specialty")?;
+    }
+    if let Some(node) = t.get("personality") {
+        a.personality = as_string(node, "agents.personality")?;
+    }
+    if let Some(node) = t.get("language") {
+        a.language = as_string(node, "agents.language")?;
+    }
+    if let Some(node) = t.get("engine") {
+        a.engine = as_string(node, "agents.engine")?;
+    }
+    if let Some(node) = t.get("fallback_engines") {
+        a.fallback_engines = as_string_vec(node, "agents.fallback_engines")?;
+    }
+    if a.fallback_engines.is_empty() {
+        if let Some(node) = t.get("fallback") {
+            // Authored-example alias: fallback = "codex" (single engine).
+            let f = as_string(node, "agents.fallback")?;
+            if !f.trim().is_empty() {
+                a.fallback_engines = vec![f];
+            }
+        }
+    }
+    if let Some(node) = t.get("model") {
+        let m = as_string(node, "agents.model")?;
+        a.model = if m.trim().is_empty() { None } else { Some(m) };
+    }
+    if let Some(node) = t.get("memory_namespace") {
+        a.memory_namespace = as_string(node, "agents.memory_namespace")?;
+    }
+    if let Some(node) = t.get("skills") {
+        a.skills = as_string_vec(node, "agents.skills")?;
+    }
+    if let Some(node) = t.get("mcp_servers") {
+        a.mcp_servers = as_string_vec(node, "agents.mcp_servers")?;
+    }
+    if a.mcp_servers.is_empty() {
+        if let Some(node) = t.get("mcp") {
+            a.mcp_servers = as_string_vec(node, "agents.mcp")?;
+        }
+    }
+    if let Some(node) = t.get("permissions") {
+        a.permissions = as_string_vec(node, "agents.permissions")?;
+    }
+    if let Some(node) = t.get("denied_actions").or_else(|| t.get("deny")) {
+        // Validate names now so typos fail at load, with a line number.
+        let kinds = as_action_kinds(node, "agents.denied_actions")?;
+        a.denied_actions = kind_names(&kinds);
+    }
+    Ok(a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_michie_plus_four_workers() {
+        let cfg = Config::default_locus();
+        assert_eq!(cfg.workspace_name, "locus");
+        assert_eq!(cfg.max_concurrent_workers, 2);
+        assert_eq!(cfg.memory.core_tokens, 2048);
+        assert_eq!(cfg.memory.retrieved_tokens, 4096);
+        let ids: Vec<&str> = cfg.agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["michie", "sweet", "suro", "alexandra", "dipan"]);
+        let michie = cfg.coordinator().unwrap();
+        assert_eq!(michie.name, "Michie");
+        assert_eq!(michie.language, "id");
+        assert_eq!(cfg.workers().len(), 4);
+        assert!(cfg.workers().iter().all(|w| !w.specialty.is_empty()));
+        assert_eq!(cfg.approvals.require_approval.len(), 10);
+        assert!(cfg.approvals.deny.is_empty());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn roundtrip_defaults() {
+        let cfg = Config::default_locus();
+        let text = cfg.to_toml_string();
+        let back = Config::from_toml_str(&text).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn roundtrip_custom_with_model_and_escapes() {
+        let mut cfg = Config::default_locus();
+        cfg.workspace_name = "my \"quoted\" ws".into();
+        cfg.max_concurrent_workers = 3;
+        cfg.agents[1].model = Some("some-model".into());
+        cfg.agents[1].denied_actions = vec!["push".into(), "spending".into()];
+        cfg.approvals.deny = vec![ActionKind::SkillInstall];
+        let back = Config::from_toml_str(&cfg.to_toml_string()).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn roundtrip_empty_roster() {
+        let mut cfg = Config::default_locus();
+        cfg.agents.clear();
+        let back = Config::from_toml_str(&cfg.to_toml_string()).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn parse_partial_config_keeps_defaults() {
+        let cfg = Config::from_toml_str(
+            "[workspace]\nname = \"kelas\"\n[memory]\ncore_tokens = 1024\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.workspace_name, "kelas");
+        assert_eq!(cfg.memory.core_tokens, 1024);
+        assert_eq!(cfg.memory.retrieved_tokens, 4096);
+        assert_eq!(cfg.agents.len(), 5, "no agents in file => default roster");
+    }
+
+    #[test]
+    fn parse_custom_agents() {
+        let cfg = Config::from_toml_str(
+            "max_concurrent_workers = 1\n\
+             [[agents]]\nid = \"michie\"\nname = \"Michie\"\nrole = \"coordinator\"\n\
+             [[agents]]\nid = \"suro\"\nname = \"Suro\"\nengine = \"codex\"\n\
+             fallback_engines = [\"agy\"]\nskills = [\"backend\"]\ndenied_actions = [\"push\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.max_concurrent_workers, 1);
+        assert_eq!(cfg.agents.len(), 2);
+        let suro = cfg.agent("suro").unwrap();
+        assert_eq!(suro.engine, "codex");
+        assert_eq!(suro.engine_chain(), vec!["codex", "agy"]);
+        assert_eq!(suro.denied_actions, vec!["push"]);
+        assert_eq!(suro.memory_namespace, "suro");
+    }
+
+    #[test]
+    fn parse_agent_sections() {
+        let cfg = Config::from_toml_str(
+            "[agents.michie]\nname = \"Michie\"\nrole = \"coordinator\"\n[agents.sweet]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.coordinator().unwrap().id, "michie");
+        assert!(cfg.agent("sweet").is_some());
+    }
+
+    #[test]
+    fn errors_have_line_numbers() {
+        // Type error on line 3.
+        let e = Config::from_toml_str("[workspace]\nname = \"x\"\nmax_concurrent_workers = \"two\"\n")
+            .unwrap_err();
+        assert_eq!(e.line, Some(3), "{e}");
+        // Bad role.
+        let e = Config::from_toml_str("[[agents]]\nid = \"a\"\nrole = \"boss\"\n").unwrap_err();
+        assert_eq!(e.line, Some(3), "{e}");
+        // Zero cap.
+        let e = Config::from_toml_str("[workspace]\nmax_concurrent_workers = 0\n").unwrap_err();
+        assert_eq!(e.line, Some(2), "{e}");
+        // Unknown approval kind.
+        let e = Config::from_toml_str("[approvals]\ndeny = [\"yolo\"]\n").unwrap_err();
+        assert_eq!(e.line, Some(2), "{e}");
+        // Syntax error.
+        let e = Config::from_toml_str("this is not toml\n").unwrap_err();
+        assert_eq!(e.line, Some(1), "{e}");
+    }
+
+    #[test]
+    fn parse_authored_example_shape() {
+        // Mirrors config/locus.example.toml (aliases must stay meaningful).
+        let cfg = Config::from_toml_str(
+            "[workspace]\nroot = \"~/workspace/locus-work\"\nlanguage = \"id\"\n\
+             [concurrency]\nmax_concurrent_workers = 2\nallow_sub_workers = false\n\
+             [memory]\ncoordinator_budget_tokens = 4096\nworker_budget_tokens = 2048\n\
+             shared_namespace = \"shared\"\n\
+             [approval]\nrequire_for_push = true\nrequire_for_merge = false\n\
+             require_for_pull_request = true\nrequire_for_mcp_install = true\n\
+             require_for_spending = true\n\
+             [[agents]]\nid = \"michie\"\nrole = \"coordinator\"\nengine = \"agy\"\n\
+             fallback = \"codex\"\nmodel = \"\"\nprofile = \"profiles/michie.md\"\n\
+             mcp = [\"filesystem\", \"github\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.max_concurrent_workers, 2);
+        assert_eq!(cfg.memory.core_tokens, 2048);
+        assert_eq!(cfg.memory.retrieved_tokens, 4096);
+        assert!(cfg.approvals.require_approval.contains(&ActionKind::Push));
+        assert!(!cfg.approvals.require_approval.contains(&ActionKind::Merge));
+        assert!(cfg.approvals.require_approval.contains(&ActionKind::CreatePr));
+        assert!(cfg.approvals.require_approval.contains(&ActionKind::SkillInstall));
+        let michie = cfg.coordinator().unwrap();
+        assert_eq!(michie.fallback_engines, vec!["codex"]);
+        assert_eq!(michie.mcp_servers, vec!["filesystem", "github"]);
+        assert_eq!(michie.model, None);
+        // Canonical budget keys win over aliases; typo'd flag errors.
+        let cfg = Config::from_toml_str(
+            "[memory]\nworker_budget_tokens = 111\ncore_tokens = 222\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.memory.core_tokens, 222);
+        assert!(Config::from_toml_str("[approval]\nrequire_for_yolo = true\n").is_err());
+        assert!(Config::from_toml_str("[approval]\nrequire_for_push = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn validation_rejects_dup_ids_and_two_coordinators() {
+        let e = Config::from_toml_str("[[agents]]\nid = \"a\"\n[[agents]]\nid = \"a\"\n")
+            .unwrap_err();
+        assert!(e.message.contains("duplicate"), "{e}");
+        let e = Config::from_toml_str(
+            "[[agents]]\nid = \"a\"\nrole = \"coordinator\"\n\
+             [[agents]]\nid = \"b\"\nrole = \"coordinator\"\n",
+        )
+        .unwrap_err();
+        assert!(e.message.contains("coordinator"), "{e}");
+    }
+}
