@@ -679,6 +679,12 @@ fn acquire_home_lock_unix(path: &Path) -> CliResult<HomeLock> {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
 
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(CliError::runtime(format!(
+            "lock file {} is a symlink; remove it (refusing to follow)",
+            path.display()
+        )));
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     // Inode replacement: file lock bisa di-unlink+diganti (atau
     // symlink ditanam) selagi kita menunggu/membuka; flock pada
@@ -1990,29 +1996,41 @@ fn combined_worker_count_excluding(
 /// launch coordinator kedua saat satu berjalan tetap boleh (presence
 /// sudah menunjukkan working dari holder pertama).
 struct CoordinatorPresence {
+    path: PathBuf,
     #[cfg(unix)]
     _file: std::fs::File,
     #[cfg(not(unix))]
-    path: PathBuf,
-    #[cfg(not(unix))]
     token: String,
 }
-#[cfg(not(unix))]
 impl Drop for CoordinatorPresence {
     fn drop(&mut self) {
+        #[cfg(not(unix))]
         release_slot_file(&self.path, &self.token);
+        #[cfg(unix)]
+        {
+            // File per-pid milik sendiri; hapus hanya bila inode
+            // masih yang kita flock (bukan pengganti/symlink).
+            if lock_inode_matches(&self._file, &self.path) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
     }
 }
 
 fn coordinator_presence_path(home: &Path) -> PathBuf {
-    home.join(".coordinator.lock")
+    // Per-proses: dua launch coordinator bersamaan masing-masing
+    // terlihat working; yang pertama selesai tidak membuat state
+    // idle selagi yang kedua jalan.
+    home.join(format!(".coordinator-{}.lock", std::process::id()))
 }
 
-/// Coba pegang presence; None bila launch coordinator lain sudah
-/// memegangnya (bukan error).
 fn acquire_coordinator_presence(home: &Path, agent_id: &str) -> Option<CoordinatorPresence> {
     ensure_home(home).ok()?;
     let path = coordinator_presence_path(home);
+    // Symlink tanaman tidak diikuti (truncation target).
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::io::{Seek, SeekFrom, Write};
@@ -2020,11 +2038,11 @@ fn acquire_coordinator_presence(home: &Path, agent_id: &str) -> Option<Coordinat
             .read(true).write(true).create(true).truncate(false)
             .open(&path).ok()?;
         match try_flock(&file) {
-            Ok(true) => {
+            Ok(true) if lock_inode_matches(&file, &path) => {
                 let _ = file.set_len(0);
                 let _ = file.seek(SeekFrom::Start(0));
                 let _ = writeln!(file, "{agent_id}");
-                Some(CoordinatorPresence { _file: file })
+                Some(CoordinatorPresence { path, _file: file })
             }
             _ => None,
         }
@@ -2044,33 +2062,44 @@ fn acquire_coordinator_presence(home: &Path, agent_id: &str) -> Option<Coordinat
     }
 }
 
-/// Id coordinator bila presence sedang dipegang launch hidup.
+/// Id coordinator bila ada presence launch hidup (file per-pid).
 fn live_coordinator(home: &Path) -> Option<String> {
-    let path = coordinator_presence_path(home);
-    #[cfg(unix)]
-    {
-        let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).ok()?;
-        match try_flock(&file) {
-            Ok(false) => {
+    let entries = std::fs::read_dir(home).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(".coordinator-") && name.ends_with(".lock")) {
+            continue;
+        }
+        let path = entry.path();
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path)
+            else {
+                continue;
+            };
+            if matches!(try_flock(&file), Ok(false)) {
                 let (agent, _) = parse_slot_content(
                     &std::fs::read_to_string(&path).unwrap_or_default(),
                 );
-                if agent == "?" { None } else { Some(agent) }
+                if agent != "?" {
+                    return Some(agent);
+                }
             }
-            _ => None,
+        }
+        #[cfg(not(unix))]
+        {
+            let (agent, _) =
+                parse_slot_content(&std::fs::read_to_string(&path).unwrap_or_default());
+            if agent != "?" {
+                return Some(agent);
+            }
         }
     }
-    #[cfg(not(unix))]
-    {
-        if path.exists() {
-            let (agent, _) = parse_slot_content(
-                &std::fs::read_to_string(&path).unwrap_or_default(),
-            );
-            if agent == "?" { None } else { Some(agent) }
-        } else {
-            None
-        }
-    }
+    None
 }
 
 fn acquire_worker_slot(
@@ -2087,6 +2116,14 @@ fn acquire_worker_slot(
             #[cfg(unix)]
             {
                 use std::io::{Seek, SeekFrom, Write};
+                if std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(CliError::runtime(format!(
+                        "worker slot {} is a symlink; refusing to follow it",
+                        path.display()
+                    )));
+                }
                 let mut file = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -2095,7 +2132,7 @@ fn acquire_worker_slot(
                     .open(&path)
                     .map_err(|e| io_err(&format!("open {}", path.display()), e))?;
                 match try_flock(&file) {
-                    Ok(true) => {
+                    Ok(true) if lock_inode_matches(&file, &path) => {
                         let _ = file.set_len(0);
                         let _ = file.seek(SeekFrom::Start(0));
                         let _ = writeln!(file, "{agent_id}");
@@ -4486,7 +4523,18 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         Vec::new()
     };
     let mcp_label = if args.has("mcp") {
-        mcp_servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+        mcp_servers
+            .iter()
+            .map(|s| match &s.transport {
+                locus_engine::McpTransport::Stdio { command, args, .. } => {
+                    format!("{} ({} {})", s.name, command, args.join(" "))
+                }
+                locus_engine::McpTransport::Http { url, .. } => {
+                    format!("{} ({})", s.name, url)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     } else {
         "none (pass --mcp to inject allowlisted servers)".to_string()
     };
@@ -4589,6 +4637,11 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         task_id.as_deref().unwrap_or("-"),
         agent.model.as_deref().unwrap_or("-"),
         timeout_secs
+    );
+    let grant_target = format!(
+        "{grant_target}:mcp={}:shims={}",
+        mcp_servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(","),
+        !args.has("no-approval-shims")
     );
     let mut grant = ApprovalGrant::new(
         ActionKind::PrivilegedCommand,
@@ -4716,6 +4769,11 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         let outcome = FallbackChain::new(kinds).run_with_fallback(checkpoint, |kind, _cp| {
             let adapter = adapter_for(kind);
             if kind == EngineKind::ExternalApi {
+                if !mcp_servers.is_empty() {
+                    return AttemptOutcome::FailedBeforeSideEffects {
+                        error: "--mcp: engine api tidak punya dialek MCP; server tidak diinjeksi".into(),
+                    };
+                }
                 let config = match ApiConfig::from_env(model.as_deref()) {
                     Ok(c) => c,
                     Err(e) => {
@@ -5550,7 +5608,8 @@ mod tests {
         let presence = acquire_coordinator_presence(&dir, "coordinator");
         assert!(presence.is_some());
         assert_eq!(live_coordinator(&dir).as_deref(), Some("coordinator"));
-        // Launch kedua tidak error, presence tetap satu holder.
+        // File per-pid: acquire kedua proses yang sama membuka file
+        // yang sama dan flock-nya ditolak kernel (sudah dipegang).
         assert!(acquire_coordinator_presence(&dir, "coordinator").is_none());
         drop(presence);
         assert_eq!(live_coordinator(&dir), None);

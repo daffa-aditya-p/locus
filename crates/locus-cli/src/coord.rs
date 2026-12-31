@@ -361,10 +361,16 @@ pub fn cmd_coordinate(home: &Path, rest: &[String]) -> CliResult<()> {
                 break;
             }
             let title = rec.task.title.clone();
-            let best = idle
-                .iter()
-                .max_by_key(|a| route_score(&title, &a.specialty, &a.skills))
-                .unwrap();
+            // Skor tertinggi; tie-break urutan roster (yang pertama).
+            let mut best = idle[0];
+            let mut best_score = route_score(&title, &best.specialty, &best.skills);
+            for a in &idle[1..] {
+                let score = route_score(&title, &a.specialty, &a.skills);
+                if score > best_score {
+                    best = a;
+                    best_score = score;
+                }
+            }
             let worker = best.id.clone();
             let task_id = rec.task.id.clone();
             records[i].task.assignee = Some(worker.clone());
@@ -397,7 +403,6 @@ pub fn cmd_coordinate(home: &Path, rest: &[String]) -> CliResult<()> {
         println!("[dry-run] nothing saved");
         return Ok(());
     }
-    save_tasks(home, &records)?;
     for (task_id, worker, title) in &assignments {
         // Pesan assignment; cap per task bisa menolak (task sudah
         // penuh pesan) — assignment tetap sah, kegagalan dicatat.
@@ -414,7 +419,10 @@ pub fn cmd_coordinate(home: &Path, rest: &[String]) -> CliResult<()> {
             Err(e) => eprintln!("locus: warning: assignment message for {task_id} not logged: {e}"),
         }
     }
+    // Pesan dulu, baru task: kegagalan di tengah tidak meninggalkan
+    // assignment tanpa pesan yang tidak bisa di-retry.
     save_messages(home, &messages)?;
+    save_tasks(home, &records)?;
     write_state_best_effort(home, &cfg, Some(&records), None);
     println!(
         "coordinate: {} assignment(s) saved; launch each worker with `locus launch --agent <id> --task <id> --approve`",

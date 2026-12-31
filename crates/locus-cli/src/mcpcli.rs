@@ -21,7 +21,7 @@ use locus_core::{parse_toml, Config, TomlValue};
 use locus_engine::{render_mcp_config, EngineKind, McpServer, McpTransport};
 
 use crate::{
-    atomic_write, clean, ensure_home, io_err, load_config, parse_args, root_tables, table_str,
+    clean, ensure_home, io_err, load_config, parse_args, root_tables, table_str,
     CliError, CliResult,
 };
 
@@ -214,6 +214,11 @@ pub fn mcp_env_refs(home: &Path, servers: &[McpServer]) -> Vec<String> {
                     out.push(name.clone());
                 }
             }
+            if let Some(var) = &def.bearer_token_env_var {
+                if !out.contains(var) {
+                    out.push(var.clone());
+                }
+            }
         }
     }
     out
@@ -326,16 +331,39 @@ pub fn apply_mcp(
             } else {
                 cwd.join(".opencode").join("opencode.jsonc")
             };
-            if path.exists() {
-                return Err(CliError::runtime(format!(
-                    "--mcp: {} sudah ada; menolak menimpa config workspace yang ada",
-                    path.display()
-                )));
-            }
             if let Some(parent) = path.parent() {
+                if std::fs::symlink_metadata(parent)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(CliError::runtime(format!(
+                        "--mcp: {} adalah symlink; menolak menulis config lewat symlink",
+                        parent.display()
+                    )));
+                }
                 ensure_home(parent)?;
             }
-            atomic_write(&path, &contents)?;
+            // create_new: atomik menolak file yang sudah ada
+            // (termasuk yang muncul di jendela race / symlink).
+            {
+                use std::io::Write;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut f = opts.open(&path).map_err(|e| {
+                    CliError::runtime(format!(
+                        "--mcp: {} sudah ada atau tidak bisa dibuat ({e}); menolak menimpa config workspace",
+                        path.display()
+                    ))
+                })?;
+                f.write_all(contents.as_bytes())
+                    .map_err(|e| io_err(&format!("write {}", path.display()), e))?;
+                f.sync_all()
+                    .map_err(|e| io_err(&format!("sync {}", path.display()), e))?;
+            }
             Ok(Some(McpFileGuard { path, contents }))
         }
         EngineKind::ExternalApi => Err(CliError::runtime(
