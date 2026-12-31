@@ -16,8 +16,12 @@ Repository: <https://github.com/daffa-aditya-p/locus>
 
 ## Status — read this first
 
-**Early development. Not yet verified on a real Herdr install or real
-engine CLIs.**
+**Release candidate / partial — not production-ready.** The
+deterministic core (tasks, memory, approval-gated launch, verifier,
+isolation) is tested; authenticated-engine E2E and Herdr visual
+verification are still blocked. See
+[`docs/qa/PRODUCTION-QUALIFICATION.md`](docs/qa/PRODUCTION-QUALIFICATION.md)
+for the capability matrix and exact blockers.
 
 The research audits in [`docs/research/`](docs/research/) are based on
 vendor documentation (plus local `--help` output for one `codex` build).
@@ -41,7 +45,7 @@ LOCUS centralizes that into one workspace:
   runs while it has a task (zero dormant).
 - **Small by design.** Max **2 workers concurrently**. A queue, not a
   swarm. Sized for one student's laptop, not a server fleet.
-- **Memory you can read.** Curated Markdown files plus a SQLite FTS5 index
+- **Memory you can read.** SQLite FTS5 store with Markdown export-core
   for search — no opaque vector store required, no LLM in the retrieval
   path.
 - **Bring your engine.** Workers run on existing agent CLIs (`agy`,
@@ -215,8 +219,9 @@ instead of assuming. Configuration and state live under `~/.locus/`.
 5. **Capability detection, not version trust.** Engine CLIs change flags
    fast. LOCUS probes `--version`/`--help` and degrades explicitly rather
    than passing flags "because the docs said so".
-6. **Memory is files.** Bounded, human-readable Markdown is the source of
-   truth; SQLite FTS5 is a rebuildable search index over it.
+6. **Memory you can export.** SQLite FTS5 is the store today;
+   `memory export-core` renders bounded Markdown. (Markdown-as-source
+   with rebuildable index is a design target, not current behavior.)
 7. **Simple install, simple launch.** The goal is: install Herdr, build
    or download `locus`, `locus init`, `locus launch`. Not yet achieved or
    verified — it is the packaging target in
