@@ -595,21 +595,30 @@ fn load_config(home: &Path) -> CliResult<(Config, String)> {
 /// exclusion. It persists between runs holding the last holder's pid
 /// (diagnostics only; liveness is never inferred from it on Unix).
 ///
-/// Non-Unix (Windows): create_new spinlock as before — atomic file
-/// creation is the lock, a dead holder pid (via `tasklist`, only on
-/// contention) or a lock older than 30s is broken as stale, and the
-/// file is removed on drop.
+/// Non-Unix (Windows): create_new spinlock — atomic file creation
+/// is the lock. The holder immediately writes `"<pid> <token>"`
+/// (token unique per acquisition, so pid reuse cannot make two
+/// holders' contents equal). A stale lock (dead holder pid via
+/// `tasklist`, only on contention; empty/garbage content older
+/// than 2s; or age over 30s) is broken by atomic claim-by-rename
+/// (see [`claim_stale_lock`]), never by a bare `remove_file` of
+/// the lock path: two contenders that both judged the same lock
+/// stale used to race `remove_file` + `create_new`, and the loser
+/// could delete the winner's freshly created live lock. Drop
+/// likewise only removes the file if its token is still ours.
 struct HomeLock {
     #[cfg(unix)]
     _file: std::fs::File,
     #[cfg(not(unix))]
     path: PathBuf,
+    #[cfg(not(unix))]
+    token: String,
 }
 
 #[cfg(not(unix))]
 impl Drop for HomeLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        release_lock_file(&self.path, &self.token);
     }
 }
 
@@ -689,6 +698,35 @@ fn tasklist_contains_pid(output: &str, pid: u32) -> bool {
         .any(|line| line.split_whitespace().any(|tok| tok == pid))
 }
 
+/// Holder pid from lock content `"<pid> <token>"` (legacy files
+/// hold just `"<pid>"`). First whitespace-separated token only.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn lock_holder_pid(content: &str) -> Option<u32> {
+    content.split_whitespace().next()?.parse().ok()
+}
+
+/// Acquisition token from lock content `"<pid> <token>"`, if any.
+/// Legacy pid-only files have none.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn lock_token(content: &str) -> Option<&str> {
+    content.split_whitespace().nth(1)
+}
+
+/// Unique-per-acquisition token: pid + wall-clock nanos + process
+/// counter. Two holders (even with a reused pid) never write the
+/// same content, which is what makes the claim-verify and
+/// drop-ownership checks below meaningful.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn new_lock_token() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
 /// A lock file whose content is empty/unparseable for over 2s is
 /// stale: the holder writes its pid immediately after create_new,
 /// so content still missing after 2s means it was killed between
@@ -696,10 +734,137 @@ fn tasklist_contains_pid(output: &str, pid: u32) -> bool {
 /// 30s mtime window would outlast the 10s waiter deadline.
 #[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
 fn lock_content_is_stale(content: Option<&str>, age: Duration) -> bool {
-    let parseable = content
-        .map(|s| s.trim().parse::<u32>().is_ok())
-        .unwrap_or(false);
+    let parseable = content.and_then(lock_holder_pid).is_some();
     !parseable && age > Duration::from_secs(2)
+}
+
+/// What a contender observed when it judged a lock stale. The
+/// claim is only valid for exactly this file: same content AND
+/// same mtime. Content alone is not enough — an empty stale lock
+/// and a fresh lock whose holder has not written its pid yet both
+/// read as `""`, but the fresh one's mtime is seconds newer (the
+/// empty lock was only judged stale past the 2s window).
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LockSnapshot {
+    content: Option<String>,
+    modified: Option<SystemTime>,
+}
+
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn lock_snapshot(path: &Path) -> LockSnapshot {
+    LockSnapshot {
+        content: std::fs::read_to_string(path).ok(),
+        modified: std::fs::metadata(path).and_then(|m| m.modified()).ok(),
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+#[derive(Debug, PartialEq, Eq)]
+enum StaleClaim {
+    /// We atomically renamed the judged-stale file away and
+    /// verified it is the same file; it is deleted. Retry
+    /// create_new.
+    Claimed,
+    /// Someone else claimed/removed it first (rename found
+    /// nothing, or a transient sharing violation). Retry the
+    /// whole acquire loop; the winner may already hold a fresh
+    /// lock, which we must then simply wait on.
+    LostRace,
+    /// We renamed a *different* file than the one judged stale —
+    /// a fresh live lock created after our judgment (the old
+    /// remove_file race deleted exactly this file). It has been
+    /// restored to the lock path if that was still free; if a
+    /// third lock already occupied the path, the displaced file
+    /// was deleted rather than overwriting the occupant (that
+    /// holder's exclusion was already broken by our grab; its
+    /// drop token-check will not delete the occupant). Retry the
+    /// acquire loop and wait on whoever holds the path now.
+    RestoredMismatch,
+}
+
+/// Atomically claim a lock judged stale, by renaming it to a
+/// unique sibling name. Rename is atomic: of N contenders that
+/// all judged the same lock stale, exactly one rename succeeds;
+/// the rest get NotFound (the winner then creates its fresh lock
+/// at the path — a loser's rename, if it runs after that, grabs
+/// the fresh lock instead, which the snapshot verification below
+/// catches and restores). This replaces the old
+/// `remove_file(path)` stale-break, where a slow contender could
+/// delete the winner's live lock outright and a third process
+/// could then enter concurrently with the winner.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn claim_stale_lock(path: &Path, judged: &LockSnapshot) -> StaleClaim {
+    let claim_path = path.with_extension(format!("stale.{}", new_lock_token()));
+    if std::fs::rename(path, &claim_path).is_err() {
+        // NotFound: another contender claimed it (or the holder
+        // dropped it). Sharing violation: a handle is open on it
+        // (e.g. the fresh holder still writing its pid). Either
+        // way we did not claim anything; retry from the top.
+        return StaleClaim::LostRace;
+    }
+    if &lock_snapshot(&claim_path) == judged {
+        let _ = std::fs::remove_file(&claim_path);
+        return StaleClaim::Claimed;
+    }
+    // Mismatch: we grabbed a different (fresh) lock. Restore it
+    // without ever overwriting whatever may now sit at `path`:
+    // hard_link fails atomically if the path is occupied, unlike
+    // rename, which would replace the occupant on both Windows
+    // (MOVEFILE_REPLACE_EXISTING) and Unix.
+    let restored = std::fs::hard_link(&claim_path, path).is_ok()
+        || (!path.exists() && std::fs::rename(&claim_path, path).is_ok());
+    if restored {
+        // If hard_link restored it, the claim name is a second
+        // link to the same file; remove just that name. (After a
+        // rename-restore the claim name no longer exists.)
+        let _ = std::fs::remove_file(&claim_path);
+    } else {
+        // Path occupied by a third lock, or restore failed:
+        // delete the displaced file rather than litter or clobber.
+        let _ = std::fs::remove_file(&claim_path);
+    }
+    StaleClaim::RestoredMismatch
+}
+
+/// Remove a create_new lock/slot file only if `is_ours` accepts
+/// its content, via claim-by-rename: a bare read-then-remove
+/// could delete a fresh holder's file if we were stale-broken /
+/// manually deleted and replaced between the read and the
+/// remove. A displaced file that is not ours is restored if the
+/// path is still free, never overwriting an occupant (hard_link
+/// fails atomically if occupied, unlike rename). Returns true
+/// if our file was removed.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock/slot non-Unix
+fn release_owned_file(path: &Path, is_ours: impl Fn(&str) -> bool) -> bool {
+    let claim_path = path.with_extension(format!("stale.{}", new_lock_token()));
+    if std::fs::rename(path, &claim_path).is_err() {
+        return false; // already gone / claimed by a contender
+    }
+    let ours = std::fs::read_to_string(&claim_path)
+        .map(|text| is_ours(&text))
+        .unwrap_or(false);
+    if ours {
+        let _ = std::fs::remove_file(&claim_path);
+        return true;
+    }
+    let _ = std::fs::hard_link(&claim_path, path).or_else(|_| {
+        if path.exists() {
+            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+        } else {
+            std::fs::rename(&claim_path, path)
+        }
+    });
+    let _ = std::fs::remove_file(&claim_path);
+    false
+}
+
+/// Home-lock drop: ours iff the token matches. A file with no
+/// token (legacy/manual) is never removed by us — we always
+/// write one.
+#[cfg_attr(unix, allow(dead_code))] // dipakai lock non-Unix
+fn release_lock_file(path: &Path, token: &str) -> bool {
+    release_owned_file(path, |text| lock_token(text) == Some(token))
 }
 
 #[cfg(not(unix))]
@@ -717,23 +882,33 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
         {
             Ok(mut f) => {
                 use std::io::Write;
-                let _ = writeln!(f, "{}", std::process::id());
+                // Pid + unique token, written immediately: the
+                // token is our ownership proof for drop and the
+                // contenders' claim verification.
+                let token = new_lock_token();
+                let _ = writeln!(f, "{} {token}", std::process::id());
                 return Ok(HomeLock {
                     path: path.to_path_buf(),
+                    token,
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let content = std::fs::read_to_string(path).ok();
-                let age = std::fs::metadata(path)
-                    .and_then(|m| m.modified())
-                    .ok()
+                // Snapshot exactly what we judge: the stale claim
+                // below only deletes the file if it still matches
+                // this snapshot after the atomic rename.
+                let snapshot = lock_snapshot(path);
+                let content = snapshot.content.clone();
+                let age = snapshot
+                    .modified
                     .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
                     .unwrap_or_default();
                 // Holder killed between create_new and writing its
                 // pid leaves an empty lock; that (or garbage) older
                 // than 2s is stale, not a live holder.
                 if lock_content_is_stale(content.as_deref(), age) {
-                    let _ = std::fs::remove_file(path);
+                    if claim_stale_lock(path, &snapshot) != StaleClaim::Claimed {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     continue;
                 }
                 // Holder killed (crash test does kill -9): if the pid
@@ -743,9 +918,7 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
                 // yet. Windows: tasklist (only on contention, at
                 // most every 500ms); other non-Unix OSes fall back
                 // to the mtime stale check below.
-                let holder_pid = content
-                    .as_deref()
-                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let holder_pid = content.as_deref().and_then(lock_holder_pid);
                 let holder_dead = match holder_pid {
                     Some(pid) if pid == std::process::id() => true,
                     Some(pid)
@@ -774,12 +947,10 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
                     }
                     _ => false,
                 };
-                if holder_dead {
-                    let _ = std::fs::remove_file(path);
-                    continue;
-                }
-                if age > Duration::from_secs(30) {
-                    let _ = std::fs::remove_file(path);
+                if holder_dead || age > Duration::from_secs(30) {
+                    if claim_stale_lock(path, &snapshot) != StaleClaim::Claimed {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     continue;
                 }
                 if std::time::Instant::now() >= deadline {
@@ -791,7 +962,7 @@ fn acquire_home_lock_create_new(path: &Path) -> CliResult<HomeLock> {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            // Windows: after remove_file of a dead holder's lock the
+            // Windows: after a stale claim deletes a dead holder's lock the
             // name can be delete-pending (a scanner/waiter still has
             // it open), so create_new gets ACCESS_DENIED instead of
             // AlreadyExists. That transient clears in well under
@@ -1480,18 +1651,37 @@ const STATE_FRESH_SECS: i64 = 120;
 /// on kill -9, same reasoning as HomeLock). The file content is the
 /// agent id, trusted only while the flock is held. Non-Unix falls
 /// back to create_new files removed on drop (a killed holder can
-/// leave a stale slot there; delete the file to recover).
+/// leave a stale slot there; delete the file to recover — there
+/// is deliberately no stale-break for slots, a launch may run
+/// arbitrarily long, unlike the short home-lock commands). The
+/// non-Unix slot carries an ownership token line and drop only
+/// removes the file if the token is still ours, so manually
+/// deleting a live slot and another launch taking it cannot make
+/// the first holder's drop delete the second's slot (cap breach).
 struct WorkerSlot {
     #[cfg(unix)]
     _file: std::fs::File,
     #[cfg(not(unix))]
     path: PathBuf,
+    #[cfg(not(unix))]
+    token: String,
 }
 #[cfg(not(unix))]
 impl Drop for WorkerSlot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        release_slot_file(&self.path, &self.token);
     }
+}
+
+/// Slot ownership token line prefix (non-Unix). Kept distinct so
+/// [`parse_slot_content`] never mistakes it for the bound task id.
+const SLOT_TOKEN_PREFIX: &str = "locus-token:";
+
+/// Remove a non-Unix slot file only if its token line is ours.
+#[cfg_attr(unix, allow(dead_code))] // dipakai slot non-Unix
+fn release_slot_file(path: &Path, token: &str) -> bool {
+    let line = format!("{SLOT_TOKEN_PREFIX}{token}");
+    release_owned_file(path, |text| text.lines().any(|l| l.trim() == line))
 }
 
 fn worker_slot_path(home: &Path, i: usize) -> PathBuf {
@@ -1557,7 +1747,10 @@ fn live_worker_slots(home: &Path, limit: usize) -> Vec<(String, Option<String>)>
 }
 
 fn parse_slot_content(text: &str) -> (String, Option<String>) {
-    let mut lines = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
+    let mut lines = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with(SLOT_TOKEN_PREFIX));
     let agent = lines.next().unwrap_or("?").to_string();
     (agent, lines.next().map(|t| t.to_string()))
 }
@@ -1649,11 +1842,13 @@ fn acquire_worker_slot(
                 use std::io::Write;
                 match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                     Ok(mut f) => {
+                        let token = new_lock_token();
                         let _ = writeln!(f, "{agent_id}");
                         if let Some(task_id) = task_id {
                             let _ = writeln!(f, "{task_id}");
                         }
-                        return Ok(WorkerSlot { path });
+                        let _ = writeln!(f, "{SLOT_TOKEN_PREFIX}{token}");
+                        return Ok(WorkerSlot { path, token });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(io_err(&format!("create {}", path.display()), e)),
@@ -4312,6 +4507,123 @@ mod tests {
         assert!(lock_content_is_stale(None, Duration::from_secs(3)));
         assert!(!lock_content_is_stale(Some(""), Duration::from_millis(100)));
         assert!(!lock_content_is_stale(Some("1234\n"), Duration::from_secs(60)));
+        // Format baru "<pid> <token>": pid tetap terbaca, bukan stale.
+        assert_eq!(lock_holder_pid("1234 abc-def\n"), Some(1234));
+        assert_eq!(lock_token("1234 abc-def\n"), Some("abc-def"));
+        assert_eq!(lock_token("1234\n"), None);
+        assert!(!lock_content_is_stale(
+            Some("1234 abc-def\n"),
+            Duration::from_secs(60)
+        ));
+        // Token unik per akuisisi (pid sama pun beda).
+        assert_ne!(new_lock_token(), new_lock_token());
+    }
+
+    #[test]
+    fn stale_lock_claim_exactly_one_winner() {
+        // Dua+ penantang menilai lock stale yang sama: claim-by-
+        // rename atomik, tepat satu menang, sisanya LostRace dan
+        // tidak menghapus apa pun.
+        let home = temp_home("claim-race");
+        let path = home.join(".locus.lock");
+        std::fs::write(&path, "999999 token-lama\n").unwrap();
+        let judged = lock_snapshot(&path);
+        let results: Vec<StaleClaim> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| claim_stale_lock(&path, &judged)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            results.iter().filter(|r| **r == StaleClaim::Claimed).count(),
+            1
+        );
+        assert_eq!(
+            results.iter().filter(|r| **r == StaleClaim::LostRace).count(),
+            7
+        );
+        assert!(!path.exists());
+        // Tidak ada file claim yatim tertinggal.
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn stale_lock_claim_restores_fresh_lock() {
+        // Penantang lambat: lock stale sudah di-claim pemenang dan
+        // diganti lock segar ber-token lain sebelum rename kita.
+        // Claim harus mengembalikan lock segar itu utuh, bukan
+        // menghapusnya (race remove_file lama).
+        let home = temp_home("claim-fresh");
+        let path = home.join(".locus.lock");
+        std::fs::write(&path, "999999 token-lama\n").unwrap();
+        let judged = lock_snapshot(&path);
+        std::fs::write(&path, "4242 token-segar\n").unwrap();
+        assert_eq!(claim_stale_lock(&path, &judged), StaleClaim::RestoredMismatch);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "4242 token-segar\n"
+        );
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn stale_lock_claim_empty_fresh_lock_not_deleted() {
+        // Lock kosong stale vs lock segar yang holdernya belum
+        // menulis pid: konten sama-sama "", yang membedakan mtime.
+        let home = temp_home("claim-empty");
+        let path = home.join(".locus.lock");
+        std::fs::write(&path, "").unwrap();
+        let judged = LockSnapshot {
+            content: Some(String::new()),
+            modified: Some(SystemTime::now() - Duration::from_secs(10)),
+        };
+        assert_eq!(claim_stale_lock(&path, &judged), StaleClaim::RestoredMismatch);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn lock_release_only_removes_own_token() {
+        let home = temp_home("release-own");
+        let path = home.join(".locus.lock");
+        // Lock orang lain (kita sudah di-stale-break & diganti):
+        // drop tidak boleh menghapusnya.
+        std::fs::write(&path, "4242 token-orang\n").unwrap();
+        assert!(!release_lock_file(&path, "token-kita"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "4242 token-orang\n"
+        );
+        // File legacy tanpa token juga bukan milik kita.
+        std::fs::write(&path, "4242\n").unwrap();
+        assert!(!release_lock_file(&path, "token-kita"));
+        assert!(path.exists());
+        // Token kita: terhapus, tanpa sisa file claim.
+        std::fs::write(&path, "4242 token-kita\n").unwrap();
+        assert!(release_lock_file(&path, "token-kita"));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn worker_slot_token_line_parse_and_release() {
+        // Baris token tidak pernah terbaca sebagai task id, dengan
+        // atau tanpa task terikat.
+        assert_eq!(
+            parse_slot_content("sweet\ntask-1\nlocus-token:abc\n"),
+            ("sweet".to_string(), Some("task-1".to_string()))
+        );
+        assert_eq!(
+            parse_slot_content("sweet\nlocus-token:abc\n"),
+            ("sweet".to_string(), None)
+        );
+        let home = temp_home("slot-release");
+        let path = worker_slot_path(&home, 0);
+        std::fs::write(&path, "sweet\nlocus-token:orang\n").unwrap();
+        assert!(!release_slot_file(&path, "kita"));
+        assert!(path.exists());
+        std::fs::write(&path, "sweet\nlocus-token:kita\n").unwrap();
+        assert!(release_slot_file(&path, "kita"));
+        assert!(!path.exists());
     }
 
     #[test]
