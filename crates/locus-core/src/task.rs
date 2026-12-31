@@ -756,10 +756,16 @@ impl TaskQueue {
         // partial results; those paths checkpoint for context via a
         // plain transition and go dormant NOT completed. A caller
         // whose approval was granted resumes to Working first.
-        if !matches!(
+        // Checkpoint alone is not provenance: Cancelling/Waiting/
+        // Recovering can transition into Checkpoint for context, and
+        // completing from there would launder cancelled/denied work
+        // into done. Only Working/Verifying, or a Checkpoint already
+        // marked completed by a prior complete(), may complete.
+        let may_complete = matches!(
             task.state,
-            LifecycleState::Working | LifecycleState::Verifying | LifecycleState::Checkpoint
-        ) {
+            LifecycleState::Working | LifecycleState::Verifying
+        ) || (task.state == LifecycleState::Checkpoint && task.completed);
+        if !may_complete {
             return Err(QueueError::InvalidTransition {
                 from: task.state,
                 to: LifecycleState::Checkpoint,

@@ -369,7 +369,11 @@ impl Config {
             // Display names reach terminals/state.json: bound length
             // and forbid control characters (escape injection).
             if agent.name.chars().count() > 64
-                || agent.name.chars().any(|c| c.is_control())
+                || agent.name.chars().any(|c| {
+                    c.is_control()
+                        // Bidi overrides / zero-width: label spoofing.
+                        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
+                })
             {
                 return Err(ConfigError::msg(format!(
                     "agent {:?}: display name must be at most 64 chars, no control characters",

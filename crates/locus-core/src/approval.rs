@@ -241,7 +241,8 @@ pub enum GrantError {
 /// process from a live user decision, never read back from a state
 /// file an agent could edit. Time is caller-supplied (unix seconds)
 /// so the check stays deterministic and testable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Not Clone: a cloned grant would replay a single-use approval.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ApprovalGrant {
     kind: ActionKind,
     agent_id: String,

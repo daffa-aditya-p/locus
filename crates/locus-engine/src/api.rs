@@ -66,7 +66,11 @@ fn err(message: impl Into<String>) -> ApiError {
 /// chat-completions URL.
 pub fn normalize_endpoint(raw: &str) -> Result<String, ApiError> {
     let url = raw.trim();
-    if url.is_empty() || url.chars().any(|c| c.is_control() || c == ' ' || c == '"' || c == '\\') {
+    if url.is_empty()
+        || url.chars().any(|c| {
+            c.is_control() || matches!(c, ' ' | '"' | '\\' | '{' | '}' | '?' | '#')
+        })
+    {
         return Err(err(format!("{ENV_ENDPOINT} is empty or contains illegal characters")));
     }
     let (scheme, rest) = url
@@ -201,9 +205,17 @@ pub fn parse_response(status: u32, body: &str) -> Result<ApiOutcome, ApiError> {
                 format!(": {}", &m[..end])
             })
             .unwrap_or_default();
-        return Err(err(format!("api HTTP {status}{detail}")));
+        // 401/403: rejected before processing. Other statuses may
+        // have been processed/billed: no fallback re-execution.
+        let mut e = err(format!("api HTTP {status}{detail}"));
+        e.before_side_effects = matches!(status, 401 | 403);
+        return Err(e);
     }
-    let json = json.ok_or_else(|| err("api response is not valid JSON"))?;
+    let json = json.ok_or_else(|| {
+        let mut e = err("api response is not valid JSON");
+        e.before_side_effects = false;
+        e
+    })?;
     let content = json
         .get("choices")
         .and_then(|c| match c {
@@ -213,7 +225,11 @@ pub fn parse_response(status: u32, body: &str) -> Result<ApiOutcome, ApiError> {
         .and_then(|choice| choice.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(Json::as_str)
-        .ok_or_else(|| err("api response has no choices[0].message.content"))?
+        .ok_or_else(|| {
+            let mut e = err("api response has no choices[0].message.content");
+            e.before_side_effects = false;
+            e
+        })?
         .to_string();
     let usage = json.get("usage");
     Ok(ApiOutcome {
@@ -272,7 +288,7 @@ pub fn run_api_turn(
             config.key_env_name
         ))
     })?;
-    if key.trim().is_empty() || key.chars().any(|c| c.is_control() || c == '"') {
+    if key.trim().is_empty() || key.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
         return Err(err(format!(
             "env var {} is empty or contains illegal characters",
             config.key_env_name
@@ -284,6 +300,7 @@ pub fn run_api_turn(
     let mut child = Command::new("curl")
         .args([
             "-sS",
+            "--globoff",
             "--max-time",
             &secs.to_string(),
             "--max-filesize",
@@ -326,11 +343,13 @@ pub fn run_api_turn(
         while end > 0 && !stderr.is_char_boundary(end) {
             end -= 1;
         }
-        return Err(err(format!(
+        let mut e = err(format!(
             "api transport error (curl exit {:?}): {}",
             out.status.code(),
             stderr[..end].trim()
-        )));
+        ));
+        e.before_side_effects = false;
+        return Err(e);
     }
     parse_response(status, &body)
 }
@@ -355,6 +374,8 @@ mod tests {
         assert!(normalize_endpoint("https://user:pass@api.example/v1").is_err());
         assert!(normalize_endpoint("ftp://api.example/v1").is_err());
         assert!(normalize_endpoint("").is_err());
+        assert!(normalize_endpoint("https://{a.example,b.example}/v1").is_err());
+        assert!(normalize_endpoint("https://api.example/v1?x=1").is_err());
     }
 
     #[test]

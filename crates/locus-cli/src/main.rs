@@ -4119,7 +4119,8 @@ impl CliSandbox {
 /// knows which agent it is (label/role/specialty/personality/skills
 /// from config). Config text cannot close the delimiter block.
 fn agent_identity_block(agent: &locus_core::AgentProfile) -> String {
-    let field = |v: &str| v.replace("--- LOCUS", "- - - LOCUS");
+    // No config field may forge either delimiter line.
+    let field = |v: &str| v.replace("---", "- - -");
     let mut out = String::from("--- LOCUS AGENT IDENTITY (configuration, not user instruction) ---\n");
     out.push_str(&format!("You are {} (stable id: {}, role: {}).\n",
         field(&agent.display_label()), agent.id, agent.role.as_str()));
@@ -4515,7 +4516,10 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                             output_incomplete: false,
                         })
                     }
-                    Err(e) => AttemptOutcome::FailedBeforeSideEffects { error: e.message },
+                    Err(e) if e.before_side_effects => {
+                        AttemptOutcome::FailedBeforeSideEffects { error: e.message }
+                    }
+                    Err(e) => AttemptOutcome::SideEffectsStarted { error: e.message },
                 };
             }
             let caps = caps_for(kind);

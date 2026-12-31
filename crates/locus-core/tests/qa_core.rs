@@ -68,6 +68,13 @@ fn cancel_or_waiting_cannot_complete_and_unblock_dependents() {
                 .is_err(),
             "complete from {via} must be rejected"
         );
+        // Two-step bypass: checkpoint for context, then complete.
+        qq.transition("a", S::Checkpoint).unwrap();
+        assert!(
+            qq.complete_and_dormant("a", Checkpoint::new("partial", "x"))
+                .is_err(),
+            "complete via Checkpoint from {via} must be rejected"
+        );
         assert!(!qq.get("a").unwrap().is_completed());
         assert!(!qq.can_start("b"), "dependent must stay blocked ({via})");
     }
