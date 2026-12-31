@@ -34,13 +34,17 @@ function banner(cache) {
   if (cache.status === "loading") {
     return "LOCUS state: loading (no live data shown yet)";
   }
+  if (cache.status === "unsupported") {
+    return "LOCUS state unsupported schema_version " + val(cache.schemaVersion) +
+      " (mods understand 1; no live data shown)";
+  }
   if (cache.status !== "ok" || !cache.state) {
     return "LOCUS state unavailable (~/.locus/state.json unreadable; no live data shown)";
   }
   const ts = typeof cache.state.updated_at === "string"
     ? cache.state.updated_at : "unknown time";
   const t = Date.parse(ts);
-  if (!isFinite(t) || Date.now() - t > STALE_AFTER_MS) {
+  if (!isFinite(t) || Math.abs(Date.now() - t) > STALE_AFTER_MS) {
     return "STALE LOCUS state from " + ts + " (not live)";
   }
   return "LOCUS state updated " + ts;
@@ -69,7 +73,12 @@ class StateView extends View {
         if (raw !== null) {
           const parsed = JSON.parse(raw);
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            next = { status: "ok", state: parsed };
+            // schema_version is required (STATE-SCHEMA.md); a future
+            // breaking version must not render as if it were v1.
+            next = parsed.schema_version === 1
+              ? { status: "ok", state: parsed }
+              : { status: "unsupported", state: null,
+                  schemaVersion: parsed.schema_version };
           }
         }
       } catch (e) {
@@ -92,9 +101,10 @@ const VIEW_CHILDREN = {
 
 function shortStatus(cache) {
   if (cache.status === "loading") return "state: loading";
+  if (cache.status === "unsupported") return "state: unsupported schema";
   if (cache.status !== "ok" || !cache.state) return "state: unavailable";
   const t = Date.parse(cache.state.updated_at || "");
-  if (!isFinite(t) || Date.now() - t > STALE_AFTER_MS) return "state: STALE";
+  if (!isFinite(t) || Math.abs(Date.now() - t) > STALE_AFTER_MS) return "state: STALE";
   return "state: fresh";
 }
 
