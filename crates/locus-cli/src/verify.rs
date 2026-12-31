@@ -39,7 +39,16 @@
 //! `sh -c ...`, which the preview shows verbatim), runs with cwd as
 //! its working directory, a minimized environment (allowlist below;
 //! API keys and other secrets are not passed through), stdin closed,
-//! and a hard timeout that kills the whole process group on Unix.
+//! and a hard timeout. Spawning goes through the engine process
+//! runner (`locus_engine::spawn_command_spec`): own session/group
+//! via setsid, Linux PR_SET_PDEATHSIG, and a watchdog that SIGKILLs
+//! the whole group if locus itself dies or the leader exits leaving
+//! group members behind — a killed locus must not orphan the test
+//! tree, and a background child left after a normal exit is
+//! terminated, not left dormant. Residual: a grandchild that calls
+//! setsid itself leaves the group and is out of reach (same limit
+//! as the engine runner; no cgroup containment here), and Windows
+//! has no parent-death guard.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -123,7 +132,12 @@ is required: a claim alone is rejected.
   --expect-output X  substring that must appear in the re-run's real
                      stdout+stderr (catches fabricated test reports)
   --timeout SECS     kill the re-run after SECS (default 120,
-                     max 3600; whole process group on Unix)
+                     max 3600; whole process group on Unix).
+                     Background children left in the group after
+                     the command exits are terminated too; if
+                     locus itself is killed, the group is killed
+                     with it (unix; a child that setsids away
+                     escapes, as with any process-group scheme)
 
 The re-run gets cwd as working directory, closed stdin, and a
 minimized environment (PATH/HOME/LANG/TMPDIR/CARGO_HOME/... only —
@@ -905,29 +919,89 @@ fn empty_stream() -> CapturedStream {
     }
 }
 
-/// Re-run the declared command ourselves. The worker's reported
-/// output is never consulted; this run is the evidence.
-fn run_test_cmd(argv: &[String], cwd: &Path, timeout: Duration) -> TestRun {
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_clear();
-    for key in ENV_ALLOWLIST {
-        if let Ok(value) = std::env::var(key) {
-            cmd.env(key, value);
-        }
+/// True while any process remains in the group led by `pid`
+/// (unix). The leader may already be reaped; leftover members —
+/// including the engine runner's watchdog, briefly — keep the
+/// group alive under the same id.
+fn group_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
     }
-    // Own process group so a timeout kills grandchildren too (a test
-    // runner's children must not outlive the verdict).
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 is an existence check only; negative pid
+        // targets the group the engine runner setsid'd for us.
+        unsafe { kill(-(pid as i32), 0) == 0 }
     }
-    let mut child = match cmd.spawn() {
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Signal the whole group led by `pid` (unix). Used for leftover
+/// members after the leader has been reaped, where
+/// `locus_engine::kill_process_group`'s child-kill fallback no
+/// longer applies.
+fn signal_group(pid: u32, hard: bool) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: plain libc call; negative pid targets our child's
+        // group. SIGTERM = 15, SIGKILL = 9 on Linux/macOS/BSD.
+        unsafe {
+            kill(-(pid as i32), if hard { 9 } else { 15 });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = hard;
+    }
+}
+
+/// Re-run the declared command ourselves. The worker's reported
+/// output is never consulted; this run is the evidence.
+///
+/// Spawned via the engine process runner, not a bare
+/// `process_group(0)`: setsid + Linux PR_SET_PDEATHSIG + watchdog
+/// mean the test tree dies with locus (SIGKILL/crash included)
+/// instead of orphaning, and leftover group members after a
+/// normal exit are terminated below (the watchdog would also get
+/// them within ~100 ms; doing it here makes the verdict wait for
+/// it deterministically). Capture stays local (head + tail +
+/// total per stream) because `run_command_spec`'s bounded head
+/// alone would lose the tail `--expect-output` and the printed
+/// evidence rely on; exit code / signal / timeout semantics are
+/// likewise preserved exactly. Spawn from this long-lived thread:
+/// PDEATHSIG fires on death of the spawning thread.
+fn run_test_cmd(argv: &[String], cwd: &Path, timeout: Duration) -> TestRun {
+    let spec = locus_engine::CommandSpec {
+        program: argv[0].clone(),
+        args: argv[1..].to_vec(),
+        env: ENV_ALLOWLIST
+            .iter()
+            .filter_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .map(|value| (key.to_string(), value))
+            })
+            .collect(),
+        cwd: Some(cwd.to_path_buf()),
+        notes: Vec::new(),
+        // Minimized environment: only the allowlist above, no
+        // inherited API keys/tokens/LOCUS_HOME.
+        env_clear: true,
+    };
+    let mut child = match locus_engine::spawn_command_spec(&spec) {
         Ok(child) => child,
         Err(e) => {
             return TestRun {
@@ -940,37 +1014,74 @@ fn run_test_cmd(argv: &[String], cwd: &Path, timeout: Duration) -> TestRun {
             }
         }
     };
+    let pid = child.id();
     let out_rx = child.stdout.take().map(read_stream);
     let err_rx = child.stderr.take().map(read_stream);
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
-    let status = loop {
+    let status = 'wait: loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    kill_child_tree(&mut child);
-                    break child.wait().ok();
+                    // TERM the whole group, short grace, then KILL
+                    // the group and reap (engine-runner semantics).
+                    locus_engine::kill_process_group(&mut child, false);
+                    let grace_end = Instant::now() + Duration::from_millis(300);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => break 'wait Some(status),
+                            Ok(None) if Instant::now() >= grace_end => {
+                                locus_engine::kill_process_group(&mut child, true);
+                                break 'wait child.wait().ok();
+                            }
+                            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                            Err(_) => break 'wait None,
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(15));
                 }
-                std::thread::sleep(Duration::from_millis(15));
             }
             Err(_) => break None,
         }
     };
-    // Readers finish at pipe EOF; bound the wait in case a detached
-    // grandchild keeps a pipe open (Windows has no group kill). One
-    // overall deadline for both streams, and whatever partial
-    // output was captured by then is used, not discarded.
-    let collect_deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let pending = [&out_rx, &err_rx]
+    if timed_out {
+        // The leader may have died on SIGTERM during the grace
+        // while a grandchild ignored it: SIGKILL the leftover
+        // group unconditionally so a timeout leaves no orphans.
+        signal_group(pid, true);
+    }
+    // Readers finish at pipe EOF. Bound the wait (one overall
+    // deadline for both streams, partial output kept) in case a
+    // detached grandchild keeps a pipe open — but first terminate
+    // any leftover group members, on the normal-exit path too: a
+    // background child the test command left behind (holding a
+    // pipe or fully detached) must not outlive the verdict. The
+    // watchdog is a group member until it notices the leader is
+    // gone, so the group existing briefly is expected; TERM ends
+    // it along with any real leftover.
+    let readers_pending = |out: &Option<Arc<StreamCapture>>,
+                           err: &Option<Arc<StreamCapture>>| {
+        [out, err]
             .iter()
-            .any(|c| c.as_ref().is_some_and(|c| !c.done.load(Ordering::SeqCst)));
-        if !pending || Instant::now() >= collect_deadline {
-            break;
+            .any(|c| c.as_ref().is_some_and(|c| !c.done.load(Ordering::SeqCst)))
+    };
+    let wait_readers = |until: Instant| {
+        while readers_pending(&out_rx, &err_rx) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(5));
+    };
+    let collect_deadline = Instant::now() + Duration::from_secs(2);
+    wait_readers(Instant::now() + Duration::from_millis(300));
+    if readers_pending(&out_rx, &err_rx) || group_exists(pid) {
+        signal_group(pid, false);
+        wait_readers(Instant::now() + Duration::from_millis(300));
+        if readers_pending(&out_rx, &err_rx) || group_exists(pid) {
+            signal_group(pid, true);
+            wait_readers(collect_deadline);
+        }
     }
     let stdout = out_rx.map(|c| c.snapshot()).unwrap_or_else(empty_stream);
     let stderr = err_rx.map(|c| c.snapshot()).unwrap_or_else(empty_stream);
@@ -989,25 +1100,6 @@ fn run_test_cmd(argv: &[String], cwd: &Path, timeout: Duration) -> TestRun {
         stdout,
         stderr,
     }
-}
-
-fn kill_child_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        // SAFETY: kill(2) on the process group we created for this
-        // child (pgid == child pid via process_group(0)). Negative
-        // pid targets the group. SIGKILL = 9 on Linux/macOS/BSD.
-        extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        let pid = child.id() as i32;
-        if pid > 0 {
-            unsafe {
-                kill(-pid, 9);
-            }
-        }
-    }
-    let _ = child.kill();
 }
 
 /// Last lines of combined output, cleaned for the terminal.

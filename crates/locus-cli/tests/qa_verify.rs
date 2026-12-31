@@ -799,3 +799,163 @@ fn pass_inside_isolation_worktree_warns_not_merged() {
     assert!(text.contains("isolation not merged"), "{text}");
     assert!(text.contains("locus worktree merge"), "{text}");
 }
+
+// ------------------------------------------------------------ orphan guard
+// Verify runner spawns via the engine process runner (setsid +
+// PDEATHSIG + watchdog): timeout, normal exit, and locus itself
+// being killed must none of them leave the test tree behind.
+
+#[cfg(unix)]
+fn read_pid_file(path: &Path) -> u32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                if pid > 0 {
+                    return pid;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pid file {} never appeared",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    // kill(pid, 0) existence check via the kill utility; a zombie
+    // reparented to init is reaped there, so gone means gone.
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn assert_pid_dies(pid: u32, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pid_alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if pid_alive(pid) {
+        // Do not leak the sleeper into the rest of the suite.
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+        panic!("{what} (pid {pid}) still alive after verify finished");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_kills_grandchild_too() {
+    let h = home_with_task("timeout-gc");
+    let repo = git_repo("timeout-gc");
+    let out = run(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &[
+                "--test-cmd",
+                "sh -c 'sleep 30 & echo $! > gc.pid; wait'",
+                "--timeout",
+                "1",
+                "--approve",
+            ],
+        ),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("timed out"), "{}", combined(&out));
+    let gc = read_pid_file(&repo.0.join("gc.pid"));
+    assert_pid_dies(gc, "grandchild of timed-out test command");
+}
+
+#[cfg(unix)]
+#[test]
+fn normal_exit_leftover_background_child_killed() {
+    // Leader exits 0 at once; the background child is fully
+    // detached from the pipes, so only the leftover-group kill
+    // (and the watchdog) can end it. It must not outlive the PASS.
+    let h = home_with_task("leftover");
+    let repo = git_repo("leftover");
+    let out = run(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &[
+                "--test-cmd",
+                "sh -c 'sleep 30 >/dev/null 2>&1 & echo $! > gc.pid; echo done-evidence; exit 0'",
+                "--expect-output",
+                "done-evidence",
+                "--approve",
+            ],
+        ),
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let gc = read_pid_file(&repo.0.join("gc.pid"));
+    assert_pid_dies(gc, "leftover background child after normal exit");
+}
+
+#[cfg(unix)]
+#[test]
+fn locus_killed_test_tree_not_orphaned() {
+    // Parent-death: SIGKILL locus mid re-run; PDEATHSIG kills the
+    // leader and the watchdog SIGKILLs the group, so neither the
+    // leader nor its grandchild survives as an orphan.
+    let h = home_with_task("pdeath");
+    let repo = git_repo("pdeath");
+    let mut child = locus(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &[
+                "--test-cmd",
+                "sh -c 'echo $$ > leader.pid; sleep 30 & echo $! > gc.pid; wait'",
+                "--timeout",
+                "60",
+                "--approve",
+            ],
+        ),
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    let leader = read_pid_file(&repo.0.join("leader.pid"));
+    let gc = read_pid_file(&repo.0.join("gc.pid"));
+    assert!(pid_alive(leader), "leader should be running pre-kill");
+    child.kill().unwrap(); // SIGKILL locus itself
+    let _ = child.wait();
+    assert_pid_dies(leader, "test leader after locus SIGKILL");
+    assert_pid_dies(gc, "test grandchild after locus SIGKILL");
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_death_reported_with_signal_number() {
+    // Exit-status semantics preserved through the engine runner:
+    // death by signal is reported as such, not as an exit code.
+    let h = home_with_task("signal");
+    let repo = git_repo("signal");
+    let out = run(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &["--test-cmd", "sh -c 'kill -TERM $$'", "--approve"],
+        ),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("died by signal 15"),
+        "{}",
+        combined(&out)
+    );
+}
