@@ -606,8 +606,16 @@ mod signal_forward {
     const SIGTSTP: i32 = 18;
     #[cfg(not(target_os = "macos"))]
     const SIGTSTP: i32 = 20;
+    // Nomor sinyal beda Linux vs macOS (SIGTSTP di atas juga):
+    // Linux SIGCONT=18/SIGSTOP=19, macOS SIGCONT=19/SIGSTOP=17.
+    #[cfg(target_os = "macos")]
     const SIGCONT: i32 = 19;
+    #[cfg(not(target_os = "macos"))]
+    const SIGCONT: i32 = 18;
+    #[cfg(target_os = "macos")]
     const SIGSTOP: i32 = 17;
+    #[cfg(not(target_os = "macos"))]
+    const SIGSTOP: i32 = 19;
     const SIGWINCH: i32 = 28;
     const SIG_IGN: usize = 1;
 
