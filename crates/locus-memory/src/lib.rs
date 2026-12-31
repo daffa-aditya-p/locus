@@ -9,6 +9,11 @@
 //!   namespace and never a workspace namespace.
 //! - "Core" memory is the pinned entries in `agent:<id>` + `global`,
 //!   exportable/importable as Markdown (`## Title` sections).
+//! - Secret exclusion: known credential shapes (provider tokens,
+//!   `password=`/`api_key=` assignments, bearer tokens, PEM private keys)
+//!   are redacted to `[REDACTED]` before storage, so they never reach the
+//!   DB file, core export, or a plain backup. This is a safety net, not a
+//!   vault: secrets belong in the environment / OS credential store.
 //! - Anti-poisoning: every entry carries `source`, `provenance`, and a
 //!   [`Trust`] level. Empty/oversize entries are rejected, instruction-like
 //!   content is flagged (not silently stripped), external content is never
@@ -224,6 +229,140 @@ pub fn looks_instruction_like(text: &str) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+
+/// Redact credential-shaped substrings. Returns the cleaned text and
+/// whether anything was redacted. Deliberately conservative (length
+/// floors, env-var references like `${API_KEY}` left alone) so ordinary
+/// notes about passwords/tokens survive; the shapes caught are the ones
+/// that must never be persisted: provider tokens (`sk-…`, `ghp_…`,
+/// `github_pat_…`, `AKIA…`, `xoxb-…`, `AIza…`, `AGE-SECRET-KEY-…`),
+/// `key=value` assignments for password/api_key/secret/token keys,
+/// `Bearer …` headers, and PEM private-key blocks.
+pub fn redact_secrets(text: &str) -> (String, bool) {
+    let mut out = text.to_string();
+    let mut changed = false;
+
+    // PEM private-key blocks (possibly multi-line).
+    loop {
+        let Some(begin) = out.find("-----BEGIN") else { break };
+        let Some(end_rel) = out[begin..].find("PRIVATE KEY-----") else { break };
+        let after_begin = begin + end_rel + "PRIVATE KEY-----".len();
+        let end = out[after_begin..]
+            .find("-----END")
+            .map(|i| {
+                let tail = after_begin + i;
+                out[tail..]
+                    .find("-----")
+                    .map(|j| tail + j + 5)
+                    .unwrap_or(out.len())
+            })
+            .unwrap_or(out.len());
+        out.replace_range(begin..end, "[REDACTED PRIVATE KEY]");
+        changed = true;
+    }
+
+    // key=value / key: value assignments.
+    const KEYS: &[(&str, usize)] = &[
+        ("password", 4), ("passwd", 4), ("api_key", 4), ("api-key", 4),
+        ("apikey", 4), ("client_secret", 6), ("access_token", 6),
+        ("auth_token", 6), ("private_key", 6), ("secret", 8), ("token", 8),
+    ];
+    let lower = out.to_lowercase();
+    let bytes = out.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (key, min_len) in KEYS {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(key) {
+            let kstart = from + rel;
+            let kend = kstart + key.len();
+            from = kend;
+            // Key must not be part of a longer identifier on the left.
+            if kstart > 0 && (bytes[kstart - 1].is_ascii_alphanumeric() || bytes[kstart - 1] == b'_') {
+                continue;
+            }
+            let mut i = kend;
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') { i += 1; }
+            if i >= bytes.len() || (bytes[i] != b'=' && bytes[i] != b':') { continue; }
+            i += 1;
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') { i += 1; }
+            let quoted = i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'');
+            if quoted { i += 1; }
+            let vstart = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'"' | b'\'' | b',' | b';' | b')' | b']')
+            { i += 1; }
+            let value = &out[vstart..i];
+            // Env references / placeholders are not secrets.
+            if value.len() < *min_len
+                || value.starts_with("${")
+                || value.starts_with('<')
+                || value == "[REDACTED]"
+            { continue; }
+            spans.push((vstart, i));
+        }
+    }
+    // Bearer <token>
+    {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find("bearer ") {
+            let vstart = from + rel + "bearer ".len();
+            from = vstart;
+            let mut i = vstart;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b'.'))
+            { i += 1; }
+            if i - vstart >= 10 { spans.push((vstart, i)); }
+        }
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    for (a, b) in spans.into_iter().rev() {
+        out.replace_range(a..b, "[REDACTED]");
+        changed = true;
+    }
+
+    // Provider token shapes: scan identifier-ish runs.
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-", 20), ("ghp_", 24), ("gho_", 24), ("ghu_", 24),
+        ("ghs_", 24), ("ghr_", 24), ("github_pat_", 30),
+        ("xoxb-", 15), ("xoxp-", 15), ("xoxa-", 15), ("xoxr-", 15),
+        ("xoxs-", 15), ("AIza", 30), ("AGE-SECRET-KEY-", 30),
+        ("glpat-", 20),
+    ];
+    let mut result = String::with_capacity(out.len());
+    let mut run_start: Option<usize> = None;
+    let is_run = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let mut flush = |result: &mut String, run: &str, changed: &mut bool| {
+        let hit = PREFIXES
+            .iter()
+            .any(|(pfx, min)| run.starts_with(pfx) && run.len() >= *min)
+            || (run.len() == 20
+                && run.starts_with("AKIA")
+                && run.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+        if hit {
+            result.push_str("[REDACTED]");
+            *changed = true;
+        } else {
+            result.push_str(run);
+        }
+    };
+    for (i, c) in out.char_indices() {
+        if is_run(c) {
+            if run_start.is_none() { run_start = Some(i); }
+        } else if let Some(start) = run_start.take() {
+            flush(&mut result, &out[start..i], &mut changed);
+            result.push(c);
+        } else {
+            result.push(c);
+        }
+    }
+    if let Some(start) = run_start {
+        flush(&mut result, &out[start..], &mut changed);
+    }
+    (result, changed)
+}
+
 /// Input for [`MemoryStore::add`].
 #[derive(Debug, Clone)]
 pub struct NewEntry {
@@ -306,6 +445,8 @@ pub struct AddOutcome {
     pub created: bool,
     pub pinned: bool,
     pub flagged_instruction_like: bool,
+    /// `true` if a credential-shaped substring was redacted before storage.
+    pub redacted_secrets: bool,
 }
 
 /// One FTS5 search result.
@@ -543,12 +684,19 @@ impl MemoryStore {
     }
 
     fn add_locked(&self, entry: &NewEntry) -> Result<AddOutcome> {
+        // Secret exclusion happens before lookup/storage so a credential
+        // never reaches the DB file, FTS index, export, or backup.
+        let (title, r1) = redact_secrets(&entry.title);
+        let (body, r2) = redact_secrets(&entry.body);
+        let (source, r3) = redact_secrets(&entry.source);
+        let (provenance, r4) = redact_secrets(&entry.provenance);
+        let redacted_secrets = r1 || r2 || r3 || r4;
 
         let existing: Option<(i64, String)> = self
             .conn
             .query_row(
                 "SELECT id, trust FROM entries WHERE namespace = ?1 AND title = ?2",
-                params![entry.namespace, entry.title],
+                params![entry.namespace, title],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -562,7 +710,7 @@ impl MemoryStore {
             }
         }
 
-        let flagged = looks_instruction_like(&entry.title) || looks_instruction_like(&entry.body);
+        let flagged = looks_instruction_like(&title) || looks_instruction_like(&body);
         // External content is never auto-promoted to core.
         let pinned = entry.pinned && entry.trust != Trust::External;
         let agent_id = entry.agent_id.clone().or_else(|| {
@@ -591,10 +739,10 @@ impl MemoryStore {
                 entry.namespace,
                 agent_id,
                 entry.kind,
-                entry.title,
-                entry.body,
-                entry.source,
-                entry.provenance,
+                title,
+                body,
+                source,
+                provenance,
                 entry.trust.as_str(),
                 pinned as i64,
                 flagged as i64,
@@ -610,6 +758,7 @@ impl MemoryStore {
             created: existing.is_none(),
             pinned,
             flagged_instruction_like: flagged,
+            redacted_secrets,
         })
     }
 
@@ -1800,6 +1949,46 @@ mod tests {
         assert_eq!(store.search("asli", &["global"], 10).unwrap().len(), 1);
         store.integrity_check().unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn secrets_redacted_before_storage_export_and_search() {
+        // QA-MEM-02: dummy credentials must not persist anywhere.
+        let store = MemoryStore::open_in_memory().unwrap();
+        let outcome = store
+            .add(
+                &NewEntry::new(
+                    "agent:alice",
+                    "Kredensial",
+                    "key sk-DUMMYDUMMYDUMMYDUMMY1234 ghp_DUMMYDUMMYDUMMYDUMMYDUMMY123456 \
+                     password=hunter2dummy API_KEY=abc123dummy Bearer abcdefghij123456",
+                    "cli",
+                    "chat",
+                    Trust::User,
+                )
+                .pinned(true),
+            )
+            .unwrap();
+        assert!(outcome.redacted_secrets);
+        let stored = store.get(outcome.id).unwrap().unwrap();
+        for secret in ["sk-DUMMY", "ghp_DUMMY", "hunter2dummy", "abc123dummy", "abcdefghij123456"] {
+            assert!(!stored.body.contains(secret), "leaked {secret}: {}", stored.body);
+            assert!(
+                !store.export_core_markdown("alice").unwrap().contains(secret),
+                "export leaked {secret}"
+            );
+        }
+        assert!(stored.body.contains("[REDACTED]"));
+        // Ordinary notes and env references are not mangled.
+        let (clean, changed) = redact_secrets(
+            "token budget 4096, password manager dipakai, key dari ${API_KEY}, \
+             bahas skema sk-pendek saja",
+        );
+        assert!(!changed, "false positive: {clean}");
+        let (pem, changed) = redact_secrets(
+            "-----BEGIN PRIVATE KEY-----\nDUMMY\n-----END PRIVATE KEY-----",
+        );
+        assert!(changed && !pem.contains("DUMMY"));
     }
 
     #[test]
