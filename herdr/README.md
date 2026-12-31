@@ -1,17 +1,18 @@
 # LOCUS Herdr integration assets
 
-Verified headless 2026-12-31 against real installs (herdr-app 0.1.21,
-hc/herdr-core 0.1.23, Herdr TUI 0.9.5; evidence in
-`docs/research/herdr-wave2.md` §1–§9): all 8 mods pass
+Verified 2026-12-31 against real installs (herdr-app 0.1.21,
+hc/herdr-core 0.1.23, Herdr TUI 0.9.5; headless evidence in
+`docs/research/herdr-wave2.md`, native-UI evidence in
+`docs/research/herdr-native-ui.md`): all 11 mods pass
 `herdr-app check`, the layout applies (`layout: "locus"`, `errors: []`),
-center-stack switching and the board overlay work via the command API,
-the TUI plugin links with no warnings, and the TUI config fragment
-applies with zero diagnostics. **Not verified: anything visual.** No
-LOCUS mod has been seen rendering in a real window — `herdr-app shot`
-is unimplemented on Linux (`render_to_image not implemented for this
-platform`), and under Xvfb the app panics without
-`libxkbcommon-x11.so.0`. Appearance, click feel, and keyboard
-navigation remain laptop checks (`docs/LAPTOP-VALIDATION.md`).
+and the window **renders for real** under Xvfb + lavapipe
+(`libxkbcommon-x11-0` + `mesa-vulkan-drivers`): screenshots of all 8
+views at 1920×1200/1920×1080/1366×768 are in
+`docs/terminal/images/native-*.png`, the Workspace dropdown and the
+Settings theme switch (Tokyo Night/Dracula, persisted in
+`~/.locus/ui.json`) were driven by real clicks. Keyboard feel, resize
+drag, IME, and non-Linux behaviour remain laptop checks
+(`docs/LAPTOP-VALIDATION.md`).
 
 ## Which stack is primary, and why
 
@@ -34,21 +35,28 @@ herdr/
 ├── README.md                  this file
 ├── STATE-SCHEMA.md            ~/.locus/state.json contract + EXAMPLE
 ├── app/
-│   ├── layouts/locus.json     top bar / agents / center stack /
-│   │                          inspector / status bar
+│   ├── layouts/locus.json     top bar / agents / center stack (8 views) /
+│   │                          inspector / status bar, Tokyo Night default
+│   ├── themes/                locus-tokyo-night.json, locus-dracula.json
+│   ├── shared/locus-ui.js     single source: tokens, StateView, components
 │   └── mods/                  locus-{topbar,agents,inspector,statusbar,
-│                              board,inbox,kanban,summary}
+│                              board,inbox,pr,issues,kanban,summary,settings}
+│                              (each carries a generated shared.js copy;
+│                              edit shared/locus-ui.js, run
+│                              scripts/sync-herdr-shared.sh)
 └── tui/
     ├── config.toml            fragment for ~/.config/herdr/config.toml
     └── plugin/locus/herdr-plugin.toml
 ```
 
-Each mod is `main.js` + `mod.json` (`place`, `size`, `focusable`,
-`title`; board/inbox/kanban/summary also have an `overlay` dialog spec
-and a palette entry). Those four live in the layout's center stack
-(top bar runs `layout.select`) and can also open as dialogs via
-`mod.open`. PR / Issues / Settings in the top bar are muted
-placeholders with no click handler, by design. There is **no layout
+Each mod is `main.js` + `shared.js` (generated) + `mod.json` (`place`,
+`size`, `focusable`, `title`; board/inbox/pr/issues/kanban/summary/
+settings also have an `overlay` dialog spec and a palette entry). The
+top bar is a single Workspace dropdown over the center stack
+(Terminal/Board/Inbox/PR/Issues/Kanban/Summary/Settings). Mutations go
+through `exec("locus", argv)` so CLI approval/verification gates stay
+in force; the only approval `--yes` is behind an inline confirmation
+showing the exact command. There is **no layout
 binding to a named "Coordinator" terminal**: the Terminal center block is
 `{ "tab": "active" }`; a specific terminal needs its runtime core
 address, which is not layout config.
@@ -76,6 +84,7 @@ address, which is not layout config.
    ```sh
    cp herdr/app/layouts/locus.json ~/.config/herdr-app/layouts/
    cp -r herdr/app/mods/locus-*    ~/.config/herdr-app/mods/
+   cp herdr/app/themes/locus-*.json ~/.config/herdr-app/themes/
    ```
 
 4. Switch: `herdr-app do layout.switch --name locus`, then confirm
@@ -141,6 +150,6 @@ updates (`herdr-app check` on copies is the early warning), and OSC
 ## Laptop validation
 
 Follow `docs/LAPTOP-VALIDATION.md` §1/§3: record versions, check copies
-of all 8 mods, copy assets in, switch layout, confirm `errors: []`,
+of all 11 mods, copy assets in, switch layout, confirm `errors: []`,
 look at it, then state-honesty tests (missing → unavailable, stale →
 STALE, fresh → live within ~3 s of `locus task add`).

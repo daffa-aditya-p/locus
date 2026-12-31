@@ -1,5 +1,36 @@
 # Tangkapan terminal Locus
 
+## UI native Herdr — `NATIVE SCREENSHOT` (2026-12-31, branch ui-native)
+
+Screenshot **jendela herdr-app 0.1.21 sungguhan** (GPUI, Xvfb + lavapipe
+software Vulkan di VM; bukan render transcript, bukan mock): layout
+`locus` + 11 mods, tema Tokyo Night default, state di-seed lewat CLI
+`locus` asli di HOME sandbox (3 task, 2 inbox, GitHub belum terhubung
+sehingga PR/Issues jujur unavailable), view diganti dengan klik nyata
+pada dropdown Workspace. Metode + bukti lengkap:
+`docs/research/herdr-native-ui.md`.
+
+- [Terminal 1920×1200](images/native-terminal-1920x1200.png) ·
+  [1920×1080](images/native-terminal-1920x1080.png) ·
+  [1366×768](images/native-terminal-1366x768.png)
+- [Dropdown Workspace](images/native-dropdown-1920x1200.png) ·
+  [Board](images/native-board-1920x1200.png) ·
+  [Inbox](images/native-inbox-1920x1200.png) ·
+  [PR](images/native-pr-1920x1200.png) ·
+  [Issues](images/native-issues-1920x1200.png)
+- [Kanban](images/native-kanban-1920x1200.png) ·
+  [Summary](images/native-summary-1920x1200.png) ·
+  [Summary 1366×768](images/native-summary-1366x768.png) ·
+  [Settings](images/native-settings-1920x1200.png)
+- [Tema Dracula](images/native-dracula-1920x1200.png) — dipilih dari
+  Settings, tersimpan di `~/.locus/ui.json`, terminal host ikut berganti.
+
+Label di bawah ini berlaku untuk galeri CLI lama: **REAL** = output
+asli binary (PNG = render transcript), **MOCK STATE** = rekonstruksi
+layout lama sebelum UI native ada. Keduanya bukan screenshot jendela;
+yang native hanya seksi ini.
+
+
 Galeri seluruh halaman terminal Locus: semua perintah/subcommand CLI beserta
 output aslinya, layout Herdr + 8 mods, dan 8 workspace views dalam berbagai
 keadaan. Dicapture 2026-12-31 15:37 WIB dari `locus` @ `80b300f` di HOME sandbox segar oleh

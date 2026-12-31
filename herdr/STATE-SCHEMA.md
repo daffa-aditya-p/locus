@@ -31,6 +31,10 @@ other than 1 as unsupported rather than rendering it as v1.
   data comes from the `<home>/github.json` cache written by
   `locus github`; writing state.json never touches the network.
 
+UI preferences (theme, inspector expanded) live in `~/.locus/ui.json`,
+owned by the mods and never written by the CLI; they are not part of
+this schema. Do not put them in `config.toml` (rename rewrites it).
+
 ## Fields
 
 | Field | Type | Meaning |
@@ -52,7 +56,7 @@ other than 1 as unsupported rather than rendering it as v1.
 | `id` | string | Stable id, e.g. `"coordinator"` |
 | `name` | string | Display name; roster mods match Coordinator/Sweet/Suro/Alexandra/Dipan by name or lowercase id |
 | `role` | string, optional | Free text |
-| `status` | string | `working` \| `blocked` \| `done` \| `idle` \| `unknown` (mirrors Herdr status words from the audit) |
+| `status` | string | `working` \| `assigned` \| `idle` are what the CLI actually writes (assigned = active task, no live process; idle shows as dormant in UI). `blocked`/`done`/`unknown` are accepted by mods if a future writer emits them |
 | `engine` | string, optional | e.g. engine/provider name; absent = unavailable in inspector |
 | `model` | string, optional | Model id; absent = unavailable |
 | `context` | object, optional | `{ "used_tokens": number, "limit_tokens": number }`, either may be absent |
