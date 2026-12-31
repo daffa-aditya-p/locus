@@ -873,3 +873,140 @@ fn forged_git_source_other_repo_refused() {
     assert!(!remove.status.success(), "remove via repo palsu diterima");
     assert!(home.join("worktrees/t-1").exists(), "worktree terhapus");
 }
+
+/// P2-7 git: file ignored di worktree adalah kerja yang tidak
+/// dibawa merge dan hilang saat remove; status menghitungnya,
+/// merge memperingatkan, remove tanpa --force menolak.
+#[test]
+fn git_ignored_file_counted_merge_warns_remove_refused() {
+    let h = TempHome::new("git-ignored");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let repo = make_repo(&h.0);
+    std::fs::write(repo.join(".gitignore"), "precious.txt\n").unwrap();
+    commit_all(&repo, "ignore precious");
+    create_ok(&home, "t-1", &repo);
+    let wt = home.join("worktrees/t-1");
+    std::fs::write(wt.join("precious.txt"), "kerja worker\n").unwrap();
+
+    let status = ok(&home, &["worktree", "status", "--task", "t-1"]);
+    assert!(status.contains("ignored=1"), "status: {status}");
+    assert!(status.contains("dirty=0"), "status: {status}");
+
+    let merge = ok(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    assert!(
+        merge.contains("ignored"),
+        "merge tidak memperingatkan ignored: {merge}"
+    );
+
+    let remove = run(&home, &["worktree", "remove", "--task", "t-1"]);
+    assert!(!remove.status.success(), "remove membuang ignored senyap");
+    assert!(
+        err_text(&remove).contains("ignored"),
+        "{}",
+        err_text(&remove)
+    );
+    assert!(wt.join("precious.txt").exists(), "precious hilang");
+    ok(&home, &["worktree", "remove", "--task", "t-1", "--force"]);
+    assert!(!wt.exists());
+}
+
+/// P2-7 snapshot: perubahan mode saja (chmod +x) terlihat di status,
+/// menghalangi remove, dan diteruskan merge ke source.
+#[cfg(unix)]
+#[test]
+fn snapshot_mode_only_change_counted_and_merged() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = TempHome::new("snap-mode");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::write(src.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    std::fs::set_permissions(src.join("run.sh"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    create_ok(&home, "t-1", &src);
+    let snap = home.join("snapshots/t-1");
+    std::fs::set_permissions(snap.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let status = ok(&home, &["worktree", "status", "--task", "t-1"]);
+    assert!(status.contains("dirty=1"), "mode-only tidak terlihat: {status}");
+    let remove = run(&home, &["worktree", "remove", "--task", "t-1"]);
+    assert!(!remove.status.success(), "remove membuang mode-only senyap");
+
+    ok(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    let mode = std::fs::metadata(src.join("run.sh"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o755, "mode tidak diteruskan merge");
+    let status = ok(&home, &["worktree", "status", "--task", "t-1"]);
+    assert!(status.contains("dirty=0"), "setelah merge: {status}");
+    ok(&home, &["worktree", "remove", "--task", "t-1"]);
+}
+
+/// P2-7 snapshot: isi direktori terkecuali (target/) dan direktori
+/// kosong baru dihitung status, diperingatkan merge (tidak disalin),
+/// dan menghalangi remove tanpa --force.
+#[test]
+fn snapshot_excluded_and_empty_dir_counted_remove_refused() {
+    let h = TempHome::new("snap-excluded");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::write(src.join("a.txt"), "asli\n").unwrap();
+    create_ok(&home, "t-1", &src);
+    let snap = home.join("snapshots/t-1");
+    std::fs::create_dir_all(snap.join("target")).unwrap();
+    std::fs::write(snap.join("target/work.txt"), "hasil build\n").unwrap();
+    std::fs::create_dir_all(snap.join("empty-new")).unwrap();
+
+    let status = ok(&home, &["worktree", "status", "--task", "t-1"]);
+    assert!(status.contains("excluded=1"), "status: {status}");
+    assert!(status.contains("new_empty_dirs=1"), "status: {status}");
+    assert!(status.contains("dirty=0"), "status: {status}");
+
+    let merge = ok(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    assert!(
+        merge.contains("excluded") && merge.contains("not copied"),
+        "merge tidak memperingatkan: {merge}"
+    );
+    assert!(!src.join("target/work.txt").exists(), "excluded ikut merge");
+    assert!(!src.join("empty-new").exists(), "empty dir ikut merge");
+
+    let remove = run(&home, &["worktree", "remove", "--task", "t-1"]);
+    assert!(!remove.status.success(), "remove membuang excluded senyap");
+    assert!(snap.join("target/work.txt").exists());
+    ok(&home, &["worktree", "remove", "--task", "t-1", "--force"]);
+    assert!(!snap.exists());
+}
+
+/// P2-7 compat: manifest format lama (tanpa mode/dirs) tetap bisa
+/// dibaca; perubahan mode tidak terdeteksi (residual terdokumentasi)
+/// tapi status/remove tidak rusak.
+#[cfg(unix)]
+#[test]
+fn snapshot_old_manifest_without_mode_still_loads() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = TempHome::new("snap-old-manifest");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::write(src.join("a.txt"), "asli\n").unwrap();
+    create_ok(&home, "t-1", &src);
+    let manifest = home.join("snapshots/t-1.orig.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let old: String = text
+        .split("\n[[dirs]]")
+        .next()
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("mode ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&manifest, old).unwrap();
+    let snap = home.join("snapshots/t-1");
+    std::fs::set_permissions(snap.join("a.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let status = ok(&home, &["worktree", "status", "--task", "t-1"]);
+    assert!(status.contains("dirty=0"), "manifest lama: {status}");
+    ok(&home, &["worktree", "remove", "--task", "t-1"]);
+}

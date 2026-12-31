@@ -27,9 +27,19 @@
 //!   perubahan yang tertinggal senyap.
 //! - Merge-back snapshot: file yang berubah di snapshot disalin balik
 //!   hanya bila source tidak berubah dari aslinya; berubah di kedua
-//!   sisi (atau symlink menghalangi) = konflik, tolak sebelum menulis
-//!   apa pun. Penghapusan di snapshot diteruskan bila source utuh.
-//!   Direktori terkecuali tidak pernah disentuh merge.
+//!   sisi (atau symlink menghalangi, termasuk symlink di komponen
+//!   parent mana pun) = konflik, tolak sebelum menulis apa pun.
+//!   Copy-back lewat file temp + rename agar hardlink di tujuan
+//!   tidak ikut berubah. Penghapusan di snapshot diteruskan bila
+//!   source utuh. Direktori terkecuali tidak pernah disentuh merge.
+//! - Kerja yang tidak dibawa merge tidak hilang senyap (QA3 P2-7):
+//!   file ignored di worktree git, isi direktori terkecuali dan
+//!   direktori kosong baru di snapshot, serta perubahan mode saja
+//!   dihitung di status, diperingatkan saat merge, dan menghalangi
+//!   remove tanpa --force. Residual: manifest snapshot format lama
+//!   (tanpa mode/dirs) tidak bisa mendeteksi perubahan mode saja
+//!   atau direktori kosong baru; direktori terkecuali yang kosong
+//!   dan penghapusan direktori kosong asli juga tidak terdeteksi.
 //! - Semua panggilan git argv-spawn, tanpa shell.
 
 use std::collections::BTreeMap;
@@ -38,7 +48,7 @@ use std::process::{Command, Output};
 
 use crate::{
     acquire_home_lock, atomic_write, clean, ensure_home, io_err, iso8601_utc, now_unix, parse_args,
-    root_tables, table_str, toml_quote, Args, CliError, CliResult,
+    root_tables, table_str, toml_quote, Args, CliError, CliResult, TomlValue,
 };
 
 const SNAPSHOT_MAX_FILES: usize = 5_000;
@@ -148,6 +158,18 @@ fn git_repo_of(cwd: &Path) -> CliResult<Option<(PathBuf, String)>> {
 fn git_dirty_files(dir: &Path) -> CliResult<Vec<String>> {
     let out = git_ok(dir, &["status", "--porcelain"], "git status")?;
     Ok(out.lines().map(|l| l.to_string()).collect())
+}
+
+/// Jumlah entri ignored di worktree (file/dir yang cocok .gitignore).
+/// Kerja ignored tidak dibawa merge dan hilang saat remove, jadi
+/// wajib terlihat dan menghalangi remove tanpa --force (QA3 P2-7).
+fn git_ignored_count(dir: &Path) -> CliResult<usize> {
+    let out = git_ok(
+        dir,
+        &["status", "--porcelain", "--ignored=matching"],
+        "git status --ignored",
+    )?;
+    Ok(out.lines().filter(|l| l.starts_with("!!")).count())
 }
 
 fn git_ahead(dir: &Path, base: &str) -> Option<usize> {
@@ -470,6 +492,39 @@ struct Walk {
     dirs: Vec<String>,
     skipped_symlinks: usize,
     skipped_other: usize,
+    /// File di dalam direktori terkecuali (.git/target/node_modules):
+    /// tidak disalin/di-merge, tapi kerja worker di sana tidak boleh
+    /// hilang senyap saat remove (QA3 P2-7). Penghitungan dibatasi
+    /// EXCLUDED_COUNT_MAX entri kunjungan; `excluded_capped` berarti
+    /// angka sebenarnya bisa lebih besar.
+    excluded_files: usize,
+    excluded_capped: bool,
+}
+
+const EXCLUDED_COUNT_MAX: usize = 10_000;
+
+/// Hitung file di bawah direktori terkecuali tanpa mengikuti symlink,
+/// berhenti setelah EXCLUDED_COUNT_MAX entri dikunjungi.
+fn count_excluded(root: &Path, walk: &mut Walk) {
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > EXCLUDED_COUNT_MAX {
+                walk.excluded_capped = true;
+                return;
+            }
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() => stack.push(entry.path()),
+                Ok(_) => walk.excluded_files += 1,
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 fn walk_snapshot(root: &Path, max_files: usize) -> CliResult<Walk> {
@@ -478,6 +533,8 @@ fn walk_snapshot(root: &Path, max_files: usize) -> CliResult<Walk> {
         dirs: Vec::new(),
         skipped_symlinks: 0,
         skipped_other: 0,
+        excluded_files: 0,
+        excluded_capped: false,
     };
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
@@ -506,6 +563,7 @@ fn walk_snapshot(root: &Path, max_files: usize) -> CliResult<Walk> {
                 walk.skipped_symlinks += 1;
             } else if ft.is_dir() {
                 if SNAPSHOT_EXCLUDED.contains(&name.as_str()) {
+                    count_excluded(&entry.path(), &mut walk);
                     continue;
                 }
                 walk.dirs.push(child_rel.clone());
@@ -537,18 +595,67 @@ fn manifest_path(home: &Path, task: &str) -> PathBuf {
     home.join("snapshots").join(format!("{task}.orig.toml"))
 }
 
-fn save_manifest(home: &Path, task: &str, files: &[(String, String, u64)]) -> CliResult<()> {
-    let mut out = String::from("# LOCUS snapshot originals (path + sha256 + size)\n");
-    for (rel, hash, size) in files {
+/// Mode permission file (unix, 0o7777); None di platform lain.
+fn file_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+struct OrigFile {
+    hash: String,
+    /// None pada manifest format lama (sebelum QA3 P2-7): perubahan
+    /// mode saja tidak terdeteksi untuk snapshot lama — residual
+    /// terdokumentasi, manifest baru selalu menulis mode.
+    mode: Option<u32>,
+}
+
+struct Manifest {
+    files: BTreeMap<String, OrigFile>,
+    /// Direktori asli; None pada manifest lama (direktori kosong baru
+    /// tidak terdeteksi untuk snapshot lama).
+    dirs: Option<Vec<String>>,
+}
+
+fn save_manifest(
+    home: &Path,
+    task: &str,
+    files: &[(String, String, u64, Option<u32>)],
+    dirs: &[String],
+) -> CliResult<()> {
+    let mut out = String::from("# LOCUS snapshot originals (path + sha256 + size + mode + dirs)\nversion = 2\n");
+    for (rel, hash, size, mode) in files {
         out.push_str("\n[[files]]\n");
         out.push_str(&format!("path = {}\n", toml_quote(rel)));
         out.push_str(&format!("sha256 = {}\n", toml_quote(hash)));
         out.push_str(&format!("size = {size}\n"));
+        if let Some(mode) = mode {
+            out.push_str(&format!("mode = {mode}\n"));
+        }
+    }
+    for dir in dirs {
+        out.push_str("\n[[dirs]]\n");
+        out.push_str(&format!("path = {}\n", toml_quote(dir)));
     }
     atomic_write(&manifest_path(home, task), &out)
 }
 
-fn load_manifest(home: &Path, task: &str) -> CliResult<BTreeMap<String, String>> {
+fn manifest_rel_ok(rel: &str) -> bool {
+    !rel.starts_with('/')
+        && !rel.split('/').any(|c| c == ".." || c.is_empty())
+        && !rel.contains('\\')
+}
+
+fn load_manifest(home: &Path, task: &str) -> CliResult<Manifest> {
     let path = manifest_path(home, task);
     let text = std::fs::read_to_string(&path).map_err(|e| {
         io_err(
@@ -561,66 +668,134 @@ fn load_manifest(home: &Path, task: &str) -> CliResult<BTreeMap<String, String>>
     })?;
     let root = crate::parse_toml(&text)
         .map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))?;
-    let mut map = BTreeMap::new();
+    let corrupt = |why: String| CliError::runtime(format!("{}: corrupt: {why}", path.display()));
+    let mut files = BTreeMap::new();
     if let Some(tables) = root_tables(&root, "files", &path)? {
         for t in tables {
-            let rel = table_str(t, "path", &path, "file")?.ok_or_else(|| {
-                CliError::runtime(format!(
-                    "{}: corrupt: file entry missing path",
-                    path.display()
-                ))
-            })?;
-            let hash = table_str(t, "sha256", &path, "file")?.ok_or_else(|| {
-                CliError::runtime(format!(
-                    "{}: corrupt: file entry missing sha256",
-                    path.display()
-                ))
-            })?;
+            let rel = table_str(t, "path", &path, "file")?
+                .ok_or_else(|| corrupt("file entry missing path".to_string()))?;
+            let hash = table_str(t, "sha256", &path, "file")?
+                .ok_or_else(|| corrupt("file entry missing sha256".to_string()))?;
             // Manifest adalah data: path traversal di dalamnya tidak
             // boleh mengarahkan merge keluar source/snapshot.
-            if rel.starts_with('/')
-                || rel.split('/').any(|c| c == ".." || c.is_empty())
-                || rel.contains('\\')
-            {
-                return Err(CliError::runtime(format!(
-                    "{}: corrupt: unsafe path {rel:?} in manifest — refusing",
-                    path.display()
+            if !manifest_rel_ok(&rel) {
+                return Err(corrupt(format!(
+                    "unsafe path {rel:?} in manifest — refusing"
                 )));
             }
-            map.insert(rel, hash);
+            let mode = match t.get("mode") {
+                None => None,
+                Some(TomlValue::Integer(i)) if (0..=0o7777).contains(i) => Some(*i as u32),
+                Some(_) => {
+                    return Err(corrupt(format!(
+                        "file entry {rel:?} has invalid mode — refusing"
+                    )))
+                }
+            };
+            if files.insert(rel.clone(), OrigFile { hash, mode }).is_some() {
+                return Err(corrupt(format!("duplicate file entry {rel:?}")));
+            }
         }
     }
-    Ok(map)
+    // version=2 menandai manifest yang mencatat mode+dirs; tanpa
+    // version dan tanpa [[dirs]] berarti manifest lama (dirs tidak
+    // diketahui), bukan "tidak ada direktori".
+    let versioned = match root.get("version") {
+        None => false,
+        Some(TomlValue::Integer(2)) => true,
+        Some(_) => return Err(corrupt("unknown manifest version — refusing".to_string())),
+    };
+    let dirs = match root_tables(&root, "dirs", &path)? {
+        None if !versioned => None,
+        None => Some(Vec::new()),
+        Some(tables) => {
+            let mut dirs = Vec::new();
+            for t in tables {
+                let rel = table_str(t, "path", &path, "dir")?
+                    .ok_or_else(|| corrupt("dir entry missing path".to_string()))?;
+                if !manifest_rel_ok(&rel) {
+                    return Err(corrupt(format!(
+                        "unsafe dir path {rel:?} in manifest — refusing"
+                    )));
+                }
+                dirs.push(rel);
+            }
+            Some(dirs)
+        }
+    };
+    Ok(Manifest { files, dirs })
 }
 
-/// Hash file snapshot saat ini: rel -> sha256.
-fn snapshot_hashes(root: &Path) -> CliResult<BTreeMap<String, String>> {
+struct SnapFile {
+    hash: String,
+    mode: Option<u32>,
+}
+
+struct SnapshotState {
+    files: BTreeMap<String, SnapFile>,
+    walk: Walk,
+}
+
+/// Keadaan snapshot saat ini: hash + mode per file, plus walk
+/// (direktori, isi terkecuali) untuk hitungan kerja tak-termerge.
+fn snapshot_state(root: &Path) -> CliResult<SnapshotState> {
     let walk = walk_snapshot(root, SNAPSHOT_WALK_MAX_FILES)?;
-    let mut map = BTreeMap::new();
+    let mut files = BTreeMap::new();
     for (rel, _) in &walk.files {
-        map.insert(rel.clone(), hash_file(&root.join(rel))?);
+        let path = root.join(rel);
+        files.insert(
+            rel.clone(),
+            SnapFile {
+                hash: hash_file(&path)?,
+                mode: file_mode(&path),
+            },
+        );
     }
-    Ok(map)
+    Ok(SnapshotState { files, walk })
 }
 
-/// rel yang berubah vs manifest: diubah, baru, atau dihapus.
-fn snapshot_changed(
-    orig: &BTreeMap<String, String>,
-    current: &BTreeMap<String, String>,
-) -> Vec<String> {
+/// rel yang berubah vs manifest: diubah (isi atau mode), baru, dihapus.
+fn snapshot_changed(orig: &Manifest, current: &BTreeMap<String, SnapFile>) -> Vec<String> {
     let mut changed: Vec<String> = Vec::new();
-    for (rel, hash) in current {
-        if orig.get(rel) != Some(hash) {
-            changed.push(rel.clone());
+    for (rel, cur) in current {
+        match orig.files.get(rel) {
+            None => changed.push(rel.clone()),
+            Some(o) => {
+                let mode_changed = matches!((o.mode, cur.mode), (Some(a), Some(b)) if a != b);
+                if o.hash != cur.hash || mode_changed {
+                    changed.push(rel.clone());
+                }
+            }
         }
     }
-    for rel in orig.keys() {
+    for rel in orig.files.keys() {
         if !current.contains_key(rel) {
             changed.push(rel.clone());
         }
     }
     changed.sort();
     changed
+}
+
+/// Direktori kosong yang dibuat worker (tidak ada di manifest asli,
+/// tidak berisi file/direktori): tidak disalin merge, hilang saat
+/// remove — wajib dihitung. Manifest lama: tidak diketahui, kosong.
+fn new_empty_dirs(orig: &Manifest, state: &SnapshotState) -> Vec<String> {
+    let Some(orig_dirs) = &orig.dirs else {
+        return Vec::new();
+    };
+    state
+        .walk
+        .dirs
+        .iter()
+        .filter(|dir| !orig_dirs.contains(dir))
+        .filter(|dir| {
+            let prefix = format!("{dir}/");
+            !state.files.keys().any(|f| f.starts_with(&prefix))
+                && !state.walk.dirs.iter().any(|d| d.starts_with(&prefix))
+        })
+        .cloned()
+        .collect()
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -928,7 +1103,7 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
                     SNAPSHOT_EXCLUDED.join(", ")
                 )));
             }
-            let copy = (|| -> CliResult<Vec<(String, String, u64)>> {
+            let copy = (|| -> CliResult<Vec<(String, String, u64, Option<u32>)>> {
                 std::fs::create_dir_all(&dest)
                     .map_err(|e| io_err(&format!("create {}", dest.display()), e))?;
                 for dir in &walk.dirs {
@@ -942,7 +1117,7 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
                     std::fs::copy(&from, &to).map_err(|e| {
                         io_err(&format!("copy {} -> {}", from.display(), to.display()), e)
                     })?;
-                    manifest.push((rel.clone(), hash_file(&to)?, *size));
+                    manifest.push((rel.clone(), hash_file(&to)?, *size, file_mode(&to)));
                 }
                 Ok(manifest)
             })();
@@ -964,7 +1139,7 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
                 created_at,
             };
             let persist = (|| -> CliResult<()> {
-                save_manifest(home, task, &manifest)?;
+                save_manifest(home, task, &manifest, &walk.dirs)?;
                 let mut records = load_records(home)?;
                 records.push(record.clone());
                 save_records(home, &records)
@@ -975,7 +1150,7 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
                 return Err(e);
             }
             println!(
-                "snapshot created: task={} kind=snapshot path={} source={} files={} bytes={} skipped_symlinks={} skipped_other={} excluded={}",
+                "snapshot created: task={} kind=snapshot path={} source={} files={} bytes={} skipped_symlinks={} skipped_other={} excluded={} excluded_files={}{}",
                 record.task,
                 record.path.display(),
                 record.source.display(),
@@ -983,7 +1158,9 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
                 total,
                 walk.skipped_symlinks,
                 walk.skipped_other,
-                SNAPSHOT_EXCLUDED.join(",")
+                SNAPSHOT_EXCLUDED.join(","),
+                walk.excluded_files,
+                if walk.excluded_capped { "+" } else { "" }
             );
             Ok(record)
         }
@@ -1153,26 +1330,41 @@ fn status_line(home: &Path, record: &Record) -> String {
             record.source.display()
         );
     }
-    let (dirty, ahead) = if record.kind == "git" {
+    let (dirty, ahead, extra) = if record.kind == "git" {
         let dirty = git_dirty_files(&record.path)
             .map(|f| f.len().to_string())
             .unwrap_or_else(|_| "unavailable".to_string());
         let ahead = git_ahead(&record.path, &record.base)
             .map(|n| n.to_string())
             .unwrap_or_else(|| "unavailable".to_string());
-        (dirty, ahead)
+        let ignored = git_ignored_count(&record.path)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|_| "unavailable".to_string());
+        (dirty, ahead, format!(" ignored={ignored}"))
     } else {
-        let dirty = (|| -> CliResult<usize> {
+        let counted = (|| -> CliResult<(usize, String)> {
             let orig = load_manifest(home, &record.task)?;
-            let current = snapshot_hashes(&record.path)?;
-            Ok(snapshot_changed(&orig, &current).len())
-        })()
-        .map(|n| n.to_string())
-        .unwrap_or_else(|_| "unavailable".to_string());
-        (dirty, "n/a".to_string())
+            let state = snapshot_state(&record.path)?;
+            let changed = snapshot_changed(&orig, &state.files).len();
+            let extra = format!(
+                " excluded={}{} new_empty_dirs={}",
+                state.walk.excluded_files,
+                if state.walk.excluded_capped { "+" } else { "" },
+                new_empty_dirs(&orig, &state).len()
+            );
+            Ok((changed, extra))
+        })();
+        match counted {
+            Ok((changed, extra)) => (changed.to_string(), "n/a".to_string(), extra),
+            Err(_) => (
+                "unavailable".to_string(),
+                "n/a".to_string(),
+                " excluded=unavailable new_empty_dirs=unavailable".to_string(),
+            ),
+        }
     };
     format!(
-        "{} {} path={} branch={} dirty={} ahead={} base={} source={}",
+        "{} {} path={} branch={} dirty={} ahead={}{} base={} source={}",
         record.task,
         record.kind,
         record.path.display(),
@@ -1183,6 +1375,7 @@ fn status_line(home: &Path, record: &Record) -> String {
         },
         dirty,
         ahead,
+        extra,
         if record.base.is_empty() {
             "-".to_string()
         } else {
@@ -1245,6 +1438,10 @@ fn merge_git(home: &Path, record: &Record, approve: bool) -> CliResult<()> {
         "  dirty: worktree={} source={}",
         wt_dirty.len(),
         source_dirty.len()
+    );
+    let ignored = git_ignored_count(&record.path).unwrap_or(0);
+    println!(
+        "  ignored in worktree: {ignored} (not carried by merge; remove will refuse without --force while they exist)"
     );
     if !approve && !(already && wt_dirty.is_empty()) {
         return Err(CliError::runtime(
@@ -1375,8 +1572,10 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
     }
     validate_snapshot_source(home, record)?;
     let orig = load_manifest(home, &record.task)?;
-    let current = snapshot_hashes(&record.path)?;
-    let changed = snapshot_changed(&orig, &current);
+    let state = snapshot_state(&record.path)?;
+    let current = &state.files;
+    let changed = snapshot_changed(&orig, current);
+    let empty_dirs = new_empty_dirs(&orig, &state);
     // Klasifikasi per file berubah SEBELUM menulis apa pun.
     let mut copies: Vec<String> = Vec::new();
     let mut deletes: Vec<String> = Vec::new();
@@ -1409,22 +1608,38 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
             }
             Some(_) => Some(hash_file(&source_path)?),
         };
-        match (in_snapshot, orig.get(rel), &source_hash) {
-            // Diubah/dibuat di snapshot.
-            (Some(snap_hash), orig_hash, src) => {
-                if src.as_ref() == Some(snap_hash) {
-                    // Source sudah sama persis: tidak ada yang perlu.
-                } else if src.as_ref() == orig_hash {
+        let source_mode = if source_hash.is_some() {
+            file_mode(&source_path)
+        } else {
+            None
+        };
+        match (in_snapshot, orig.files.get(rel), &source_hash) {
+            // Diubah/dibuat di snapshot (isi dan/atau mode).
+            (Some(snap), orig_file, src) => {
+                if src.as_ref() == Some(&snap.hash) {
+                    // Isi source sudah sama; mode saja yang mungkin
+                    // perlu diteruskan.
+                    let orig_mode = orig_file.and_then(|o| o.mode);
+                    if snap.mode.is_none() || source_mode == snap.mode {
+                        // Sudah sama persis: tidak ada yang perlu.
+                    } else if orig_mode.is_some() && source_mode == orig_mode {
+                        copies.push(rel.clone());
+                    } else {
+                        conflicts.push(format!("{rel} (mode changed on both sides)"));
+                    }
+                } else if src.as_ref() == orig_file.map(|o| &o.hash) {
                     copies.push(rel.clone());
                 } else {
                     conflicts.push(rel.clone());
                 }
             }
             // Dihapus di snapshot.
-            (None, Some(orig_hash), src) => {
+            (None, Some(orig_file), src) => {
                 if src.is_none() {
                     // Sudah hilang di source juga.
-                } else if src.as_ref() == Some(orig_hash) {
+                } else if src.as_ref() == Some(&orig_file.hash)
+                    && !matches!((orig_file.mode, source_mode), (Some(a), Some(b)) if a != b)
+                {
                     deletes.push(rel.clone());
                 } else {
                     conflicts.push(rel.clone());
@@ -1448,6 +1663,14 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
     }
     for rel in &deletes {
         println!("  delete: {rel}");
+    }
+    if state.walk.excluded_files > 0 || !empty_dirs.is_empty() {
+        println!(
+            "  warning: excluded={}{} new_empty_dirs={} in snapshot are not copied back (excluded dirs and empty dirs stay behind; remove will refuse without --force while they exist)",
+            state.walk.excluded_files,
+            if state.walk.excluded_capped { "+" } else { "" },
+            empty_dirs.len()
+        );
     }
     if !approve && !changed.is_empty() {
         return Err(CliError::runtime(
@@ -1555,18 +1778,20 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
     // Manifest baru = keadaan snapshot sekarang, supaya merge
     // berikutnya membandingkan dari titik ini.
     let walk = walk_snapshot(&record.path, SNAPSHOT_WALK_MAX_FILES)?;
-    let manifest: Vec<(String, String, u64)> = walk
+    let manifest: Vec<(String, String, u64, Option<u32>)> = walk
         .files
         .iter()
         .map(|(rel, size)| {
+            let cur = current.get(rel);
             (
                 rel.clone(),
-                current.get(rel).cloned().unwrap_or_default(),
+                cur.map(|c| c.hash.clone()).unwrap_or_default(),
                 *size,
+                cur.and_then(|c| c.mode),
             )
         })
         .collect();
-    save_manifest(home, &record.task, &manifest).map_err(|e| {
+    save_manifest(home, &record.task, &manifest, &walk.dirs).map_err(|e| {
         CliError::runtime(format!(
             "snapshot merge applied ({}) but updating manifest failed: {}",
             applied.join(", "),
@@ -1606,6 +1831,13 @@ fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> 
                     "worktree {} has {} uncommitted file(s); refusing to remove (commit/merge first, or --force to discard)",
                     record.path.display(),
                     dirty.len()
+                )));
+            }
+            let ignored = git_ignored_count(&record.path)?;
+            if ignored > 0 {
+                return Err(CliError::runtime(format!(
+                    "worktree {} has {ignored} ignored file(s) that merge does not carry; refusing to remove (move them out first, or --force to discard)",
+                    record.path.display()
                 )));
             }
         }
@@ -1706,13 +1938,17 @@ fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> 
     } else {
         if record.path.is_dir() && !force {
             let orig = load_manifest(home, &record.task)?;
-            let current = snapshot_hashes(&record.path)?;
-            let changed = snapshot_changed(&orig, &current);
-            if !changed.is_empty() {
+            let state = snapshot_state(&record.path)?;
+            let changed = snapshot_changed(&orig, &state.files);
+            let empty_dirs = new_empty_dirs(&orig, &state);
+            if !changed.is_empty() || state.walk.excluded_files > 0 || !empty_dirs.is_empty() {
                 return Err(CliError::runtime(format!(
-                    "snapshot {} has {} changed file(s) not merged back; refusing to remove (merge first, or --force to discard)",
+                    "snapshot {} has work not merged back (changed={} excluded={}{} new_empty_dirs={}); refusing to remove (merge/move it out first, or --force to discard)",
                     record.path.display(),
-                    changed.len()
+                    changed.len(),
+                    state.walk.excluded_files,
+                    if state.walk.excluded_capped { "+" } else { "" },
+                    empty_dirs.len()
                 )));
             }
         }
@@ -1760,7 +1996,10 @@ listed; dirty worktree/source is refused; success is a --no-ff merge
 commit into the source's current branch. Snapshot: changed files
 copy back only where the source is unchanged from the original;
 changed on both sides = conflict, refused before writing.
-remove refuses dirty/unmerged isolation unless --force discards it.
+remove refuses dirty/unmerged isolation unless --force discards it;
+ignored files (git), excluded-dir contents, new empty dirs and
+mode-only changes (snapshot) also block remove and are counted in
+status (old snapshot manifests cannot detect mode/empty-dir work).
 Do not remove isolation while its worker is still running.";
 
 fn required_task(args: &Args) -> CliResult<String> {
