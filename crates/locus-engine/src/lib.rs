@@ -1287,11 +1287,11 @@ impl EngineAdapter for ExternalApiAdapter {
         None
     }
     fn probe(&self) -> Capabilities {
-        let configured = self.endpoint_configured_override.unwrap_or_else(|| {
-            std::env::var_os("LOCUS_EXTERNAL_API_ENDPOINT")
-                .map(|v| !v.is_empty())
-                .unwrap_or(false)
-        });
+        // Configured means endpoint + key-env name + model all
+        // present and endpoint valid; the key value is never read.
+        let configured = self
+            .endpoint_configured_override
+            .unwrap_or_else(|| crate::api::ApiConfig::configured(None));
         Capabilities {
             installed: configured,
             // Stub: capability-nya memang diketahui (belum ada).
@@ -1304,9 +1304,9 @@ impl EngineAdapter for ExternalApiAdapter {
             sandbox: false,
             notes: vec![
                 if configured {
-                    "endpoint env present (value not read)".into()
+                    "endpoint/key-env/model configured (key value not read)".into()
                 } else {
-                    "LOCUS_EXTERNAL_API_ENDPOINT not set".into()
+                    "api not configured: set LOCUS_EXTERNAL_API_ENDPOINT, LOCUS_EXTERNAL_API_KEY_ENV, LOCUS_EXTERNAL_API_MODEL".into()
                 },
                 "api engine: OpenAI-compatible chat completions over HTTPS via curl; text-only, no tool/file access".into(),
             ],
