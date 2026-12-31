@@ -348,3 +348,158 @@ fn memory_restore_requires_yes_and_makes_safety_backup() {
     let search = ok(&h.0, &["memory", "search", "newer", "--all-namespaces"]);
     assert!(search.contains("newer entry"), "safety backup lost data: {search}");
 }
+
+fn write_tasks(home: &Path, rows: &[(&str, &str, &str, &str)]) {
+    // (id, title, assignee, status)
+    let mut out = String::new();
+    for (i, (id, title, assignee, status)) in rows.iter().enumerate() {
+        out.push_str(&format!(
+            "\n[[tasks]]\nid = \"{id}\"\ntitle = \"{title}\"\nassignee = \"{assignee}\"\npriority = \"normal\"\nstatus = \"{status}\"\ncreated_seq = {}\nupdated_at = \"2026-12-31T00:00:00+00:00\"\n",
+            i + 1
+        ));
+    }
+    std::fs::write(home.join("tasks.toml"), out).unwrap();
+}
+
+/// Brick fix: 3 in_progress tasks (cap 2) must not break
+/// list/cancel/done/status; only starting another is refused,
+/// with a repair hint, until the count is back under the cap.
+#[test]
+fn over_cap_tasks_do_not_brick_repair_commands() {
+    let h = TempHome::new("brick");
+    init(&h.0);
+    write_tasks(
+        &h.0,
+        &[
+            ("t-1", "satu", "sweet", "in_progress"),
+            ("t-2", "dua", "suro", "in_progress"),
+            ("t-3", "tiga", "alexandra", "in_progress"),
+            ("t-4", "empat", "dipan", "todo"),
+        ],
+    );
+    let list = ok(&h.0, &["task", "list"]);
+    assert!(list.contains("t-3"), "{list}");
+    ok(&h.0, &["status"]);
+    ok(&h.0, &["board"]);
+    // Starting a fourth is refused with a clear message.
+    let out = run(&h.0, &["task", "start", "t-4"]);
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("worker cap"), "{}", combined(&out));
+    // Repair path works: cancel one, done another, then start fits.
+    ok(&h.0, &["task", "cancel", "t-3"]);
+    let out = run(&h.0, &["task", "start", "t-4"]);
+    assert_eq!(out.status.code(), Some(1), "2/2 still full: {}", combined(&out));
+    ok(&h.0, &["task", "done", "t-2", "--summary", "selesai"]);
+    ok(&h.0, &["task", "start", "t-4"]);
+    let list = ok(&h.0, &["task", "list"]);
+    assert!(list.lines().any(|l| l.contains("t-4") && l.contains("in_progress")), "{list}");
+}
+
+/// QA-AG-10: --depends persists, start enforces dependencies + cap,
+/// unknown/self dependencies are refused, duplicates still refused.
+#[test]
+fn task_depends_persist_and_start_enforces_them() {
+    let h = TempHome::new("depends");
+    init(&h.0);
+    ok(&h.0, &["task", "add", "fondasi", "--assignee", "sweet"]);
+    ok(&h.0, &["task", "add", "lanjutan", "--assignee", "suro", "--depends", "t-1"]);
+    let toml = std::fs::read_to_string(h.0.join("tasks.toml")).unwrap();
+    assert!(toml.contains("depends_on = [\"t-1\"]"), "{toml}");
+    let list = ok(&h.0, &["task", "list"]);
+    assert!(list.contains("depends: t-1"), "{list}");
+
+    let out = run(&h.0, &["task", "start", "t-2"]);
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("dependencies not done"), "{}", combined(&out));
+
+    assert_ne!(code(&h.0, &["task", "add", "yatim", "--depends", "t-99"]), 0);
+    // Duplicate open task (same title+assignee) still rejected.
+    assert_ne!(code(&h.0, &["task", "add", "fondasi", "--assignee", "sweet"]), 0);
+
+    ok(&h.0, &["task", "done", "t-1", "--summary", "beres"]);
+    ok(&h.0, &["task", "start", "t-2"]);
+    // Idempotent start.
+    let again = ok(&h.0, &["task", "start", "t-2"]);
+    assert!(again.contains("already in_progress"), "{again}");
+    // Done/cancelled cannot start.
+    assert_ne!(code(&h.0, &["task", "start", "t-1"]), 0);
+}
+
+/// QA-PERF-01 functional regression: 10k tasks, status + add stay
+/// fast (was ~3.3s / ~9.4s in a debug build on the QA machine;
+/// the O(n^2) queue-insert load is gone).
+#[test]
+fn ten_thousand_tasks_status_and_add_stay_fast() {
+    let h = TempHome::new("perf10k");
+    init(&h.0);
+    let mut out = String::new();
+    for i in 1..=10_000 {
+        out.push_str(&format!(
+            "\n[[tasks]]\nid = \"t-{i}\"\ntitle = \"task number {i} unique\"\nassignee = \"sweet\"\npriority = \"normal\"\nstatus = \"todo\"\ncreated_seq = {i}\nupdated_at = \"2026-12-31T00:00:00+00:00\"\n"
+        ));
+    }
+    std::fs::write(h.0.join("tasks.toml"), out).unwrap();
+    let t0 = std::time::Instant::now();
+    let status = ok(&h.0, &["status"]);
+    let status_elapsed = t0.elapsed();
+    assert!(status.contains("10000 total"), "{status}");
+    let t0 = std::time::Instant::now();
+    ok(&h.0, &["task", "add", "satu lagi unik", "--assignee", "sweet"]);
+    let add_elapsed = t0.elapsed();
+    eprintln!("perf10k status={status_elapsed:?} add={add_elapsed:?}");
+    assert!(status_elapsed.as_secs() < 5, "status too slow: {status_elapsed:?}");
+    assert!(add_elapsed.as_secs() < 5, "add too slow: {add_elapsed:?}");
+    let list = ok(&h.0, &["task", "list"]);
+    assert!(list.contains("t-10001"), "new task missing");
+}
+
+/// launch --task: binds to an existing task, marks in_progress
+/// only after approval, refuses assignee mismatch / unmet deps.
+#[cfg(unix)]
+#[test]
+fn launch_task_binding_marks_in_progress_after_approval() {
+    let h = TempHome::new("launch-task");
+    init(&h.0);
+    let (bin_dir, record) = fake_engine(&h.0, "codex");
+    ok(&h.0, &["task", "add", "kerjaan sweet", "--assignee", "sweet"]);
+    ok(&h.0, &["task", "add", "kerjaan suro", "--assignee", "suro", "--depends", "t-1"]);
+
+    // Unknown task / mismatch / unmet dependency refused pre-spawn.
+    for args in [
+        vec!["launch", "--agent", "sweet", "--approve", "--task", "t-99", "--headless", "--prompt", "x"],
+        vec!["launch", "--agent", "sweet", "--approve", "--task", "t-2", "--headless", "--prompt", "x"],
+        vec!["launch", "--agent", "suro", "--approve", "--task", "t-2", "--headless", "--prompt", "x"],
+    ] {
+        let out = launch_with_fake(&h.0, &bin_dir, &record, &args);
+        assert_ne!(out.status.code(), Some(0), "{args:?}: {}", combined(&out));
+        assert!(!record.exists(), "spawned despite bad --task: {args:?}");
+    }
+
+    // Without --approve the task stays todo.
+    let out = launch_with_fake(
+        &h.0,
+        &bin_dir,
+        &record,
+        &["launch", "--agent", "sweet", "--task", "t-1", "--headless", "--prompt", "x"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(combined(&out).contains("task:"), "{}", combined(&out));
+    let list = ok(&h.0, &["task", "list"]);
+    assert!(list.lines().any(|l| l.contains("t-1") && l.contains("todo")), "{list}");
+    assert!(!record.exists());
+
+    // Approved: spawns and marks in_progress.
+    let out = launch_with_fake(
+        &h.0,
+        &bin_dir,
+        &record,
+        &["launch", "--agent", "sweet", "--approve", "--task", "t-1", "--headless", "--prompt", "x"],
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(record.exists());
+    let list = ok(&h.0, &["task", "list"]);
+    assert!(
+        list.lines().any(|l| l.contains("t-1") && l.contains("in_progress")),
+        "{list}"
+    );
+}

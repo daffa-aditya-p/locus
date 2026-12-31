@@ -6,8 +6,10 @@
 //!
 //! State under `$LOCUS_HOME` (default `~/.locus`): `config.toml`
 //! (never overwritten by init), `memory.db` (locus-memory SQLite),
-//! `tasks.toml` / `inbox.toml` (`[[tasks]]` / `[[inbox]]` tables; tasks
-//! load through `locus_core::TaskQueue` so cap + duplicate rules hold),
+//! `tasks.toml` / `inbox.toml` (`[[tasks]]` / `[[inbox]]` tables;
+//! loading is O(n) and tolerant of an over-cap in_progress count so
+//! list/done/cancel can self-repair, while add/start enforce the
+//! duplicate, dependency, and cap rules),
 //! and `state.json` (Herdr mods snapshot, schema_version 1, atomic
 //! tmp+rename after every mutation). `github.json` caches the last
 //! `locus github` snapshot (real `gh` CLI data or a classified
@@ -22,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use locus_core::{
     parse_toml, ActionKind, ApprovalGrant, ApprovalPolicy, Checkpoint, Config,
-    Decision, LifecycleState, Priority, Task, TaskQueue, TomlValue,
+    normalize_title, Decision, LifecycleState, Priority, Task, TomlValue,
 };
 use locus_engine::{
     adapter_for, run_command_spec, run_program, AttemptOutcome, Checkpoint as EngineCheckpoint,
@@ -821,7 +823,23 @@ fn lifecycle_for_status(status: &str) -> Option<LifecycleState> {
     }
 }
 
-fn load_tasks(home: &Path, cfg: &Config) -> CliResult<Vec<TaskRecord>> {
+/// Load tasks.toml in O(n) (QA-PERF-01).
+///
+/// The old loader inserted every record into a TaskQueue, whose
+/// duplicate check is a linear scan per insert: O(n^2) overall
+/// (status took seconds at 10k tasks, add ~3 such loads). It also
+/// rejected the whole file when more than `max_concurrent_workers`
+/// tasks were in_progress, bricking every task command including
+/// list/cancel — the very commands needed to repair it.
+///
+/// Now loading only rejects genuinely corrupt records (empty or
+/// duplicate id, empty title, unknown status/priority, malformed
+/// depends_on). Cap, duplicate-open, and dependency rules are
+/// enforced where they belong: at `task add`, `task start`, and
+/// `launch --task`. An over-cap file loads fine; start/launch
+/// refuse to add another in_progress task until done/cancel brings
+/// the count back under the cap.
+fn load_tasks(home: &Path, _cfg: &Config) -> CliResult<Vec<TaskRecord>> {
     let path = home.join("tasks.toml");
     if !path.exists() {
         return Ok(Vec::new());
@@ -832,9 +850,29 @@ fn load_tasks(home: &Path, cfg: &Config) -> CliResult<Vec<TaskRecord>> {
         parse_toml(&text).map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))?;
     let mut records = Vec::new();
     if let Some(TomlValue::ArrayOfTables(tables)) = root.get("tasks") {
+        let mut seen_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(tables.len());
         for t in tables {
             let id = table_str(t, "id").unwrap_or_default();
             let title = table_str(t, "title").unwrap_or_default();
+            if id.trim().is_empty() {
+                return Err(CliError::runtime(format!(
+                    "{}: task with empty id",
+                    path.display()
+                )));
+            }
+            if title.trim().is_empty() {
+                return Err(CliError::runtime(format!(
+                    "{}: task {id:?} has empty title",
+                    path.display()
+                )));
+            }
+            if !seen_ids.insert(id.clone()) {
+                return Err(CliError::runtime(format!(
+                    "{}: duplicate task id {id:?}",
+                    path.display()
+                )));
+            }
             let status = table_str(t, "status").unwrap_or_else(|| "todo".into());
             let state = lifecycle_for_status(&status).ok_or_else(|| {
                 CliError::runtime(format!(
@@ -857,9 +895,50 @@ fn load_tasks(home: &Path, cfg: &Config) -> CliResult<Vec<TaskRecord>> {
             if let Some(TomlValue::Integer(n)) = t.get("created_seq") {
                 task.created_seq = (*n).max(0) as u64;
             }
+            // depends_on = ["t-1", "t-2"] (a bare string is tolerated
+            // for hand-edited files); anything else is corrupt.
+            match t.get("depends_on") {
+                None => {}
+                Some(TomlValue::String(one)) => {
+                    if one.trim().is_empty() {
+                        return Err(CliError::runtime(format!(
+                            "{}: task {:?} has empty depends_on entry",
+                            path.display(),
+                            task.id
+                        )));
+                    }
+                    task.depends_on = vec![one.clone()];
+                }
+                Some(TomlValue::Array(items)) => {
+                    for item in items {
+                        match item {
+                            TomlValue::String(dep) if !dep.trim().is_empty() => {
+                                if !task.depends_on.contains(dep) {
+                                    task.depends_on.push(dep.clone());
+                                }
+                            }
+                            _ => {
+                                return Err(CliError::runtime(format!(
+                                    "{}: task {:?} has malformed depends_on (expected array of task id strings)",
+                                    path.display(),
+                                    task.id
+                                )))
+                            }
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(CliError::runtime(format!(
+                        "{}: task {:?} has malformed depends_on (expected array of task id strings)",
+                        path.display(),
+                        task.id
+                    )))
+                }
+            }
             let summary = table_str(t, "summary").unwrap_or_default();
             if status == "done" {
                 task.checkpoint = Some(Checkpoint::new(summary.clone(), "cli"));
+                task.completed = true;
             }
             records.push(TaskRecord {
                 task,
@@ -870,17 +949,6 @@ fn load_tasks(home: &Path, cfg: &Config) -> CliResult<Vec<TaskRecord>> {
         }
     }
     records.sort_by_key(|r| r.task.created_seq);
-    // Enforce queue rules (worker cap, duplicate open tasks, ids) on load.
-    let mut queue = TaskQueue::from_config(cfg);
-    for r in &records {
-        queue.insert(r.task.clone()).map_err(|e| {
-            CliError::runtime(format!(
-                "{}: task {:?} rejected: {e}",
-                path.display(),
-                r.task.id
-            ))
-        })?;
-    }
     Ok(records)
 }
 
@@ -898,6 +966,10 @@ fn save_tasks(home: &Path, records: &[TaskRecord]) -> CliResult<()> {
         }
         out.push_str(&format!("priority = {}\n", toml_quote(r.task.priority.as_str())));
         out.push_str(&format!("status = {}\n", toml_quote(&r.status)));
+        if !r.task.depends_on.is_empty() {
+            let deps: Vec<String> = r.task.depends_on.iter().map(|d| toml_quote(d)).collect();
+            out.push_str(&format!("depends_on = [{}]\n", deps.join(", ")));
+        }
         out.push_str(&format!("created_seq = {}\n", r.task.created_seq));
         if !r.summary.is_empty() {
             out.push_str(&format!("summary = {}\n", toml_quote(&r.summary)));
@@ -955,7 +1027,7 @@ fn save_inbox(home: &Path, records: &[InboxRecord]) -> CliResult<()> {
     atomic_write(&home.join("inbox.toml"), &out)
 }
 
-fn next_id(prefix: &str, existing: &[String]) -> String {
+fn next_id<'a>(prefix: &str, existing: impl Iterator<Item = &'a str>) -> String {
     let mut max = 0u64;
     for id in existing {
         if let Some(n) = id
@@ -1660,13 +1732,13 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
     match sub {
         "" | "--help" | "-h" | "help" => {
-            println!("usage:\n  locus task add <title> [--assignee ID] [--priority low|normal|high|critical]\n  locus task list\n  locus task done <id> --summary S\n  locus task cancel <id>");
+            println!("usage:\n  locus task add <title> [--assignee ID] [--priority low|normal|high|critical] [--depends t-1,t-2]\n  locus task list\n  locus task start <id>\n  locus task done <id> --summary S\n  locus task cancel <id>\n\n--depends persists depends_on in tasks.toml; ids must already\nexist. `task start` moves todo/blocked to in_progress only when\nall dependencies are done and the worker cap has room.");
             Ok(())
         }
         "add" => {
-            let args = parse_args(&rest[1..], &["assignee", "priority"], &[])?;
+            let args = parse_args(&rest[1..], &["assignee", "priority", "depends"], &[])?;
             if args.help() {
-                println!("usage: locus task add <title> [--assignee ID] [--priority low|normal|high|critical]");
+                println!("usage: locus task add <title> [--assignee ID] [--priority low|normal|high|critical] [--depends t-1,t-2]");
                 return Ok(());
             }
             let title = args.positionals.join(" ");
@@ -1688,23 +1760,92 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
                 })?,
                 None => Priority::Normal,
             };
+            let mut depends_on: Vec<String> = Vec::new();
+            if let Some(raw) = args.flag("depends") {
+                for part in raw.split(',') {
+                    let dep = part.trim();
+                    if dep.is_empty() {
+                        return Err(CliError::usage(
+                            "--depends takes comma-separated task ids, e.g. --depends t-1,t-2",
+                        ));
+                    }
+                    if !depends_on.iter().any(|d| d == dep) {
+                        depends_on.push(dep.to_string());
+                    }
+                }
+            }
             let mut records = load_tasks(home, &cfg)?;
-            let ids: Vec<String> = records.iter().map(|r| r.task.id.clone()).collect();
-            let id = next_id("t", &ids);
+            let id = next_id("t", records.iter().map(|r| r.task.id.as_str()));
+            // Dependencies must be real, existing tasks (QA-AG-10);
+            // a forward reference would make start-order ambiguous.
+            for dep in &depends_on {
+                if dep == &id {
+                    return Err(CliError::runtime(format!(
+                        "task cannot depend on itself ({dep})"
+                    )));
+                }
+                if !records.iter().any(|r| &r.task.id == dep) {
+                    return Err(CliError::runtime(format!(
+                        "--depends: no such task: {dep} (see `locus task list`)"
+                    )));
+                }
+            }
+            // Cycle check: following depends_on from the new deps
+            // must never reach the new id (possible only via a
+            // hand-edited forward reference). Iterative DFS, O(n).
+            {
+                let by_id: std::collections::HashMap<&str, &TaskRecord> =
+                    records.iter().map(|r| (r.task.id.as_str(), r)).collect();
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                let mut stack: Vec<&str> = depends_on.iter().map(|d| d.as_str()).collect();
+                while let Some(cur) = stack.pop() {
+                    if cur == id {
+                        return Err(CliError::runtime(format!(
+                            "--depends would create a dependency cycle through {id}"
+                        )));
+                    }
+                    if seen.insert(cur) {
+                        if let Some(rec) = by_id.get(cur) {
+                            stack.extend(rec.task.depends_on.iter().map(|d| d.as_str()));
+                        }
+                    }
+                }
+            }
+            // Duplicate open task check in one O(n) scan over
+            // normalized titles (QA-PERF-01: building a TaskQueue by
+            // insert made this O(n^2) at 10k tasks).
+            let norm_title = normalize_title(&title);
+            let norm_assignee = args
+                .flag("assignee")
+                .map(|a| a.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if let Some(existing) = records.iter().find(|r| {
+                matches!(r.status.as_str(), "todo" | "in_progress" | "blocked")
+                    && normalize_title(&r.task.title) == norm_title
+                    && r.task
+                        .assignee
+                        .as_deref()
+                        .map(|a| a.trim().to_ascii_lowercase())
+                        .unwrap_or_default()
+                        == norm_assignee
+            }) {
+                return Err(CliError::runtime(format!(
+                    "task rejected: duplicate of open task {:?} (same title and assignee)",
+                    existing.task.id
+                )));
+            }
             let mut task = Task::new(&id, &title).with_priority(priority);
             if let Some(a) = args.flag("assignee") {
                 task = task.with_assignee(a);
             }
-            // Queue rules (duplicate open task etc.) before persisting.
-            let mut queue = TaskQueue::from_config(&cfg);
-            for r in &records {
-                let _ = queue.insert(r.task.clone());
-            }
-            queue
-                .insert(task.clone())
-                .map_err(|e| CliError::runtime(format!("task rejected: {e}")))?;
-            let seq = records.iter().map(|r| r.task.created_seq).max().unwrap_or(0) + 1;
-            task.created_seq = seq;
+            task.depends_on = depends_on;
+            task.created_seq =
+                records.iter().map(|r| r.task.created_seq).max().unwrap_or(0) + 1;
+            let depends_label = if task.depends_on.is_empty() {
+                String::new()
+            } else {
+                format!(" (depends: {})", task.depends_on.join(","))
+            };
             records.push(TaskRecord {
                 task,
                 status: "todo".into(),
@@ -1712,8 +1853,8 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
                 updated_at: iso8601_utc(now_unix()),
             });
             save_tasks(home, &records)?;
-            write_state(home, &cfg)?;
-            println!("{id}  todo  {title}");
+            write_state_best_effort(home, &cfg, Some(&records), None);
+            println!("{id}  todo  {}{depends_label}", clean(&title));
             Ok(())
         }
         "list" => {
@@ -1728,15 +1869,51 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
                 println!("no tasks");
             }
             for r in &records {
+                let depends_label = if r.task.depends_on.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (depends: {})", r.task.depends_on.join(","))
+                };
                 println!(
-                    "{:<6} {:<12} {:<8} {:<10} {}",
+                    "{:<6} {:<12} {:<8} {:<10} {}{depends_label}",
                     r.task.id,
                     r.status,
                     r.task.priority.as_str(),
                     r.task.assignee.as_deref().unwrap_or("-"),
-                    r.task.title
+                    clean(&r.task.title)
                 );
             }
+            Ok(())
+        }
+        "start" => {
+            let args = parse_args(&rest[1..], &[], &[])?;
+            if args.help() {
+                println!("usage: locus task start <id>\n\nMove a todo/blocked task to in_progress. Refused while any\ndependency is not done, or while the worker cap is full\n(coordinator-assigned tasks are cap-exempt).");
+                return Ok(());
+            }
+            let id = one_positional(&args, "task start")?;
+            let (cfg, _) = load_config(home)?;
+            let mut records = load_tasks(home, &cfg)?;
+            let pos = records
+                .iter()
+                .position(|r| r.task.id == id)
+                .ok_or_else(|| CliError::runtime(format!("no such task: {id}")))?;
+            if records[pos].status == "in_progress" {
+                println!("{id} already in_progress");
+                return Ok(());
+            }
+            check_task_startable(
+                &cfg,
+                &records,
+                &records[pos].clone(),
+                records[pos].task.assignee.as_deref(),
+            )?;
+            records[pos].status = "in_progress".into();
+            records[pos].task.state = LifecycleState::Working;
+            records[pos].updated_at = iso8601_utc(now_unix());
+            save_tasks(home, &records)?;
+            write_state_best_effort(home, &cfg, Some(&records), None);
+            println!("{id}  in_progress");
             Ok(())
         }
         "done" => {
@@ -1764,34 +1941,17 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
             if records[pos].status == "cancelled" {
                 return Err(CliError::runtime(format!("{id} is cancelled; cannot mark done")));
             }
-            // Drive the core queue through legal transitions.
-            let mut queue = TaskQueue::from_config(&cfg);
-            for r in &records {
-                queue.insert(r.task.clone()).map_err(|e| CliError::runtime(e.to_string()))?;
-            }
-            let state = queue.get(&id).unwrap().state;
-            match state {
-                LifecycleState::Queued => {
-                    queue.transition(&id, LifecycleState::Starting)
-                        .and_then(|_| queue.transition(&id, LifecycleState::Working))
-                        .map_err(|e| CliError::runtime(e.to_string()))?;
-                }
-                LifecycleState::WaitingInput | LifecycleState::WaitingApproval => {
-                    queue.transition(&id, LifecycleState::Working)
-                        .map_err(|e| CliError::runtime(e.to_string()))?;
-                }
-                _ => {}
-            }
-            queue
-                .complete_and_dormant(&id, Checkpoint::new(&summary, "cli"))
-                .map_err(|e| CliError::runtime(format!("cannot complete {id}: {e}")))?;
+            // Direct transition, no queue rebuild: done/cancel are
+            // the self-repair path and must work even when the file
+            // holds more in_progress tasks than the cap.
             records[pos].task.state = LifecycleState::Dormant;
+            records[pos].task.completed = true;
             records[pos].task.checkpoint = Some(Checkpoint::new(&summary, "cli"));
             records[pos].status = "done".into();
             records[pos].summary = summary;
             records[pos].updated_at = iso8601_utc(now_unix());
             save_tasks(home, &records)?;
-            write_state(home, &cfg)?;
+            write_state_best_effort(home, &cfg, Some(&records), None);
             println!("{id}  done");
             Ok(())
         }
@@ -1815,23 +1975,17 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
             if records[pos].status == "done" {
                 return Err(CliError::runtime(format!("{id} is done; cannot cancel")));
             }
-            let mut queue = TaskQueue::from_config(&cfg);
-            for r in &records {
-                queue.insert(r.task.clone()).map_err(|e| CliError::runtime(e.to_string()))?;
-            }
-            queue
-                .cancel_and_dormant(&id)
-                .map_err(|e| CliError::runtime(format!("cannot cancel {id}: {e}")))?;
             records[pos].task.state = LifecycleState::Dormant;
+            records[pos].task.completed = false;
             records[pos].status = "cancelled".into();
             records[pos].updated_at = iso8601_utc(now_unix());
             save_tasks(home, &records)?;
-            write_state(home, &cfg)?;
+            write_state_best_effort(home, &cfg, Some(&records), None);
             println!("{id}  cancelled");
             Ok(())
         }
         other => Err(CliError::usage(format!(
-            "unknown task subcommand {other:?} (add|list|done|cancel)"
+            "unknown task subcommand {other:?} (add|list|start|done|cancel)"
         ))),
     }
 }
@@ -1860,7 +2014,7 @@ fn cmd_inbox(home: &Path, rest: &[String]) -> CliResult<()> {
                     r.status,
                     r.kind,
                     r.agent_id.as_deref().unwrap_or("-"),
-                    r.title
+                    clean(&r.title)
                 );
             }
             Ok(())
@@ -1888,8 +2042,7 @@ fn cmd_inbox(home: &Path, rest: &[String]) -> CliResult<()> {
                 }
             }
             let mut records = load_inbox(home)?;
-            let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
-            let id = next_id("i", &ids);
+            let id = next_id("i", records.iter().map(|r| r.id.as_str()));
             records.push(InboxRecord {
                 id: id.clone(),
                 title: title.clone(),
@@ -1900,8 +2053,8 @@ fn cmd_inbox(home: &Path, rest: &[String]) -> CliResult<()> {
                 created_at: iso8601_utc(now_unix()),
             });
             save_inbox(home, &records)?;
-            write_state(home, &cfg)?;
-            println!("{id}  pending  {title}");
+            write_state_best_effort(home, &cfg, None, Some(&records));
+            println!("{id}  pending  {}", clean(&title));
             Ok(())
         }
         "resolve" => {
@@ -1923,7 +2076,7 @@ fn cmd_inbox(home: &Path, rest: &[String]) -> CliResult<()> {
             }
             records[pos].status = "resolved".into();
             save_inbox(home, &records)?;
-            write_state(home, &cfg)?;
+            write_state_best_effort(home, &cfg, None, Some(&records));
             println!("{id}  resolved");
             Ok(())
         }
@@ -2293,7 +2446,7 @@ fn print_grouped_tasks(tasks: &[TaskRecord], columns: &[&str], with_assignee: bo
                     r.task.id,
                     r.task.priority.as_str(),
                     r.task.assignee.as_deref().unwrap_or("-"),
-                    r.task.title
+                    clean(&r.task.title)
                 );
             } else {
                 println!("  {} [{}] {}", r.task.id, r.task.priority.as_str(), r.task.title);
@@ -2305,7 +2458,7 @@ fn print_grouped_tasks(tasks: &[TaskRecord], columns: &[&str], with_assignee: bo
     if !other.is_empty() {
         println!("== OTHER ({}) ==", other.len());
         for r in other {
-            println!("  {} ({}) {}", r.task.id, r.status, r.task.title);
+            println!("  {} ({}) {}", r.task.id, r.status, clean(&r.task.title));
         }
     }
 }
@@ -3503,7 +3656,7 @@ commands:
   doctor                probe config/memory/engines/Herdr/age/gh
   agents                roster with role/engine/fallback/status
   status [--oneline]    worker/task/inbox status
-  task add|list|done|cancel
+  task add|list|start|done|cancel
   inbox list|add|resolve
   memory add|search|export-core|backup|restore|consolidate
   board | kanban        task views grouped by state
@@ -3552,7 +3705,7 @@ fn run(argv: &[String]) -> CliResult<()> {
     // the home dir, so read-only queries like `memory search` before
     // `init` must not create anything — QA-AG-05).
     let mutating = match cmd {
-        "task" => matches!(tail.first().map(|s| s.as_str()), Some("add" | "done" | "cancel")),
+        "task" => matches!(tail.first().map(|s| s.as_str()), Some("add" | "start" | "done" | "cancel")),
         "inbox" => matches!(tail.first().map(|s| s.as_str()), Some("add" | "resolve")),
         "memory" => matches!(
             tail.first().map(|s| s.as_str()),
