@@ -249,8 +249,7 @@ pub fn redact_secrets(text: &str) -> (String, bool) {
     let mut changed = false;
 
     // PEM private-key blocks (possibly multi-line).
-    loop {
-        let Some(begin) = out.find("-----BEGIN") else { break };
+    while let Some(begin) = out.find("-----BEGIN") {
         let Some(end_rel) = out[begin..].find("PRIVATE KEY-----") else { break };
         let after_begin = begin + end_rel + "PRIVATE KEY-----".len();
         let end = out[after_begin..]
@@ -339,7 +338,7 @@ pub fn redact_secrets(text: &str) -> (String, bool) {
     let mut result = String::with_capacity(out.len());
     let mut run_start: Option<usize> = None;
     let is_run = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-    let mut flush = |result: &mut String, run: &str, changed: &mut bool| {
+    let flush = |result: &mut String, run: &str, changed: &mut bool| {
         let hit = PREFIXES
             .iter()
             .any(|(pfx, min)| run.starts_with(pfx) && run.len() >= *min)
