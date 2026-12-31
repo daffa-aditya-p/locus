@@ -774,3 +774,102 @@ fn snapshot_merge_hardlinked_source_does_not_touch_victim() {
         "hardlink victim di luar ikut berubah"
     );
 }
+
+fn edit_metadata(home: &Path, from: &str, to: &str) {
+    let path = home.join("worktrees.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(from), "metadata tidak berisi {from:?}: {text}");
+    std::fs::write(&path, text.replacen(from, to, 1)).unwrap();
+}
+
+/// P2-3: record hasil edit tangan dengan path di luar
+/// <home>/snapshots/<task> tidak boleh membuat remove --force
+/// menghapus direktori korban.
+#[test]
+fn forged_record_path_remove_refused_victim_intact() {
+    let h = TempHome::new("forged-path");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::write(src.join("a.txt"), "asli\n").unwrap();
+    create_ok(&home, "t-1", &src);
+    let victim = h.0.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("precious.txt"), "jangan hapus\n").unwrap();
+    let snap = home.join("snapshots/t-1");
+    edit_metadata(
+        &home,
+        &format!("path = {:?}", snap.to_string_lossy()),
+        &format!("path = {:?}", victim.to_string_lossy()),
+    );
+    let out = run(&home, &["worktree", "remove", "--task", "t-1", "--force"]);
+    assert!(!out.status.success(), "remove record palsu diterima");
+    assert!(
+        victim.join("precious.txt").exists(),
+        "direktori korban terhapus"
+    );
+    assert!(snap.exists(), "snapshot asli ikut terhapus");
+}
+
+/// P2-3: branch hasil edit tangan (bukan locus/<task>) ditolak;
+/// branch korban (main) dan worktree utuh.
+#[test]
+fn forged_record_branch_refused() {
+    let h = TempHome::new("forged-branch");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let repo = make_repo(&h.0);
+    create_ok(&home, "t-1", &repo);
+    edit_metadata(&home, "branch = \"locus/t-1\"", "branch = \"main\"");
+    let out = run(&home, &["worktree", "remove", "--task", "t-1", "--force"]);
+    assert!(!out.status.success(), "remove branch palsu diterima");
+    assert!(home.join("worktrees/t-1").exists(), "worktree terhapus");
+    assert!(
+        !git(&repo, &["branch", "--list", "main"]).is_empty(),
+        "branch main korban terhapus"
+    );
+}
+
+/// P2-3: source snapshot hasil edit tangan ke root filesystem
+/// ditolak saat merge, tidak ada yang ditulis.
+#[test]
+fn forged_snapshot_source_root_merge_refused() {
+    let h = TempHome::new("forged-source");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::write(src.join("a.txt"), "asli\n").unwrap();
+    create_ok(&home, "t-1", &src);
+    std::fs::write(home.join("snapshots/t-1/a.txt"), "dari-worker\n").unwrap();
+    edit_metadata(
+        &home,
+        &format!("source = {:?}", src.to_string_lossy()),
+        "source = \"/\"",
+    );
+    let out = run(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    assert!(!out.status.success(), "merge ke source palsu / diterima");
+}
+
+/// P2-3: source git hasil edit tangan ke repo lain ditolak saat
+/// merge/remove (worktree bukan milik repo itu).
+#[test]
+fn forged_git_source_other_repo_refused() {
+    let h = TempHome::new("forged-git-source");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let repo = make_repo(&h.0);
+    create_ok(&home, "t-1", &repo);
+    let other_parent = h.0.join("other");
+    std::fs::create_dir_all(&other_parent).unwrap();
+    let other = make_repo(&other_parent);
+    edit_metadata(
+        &home,
+        &format!("source = {:?}", repo.to_string_lossy()),
+        &format!("source = {:?}", other.to_string_lossy()),
+    );
+    let merge = run(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    assert!(!merge.status.success(), "merge ke repo palsu diterima");
+    let remove = run(&home, &["worktree", "remove", "--task", "t-1", "--force"]);
+    assert!(!remove.status.success(), "remove via repo palsu diterima");
+    assert!(home.join("worktrees/t-1").exists(), "worktree terhapus");
+}

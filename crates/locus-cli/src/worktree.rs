@@ -208,7 +208,7 @@ fn load_records(home: &Path) -> CliResult<Vec<Record>> {
                     path.display()
                 )));
             }
-            records.push(Record {
+            let record = Record {
                 task,
                 source: PathBuf::from(field("source")?),
                 path: PathBuf::from(field("path")?),
@@ -217,10 +217,141 @@ fn load_records(home: &Path) -> CliResult<Vec<Record>> {
                 base: field("base")?,
                 subdir: field("subdir")?,
                 created_at: field("created_at")?,
-            });
+            };
+            validate_record(home, &record).map_err(|why| {
+                CliError::runtime(format!(
+                    "{}: corrupt: {why} — refusing to act on this record; file left untouched (fix it or move it aside)",
+                    path.display()
+                ))
+            })?;
+            records.push(record);
         }
     }
     Ok(records)
+}
+
+/// Record di worktrees.toml adalah data, bukan otoritas: record hasil
+/// edit tangan tidak boleh mengarahkan remove/merge ke direktori
+/// atau branch sembarang (QA3 P2-3). Path wajib persis lokasi yang
+/// dibuat `create`, branch wajib `locus/<task>`, dan field lain
+/// wajib berbentuk seperti yang ditulis create.
+fn validate_record(home: &Path, record: &Record) -> Result<(), String> {
+    let home_base = home
+        .canonicalize()
+        .unwrap_or_else(|_| home.to_path_buf());
+    let expected = home_base
+        .join(if record.kind == "git" {
+            "worktrees"
+        } else {
+            "snapshots"
+        })
+        .join(&record.task);
+    if record.path != expected {
+        return Err(format!(
+            "worktree path {} for task {} does not match expected {}",
+            record.path.display(),
+            record.task,
+            expected.display()
+        ));
+    }
+    if !record.source.is_absolute() {
+        return Err(format!(
+            "worktree source {} for task {} is not an absolute path",
+            record.source.display(),
+            record.task
+        ));
+    }
+    if record.kind == "git" {
+        let expected_branch = format!("locus/{}", record.task);
+        if record.branch != expected_branch {
+            return Err(format!(
+                "worktree branch {:?} for task {} does not match expected {expected_branch:?}",
+                record.branch, record.task
+            ));
+        }
+        let base_ok = matches!(record.base.len(), 40 | 64)
+            && record.base.chars().all(|c| c.is_ascii_hexdigit());
+        if !base_ok {
+            return Err(format!(
+                "worktree base {:?} for task {} is not a commit sha",
+                record.base, record.task
+            ));
+        }
+        let subdir_ok = record.subdir.is_empty()
+            || (!record.subdir.starts_with('/')
+                && !record.subdir.contains('\\')
+                && record
+                    .subdir
+                    .split('/')
+                    .all(|c| !c.is_empty() && c != "." && c != ".."));
+        if !subdir_ok {
+            return Err(format!(
+                "worktree subdir {:?} for task {} is not a safe relative path",
+                record.subdir, record.task
+            ));
+        }
+    } else if !record.branch.is_empty() || !record.base.is_empty() || !record.subdir.is_empty() {
+        return Err(format!(
+            "snapshot record for task {} has non-empty branch/base/subdir",
+            record.task
+        ));
+    }
+    Ok(())
+}
+
+/// Source git wajib repo yang benar-benar memiliki worktree ini:
+/// git-common-dir keduanya harus sama. Menolak source hasil edit
+/// tangan yang menunjuk repo lain.
+fn validate_git_source(record: &Record) -> CliResult<()> {
+    let commondir = |dir: &Path| -> CliResult<PathBuf> {
+        let raw = git_ok(dir, &["rev-parse", "--git-common-dir"], "git common dir")?;
+        let joined = if Path::new(&raw).is_absolute() {
+            PathBuf::from(&raw)
+        } else {
+            dir.join(&raw)
+        };
+        joined
+            .canonicalize()
+            .map_err(|e| io_err(&format!("resolve {}", joined.display()), e))
+    };
+    if commondir(&record.path)? != commondir(&record.source)? {
+        return Err(CliError::runtime(format!(
+            "worktree {} does not belong to source repo {}; refusing (record in worktrees.toml may have been edited)",
+            record.path.display(),
+            record.source.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Source snapshot dipilih user saat create sehingga tidak bisa
+/// divalidasi penuh, tapi wajib direktori asli yang bukan root
+/// filesystem, bukan LOCUS_HOME, dan tidak tumpang tindih snapshot.
+fn validate_snapshot_source(home: &Path, record: &Record) -> CliResult<PathBuf> {
+    if is_symlink(&record.source) || !record.source.is_dir() {
+        return Err(CliError::runtime(format!(
+            "snapshot source {} is missing or a symlink; refusing to merge",
+            record.source.display()
+        )));
+    }
+    let canon = record
+        .source
+        .canonicalize()
+        .map_err(|e| io_err(&format!("resolve {}", record.source.display()), e))?;
+    if canon.parent().is_none() {
+        return Err(CliError::runtime(
+            "snapshot source is the filesystem root; refusing to merge into it (record in worktrees.toml may have been edited)",
+        ));
+    }
+    if let Ok(home_canon) = home.canonicalize() {
+        if canon == home_canon {
+            return Err(CliError::runtime(
+                "snapshot source is LOCUS_HOME itself; refusing to merge into it (record in worktrees.toml may have been edited)",
+            ));
+        }
+    }
+    refuse_nested(&canon, &record.path)?;
+    Ok(canon)
 }
 
 fn save_records(home: &Path, records: &[Record]) -> CliResult<()> {
@@ -874,7 +1005,7 @@ fn effective_path(record: &Record) -> PathBuf {
     }
 }
 
-fn check_existing_matches(record: &Record, cwd: &Path) -> CliResult<()> {
+fn check_existing_matches(home: &Path, record: &Record, cwd: &Path) -> CliResult<()> {
     let cwd_canon = cwd
         .canonicalize()
         .map_err(|e| io_err(&format!("resolve --cwd {}", cwd.display()), e))?;
@@ -894,6 +1025,13 @@ fn check_existing_matches(record: &Record, cwd: &Path) -> CliResult<()> {
             record.task
         )));
     }
+    if is_symlink(&record.path) {
+        return Err(CliError::runtime(format!(
+            "isolation for task {} at {} is a symlink; refusing to reuse it (restore the real directory or remove the record)",
+            record.task,
+            record.path.display()
+        )));
+    }
     if !record.path.is_dir() {
         return Err(CliError::runtime(format!(
             "isolation for task {} is recorded at {} but that directory is gone; `locus worktree remove --task {}` to clear the record, then retry",
@@ -901,6 +1039,11 @@ fn check_existing_matches(record: &Record, cwd: &Path) -> CliResult<()> {
             record.path.display(),
             record.task
         )));
+    }
+    if record.kind == "git" {
+        validate_git_source(record)?;
+    } else {
+        validate_snapshot_source(home, record)?;
     }
     Ok(())
 }
@@ -911,7 +1054,7 @@ pub(crate) fn plan_isolation(home: &Path, task: &str, cwd: &Path) -> CliResult<I
     let task = validate_task_id(task)?;
     let records = load_records(home)?;
     if let Some(record) = records.iter().find(|r| r.task == task) {
-        check_existing_matches(record, cwd)?;
+        check_existing_matches(home, record, cwd)?;
         return Ok(IsolationPlan {
             effective_cwd: effective_path(record),
             label: format!(
@@ -971,7 +1114,7 @@ pub(crate) fn ensure_isolation(home: &Path, task: &str, cwd: &Path) -> CliResult
     let _lock = acquire_home_lock(home)?;
     let records = load_records(home)?;
     if let Some(record) = records.iter().find(|r| r.task == task) {
-        check_existing_matches(record, cwd)?;
+        check_existing_matches(home, record, cwd)?;
         println!(
             "isolation reused: task={} kind={} path={}",
             record.task,
@@ -987,6 +1130,15 @@ pub(crate) fn ensure_isolation(home: &Path, task: &str, cwd: &Path) -> CliResult
 // ------------------------------------------------------------ status / list
 
 fn status_line(home: &Path, record: &Record) -> String {
+    if is_symlink(&record.path) {
+        return format!(
+            "{} {} path={} SYMLINK (refusing to use it; restore the real directory) source={}",
+            record.task,
+            record.kind,
+            record.path.display(),
+            record.source.display()
+        );
+    }
     if !record.path.is_dir() {
         return format!(
             "{} {} path={} branch={} MISSING (recorded path is gone) source={}",
@@ -1050,6 +1202,7 @@ fn merge_git(home: &Path, record: &Record, approve: bool) -> CliResult<()> {
             record.source.display()
         )));
     }
+    validate_git_source(record)?;
     let wt_branch = git_ok(
         &record.path,
         &["branch", "--show-current"],
@@ -1214,13 +1367,13 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
             record.source.display()
         )));
     }
-    if is_symlink(&record.path) || is_symlink(&record.source) {
+    if is_symlink(&record.path) {
         return Err(CliError::runtime(format!(
-            "snapshot {} or source {} is a symlink; refusing to merge through it (restore the real directory first)",
-            record.path.display(),
-            record.source.display()
+            "snapshot {} is a symlink; refusing to merge through it (restore the real directory first)",
+            record.path.display()
         )));
     }
+    validate_snapshot_source(home, record)?;
     let orig = load_manifest(home, &record.task)?;
     let current = snapshot_hashes(&record.path)?;
     let changed = snapshot_changed(&orig, &current);
@@ -1438,6 +1591,12 @@ fn remove_record(home: &Path, task: &str) -> CliResult<()> {
 }
 
 fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> {
+    if is_symlink(&record.path) {
+        return Err(CliError::runtime(format!(
+            "isolation path {} is a symlink; refusing to remove through it (remove the symlink manually, then re-run)",
+            record.path.display()
+        )));
+    }
     if record.kind == "git" {
         let path_missing = !record.path.is_dir();
         if !path_missing && !force {
@@ -1455,6 +1614,28 @@ fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> 
                 .map(|o| o.status.success())
                 .unwrap_or(false);
         if source_ok {
+            // Kepemilikan repo wajib terbukti sebelum branch dihapus
+            // paksa: worktree ada -> common-dir sama; worktree hilang
+            // -> `git worktree list` repo ini masih menyebut path-nya.
+            // Tanpa bukti (record mungkin hasil edit tangan) branch
+            // hanya boleh dihapus aman (-d, sudah merged).
+            let verified_owner = if path_missing {
+                git_ok(
+                    &record.source,
+                    &["worktree", "list", "--porcelain"],
+                    "git worktree list",
+                )
+                .map(|out| {
+                    out.lines().any(|l| {
+                        l.strip_prefix("worktree ")
+                            == Some(record.path.to_string_lossy().as_ref())
+                    })
+                })
+                .unwrap_or(false)
+            } else {
+                validate_git_source(record)?;
+                true
+            };
             let merged = git(
                 &record.source,
                 &["merge-base", "--is-ancestor", &record.branch, "HEAD"],
@@ -1496,7 +1677,7 @@ fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> 
             .status
             .success();
             if branch_exists {
-                let flag = if force { "-D" } else { "-d" };
+                let flag = if force && verified_owner { "-D" } else { "-d" };
                 let out = git(&record.source, &["branch", flag, &record.branch])?;
                 if !out.status.success() {
                     return Err(CliError::runtime(format!(
