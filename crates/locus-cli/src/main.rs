@@ -3168,6 +3168,16 @@ fn run(argv: &[String]) -> CliResult<()> {
 }
 
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, so `locus summary | head -1` used to
+    // panic with "failed printing to stdout: Broken pipe". Restore
+    // the default disposition: die quietly like other Unix tools.
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        signal(13, 0); // SIGPIPE, SIG_DFL
+    }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match run(&argv) {
         Ok(()) => ExitCode::from(0),
