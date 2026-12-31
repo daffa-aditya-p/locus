@@ -1062,8 +1062,7 @@ fn run_test_cmd(argv: &[String], cwd: &Path, timeout: Duration) -> TestRun {
     // watchdog is a group member until it notices the leader is
     // gone, so the group existing briefly is expected; TERM ends
     // it along with any real leftover.
-    let readers_pending = |out: &Option<Arc<StreamCapture>>,
-                           err: &Option<Arc<StreamCapture>>| {
+    let readers_pending = |out: &Option<Arc<StreamCapture>>, err: &Option<Arc<StreamCapture>>| {
         [out, err]
             .iter()
             .any(|c| c.as_ref().is_some_and(|c| !c.done.load(Ordering::SeqCst)))

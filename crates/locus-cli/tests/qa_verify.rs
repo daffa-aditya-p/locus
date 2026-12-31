@@ -847,9 +847,7 @@ fn assert_pid_dies(pid: u32, what: &str) {
     }
     if pid_alive(pid) {
         // Do not leak the sleeper into the rest of the suite.
-        let _ = Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status();
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
         panic!("{what} (pid {pid}) still alive after verify finished");
     }
 }
