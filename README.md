@@ -154,10 +154,23 @@ table intentionally does not invent them.
    locus doctor               # probe engines/Herdr/age/gh honestly
    locus agents               # roster + dormant status
    locus task add "…" --assignee sweet --priority high
+   locus task done t-1 --summary "…"   # --summary is required
+   locus memory add --namespace shared --title "…" --body "…"
    locus status --oneline     # one line for Herdr TUI tab_bar_right
    locus launch               # coordinator on its engine chain
    locus launch --agent sweet --headless --prompt "…"
    ```
+
+   Notes from a fresh-home walkthrough: the default roster's engine
+   chain is `agy` with a `claude` fallback that has no LOCUS adapter
+   yet, so `launch` fails honestly until `agy` is installed **or**
+   you edit `engine` in `~/.locus/config.toml` (e.g. to `codex` if
+   that is the CLI you have). `locus doctor` exits 0 when things are
+   merely missing/unavailable; it exits 1 only for a broken config
+   or memory DB, so scripts must read its output, not just `$?`.
+   Tasks are a persisted queue only — there is no task-dependency
+   flag and no command that starts a queued task; `launch` runs an
+   agent directly (worker launches enforce the max-2 cap).
 
    `locus --help` / `locus <command> --help` list the full surface
    (task/inbox/memory/board/kanban/summary/github/state). State lives

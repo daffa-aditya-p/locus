@@ -104,9 +104,8 @@ cd locus
 cargo build --release
 ```
 
-The binary is produced under `target/release/` (exact binary name follows
-`crates/locus-cli/` — see path). Put it on your `PATH` however you prefer
-(copy/symlink/`cargo install --path crates/locus-cli`).
+The binary is `target/release/locus`. Put it on your `PATH` however
+you prefer (copy/symlink/`cargo install --path crates/locus-cli`).
 
 **Binary size: TBD — not yet measured.** The release profile strips
 symbols and uses thin LTO (see `Cargo.toml`), but no size claim is made
@@ -148,8 +147,20 @@ Command names only — the CLI is being built and flags are not final:
 ```sh
 locus init     # create ~/.locus/, default config + profiles
 locus doctor   # probe Herdr stack + engine CLIs, report what is missing
-locus launch   # open the LOCUS workspace in Herdr, start Michie
+locus agents   # roster; check each agent's engine before launching
+locus launch   # start Michie on her configured engine chain
 ```
+
+`locus launch` does not open a Herdr workspace; it runs the agent's
+engine CLI directly. The default roster points at `agy` (fallback
+`claude`, which has no LOCUS adapter yet): if you only have e.g.
+`codex` installed, edit `engine` for the agents in
+`~/.locus/config.toml` first, or launch will report every engine
+unavailable. `locus doctor` exits 0 when components are merely
+missing — exit 1 means broken config/memory DB — so read its output
+instead of trusting `$?` alone. `locus init` is idempotent and never
+overwrites an existing config/tasks/inbox; running commands before
+`init` uses built-in defaults and says so.
 
 What `locus doctor` is intended to check (design target): which Herdr
 binaries exist and their versions; which engine CLIs exist
