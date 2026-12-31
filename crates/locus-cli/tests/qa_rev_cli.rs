@@ -269,3 +269,217 @@ fn rev01_interactive_engine_dies_with_locus() {
     let status = ok(&h.0, &["status"]);
     assert!(status.contains("workers: 0/2"), "status setelah kill: {status}");
 }
+
+#[cfg(unix)]
+fn wait_record_lines(record: &Path, n: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while record_lines(record).len() < n {
+        assert!(std::time::Instant::now() < deadline, "fake engine tidak start ({n})");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// QA-REV-03 arah 1: 2 task in_progress -> launch worker ketiga
+/// (tanpa --task maupun --task todo) ditolak; launch --task yang
+/// sudah in_progress = worker yang sama, boleh; koordinator exempt.
+#[cfg(unix)]
+#[test]
+fn rev03_in_progress_tasks_block_third_launch() {
+    let h = TempHome::new("rev03a");
+    init(&h.0);
+    let (bin_dir, record) = fake_engine(&h.0);
+    ok(&h.0, &["task", "add", "satu", "--assignee", "sweet"]);
+    ok(&h.0, &["task", "add", "dua", "--assignee", "suro"]);
+    ok(&h.0, &["task", "add", "tiga", "--assignee", "alexandra"]);
+    ok(&h.0, &["task", "start", "t-1"]);
+    ok(&h.0, &["task", "start", "t-2"]);
+
+    for args in [
+        vec!["launch", "--agent", "alexandra", "--approve", "--headless", "--prompt", "x"],
+        vec![
+            "launch", "--agent", "alexandra", "--approve", "--task", "t-3", "--headless",
+            "--prompt", "x",
+        ],
+    ] {
+        let out = launch_cmd(&h.0, &bin_dir, &record, "0", &args).output().unwrap();
+        assert_ne!(out.status.code(), Some(0), "{args:?} diterima: {}", combined(&out));
+        assert!(combined(&out).contains("worker cap"), "{args:?}: {}", combined(&out));
+    }
+    assert!(record_lines(&record).is_empty(), "launch ketiga ter-spawn");
+    // t-3 tetap todo (tidak ter-mark oleh launch yang ditolak).
+    let list = ok(&h.0, &["task", "list"]);
+    assert!(list.lines().any(|l| l.contains("t-3") && l.contains("todo")), "{list}");
+
+    // Launch bound ke task yang sudah in_progress: worker yang sama.
+    let out = launch_cmd(
+        &h.0,
+        &bin_dir,
+        &record,
+        "0",
+        &["launch", "--agent", "sweet", "--approve", "--task", "t-1", "--headless", "--prompt", "x"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "launch --task in_progress ditolak: {}", combined(&out));
+
+    // Koordinator exempt dari cap.
+    let out = launch_cmd(
+        &h.0,
+        &bin_dir,
+        &record,
+        "0",
+        &["launch", "--agent", "michie", "--approve", "--headless", "--prompt", "x"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "koordinator kena cap: {}", combined(&out));
+    assert_eq!(record_lines(&record).len(), 2);
+}
+
+/// QA-REV-03 arah 2 + dedup: live launch bound --task (task-nya
+/// in_progress) dihitung SATU worker: task start kedua boleh, ketiga
+/// ditolak; launch tanpa --task saat cap penuh ditolak; koordinator
+/// tetap exempt.
+#[cfg(unix)]
+#[test]
+fn rev03_live_launch_blocks_task_start_without_double_count() {
+    let h = TempHome::new("rev03b");
+    init(&h.0);
+    let (bin_dir, record) = fake_engine(&h.0);
+    ok(&h.0, &["task", "add", "satu", "--assignee", "sweet"]);
+    ok(&h.0, &["task", "add", "dua", "--assignee", "suro"]);
+    ok(&h.0, &["task", "add", "tiga", "--assignee", "alexandra"]);
+
+    // Live launch bound t-1: t-1 in_progress + 1 slot live = 1 worker.
+    let mut live = launch_cmd(
+        &h.0,
+        &bin_dir,
+        &record,
+        "8",
+        &[
+            "launch", "--agent", "sweet", "--approve", "--task", "t-1", "--headless",
+            "--prompt", "x", "--timeout", "20",
+        ],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    wait_record_lines(&record, 1);
+
+    // Dedup: start t-2 boleh (combined 1 < cap 2), bukan double-count.
+    let out = run(&h.0, &["task", "start", "t-2"]);
+    assert!(out.status.success(), "start t-2 kena double-count: {}", combined(&out));
+
+    // Sekarang combined = 2 (t-1 live-bound + t-2): start t-3 ditolak.
+    let out = run(&h.0, &["task", "start", "t-3"]);
+    assert_ne!(out.status.code(), Some(0), "start t-3 diterima: {}", combined(&out));
+    assert!(combined(&out).contains("worker cap"), "{}", combined(&out));
+
+    // Launch worker tanpa --task juga ditolak, tidak spawn.
+    let out = launch_cmd(
+        &h.0,
+        &bin_dir,
+        &record,
+        "0",
+        &["launch", "--agent", "alexandra", "--approve", "--headless", "--prompt", "x"],
+    )
+    .output()
+    .unwrap();
+    assert_ne!(out.status.code(), Some(0), "launch ketiga diterima: {}", combined(&out));
+    assert!(combined(&out).contains("worker cap"), "{}", combined(&out));
+    assert_eq!(record_lines(&record).len(), 1, "launch ditolak tapi ter-spawn");
+
+    // Duplikat launch bound task yang sama saat live: ditolak.
+    let out = launch_cmd(
+        &h.0,
+        &bin_dir,
+        &record,
+        "0",
+        &["launch", "--agent", "sweet", "--approve", "--task", "t-1", "--headless", "--prompt", "x"],
+    )
+    .output()
+    .unwrap();
+    assert_ne!(out.status.code(), Some(0), "duplikat --task t-1 diterima: {}", combined(&out));
+    assert!(combined(&out).contains("already has a live launch"), "{}", combined(&out));
+
+    // Koordinator exempt walau cap penuh.
+    let out = launch_cmd(
+        &h.0,
+        &bin_dir,
+        &record,
+        "0",
+        &["launch", "--agent", "michie", "--approve", "--headless", "--prompt", "x"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "koordinator kena cap: {}", combined(&out));
+
+    assert!(live.wait().unwrap().success());
+}
+
+/// QA-REV-03 edge: 1 in_progress + launch --task todo = worker kedua,
+/// boleh (slot sendiri yang baru di-acquire tidak boleh menghitung
+/// dirinya sendiri saat re-validasi mark).
+#[cfg(unix)]
+#[test]
+fn rev03_one_in_progress_plus_launch_task_todo_allowed() {
+    let h = TempHome::new("rev03c");
+    init(&h.0);
+    let (bin_dir, record) = fake_engine(&h.0);
+    ok(&h.0, &["task", "add", "satu", "--assignee", "sweet"]);
+    ok(&h.0, &["task", "add", "dua", "--assignee", "suro"]);
+    ok(&h.0, &["task", "start", "t-1"]);
+    let out = launch_cmd(
+        &h.0,
+        &bin_dir,
+        &record,
+        "0",
+        &["launch", "--agent", "suro", "--approve", "--task", "t-2", "--headless", "--prompt", "x"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "launch --task todo kedua ditolak: {}", combined(&out));
+    let list = ok(&h.0, &["task", "list"]);
+    assert!(list.lines().any(|l| l.contains("t-2") && l.contains("in_progress")), "{list}");
+}
+
+/// QA-REV-03 arah 2 murni: 2 live launch tanpa --task -> task start
+/// ditolak (dulu task start tidak melihat live launch sama sekali).
+#[cfg(unix)]
+#[test]
+fn rev03_two_live_launches_block_task_start() {
+    let h = TempHome::new("rev03d");
+    init(&h.0);
+    let (bin_dir, record) = fake_engine(&h.0);
+    ok(&h.0, &["task", "add", "satu", "--assignee", "alexandra"]);
+    let mut children = Vec::new();
+    for agent in ["sweet", "suro"] {
+        children.push(
+            launch_cmd(
+                &h.0,
+                &bin_dir,
+                &record,
+                "6",
+                &[
+                    "launch", "--agent", agent, "--approve", "--headless", "--prompt", "x",
+                    "--timeout", "20",
+                ],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        );
+    }
+    wait_record_lines(&record, 2);
+    let out = run(&h.0, &["task", "start", "t-1"]);
+    assert_ne!(out.status.code(), Some(0), "start diterima saat 2 live: {}", combined(&out));
+    assert!(combined(&out).contains("worker cap"), "{}", combined(&out));
+    for mut c in children {
+        assert!(c.wait().unwrap().success());
+    }
+    // Setelah live selesai, start boleh lagi.
+    let out = run(&h.0, &["task", "start", "t-1"]);
+    assert!(out.status.success(), "start setelah live selesai ditolak: {}", combined(&out));
+}

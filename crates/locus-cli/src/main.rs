@@ -1463,10 +1463,13 @@ fn try_flock(file: &std::fs::File) -> std::io::Result<bool> {
     }
 }
 
-/// Agent ids whose launch currently holds a worker slot. Read-only:
-/// never creates slot files. Probing briefly flock()s a free slot,
-/// so acquirers retry briefly (see acquire_worker_slot).
-fn live_worker_agents(home: &Path, limit: usize) -> Vec<String> {
+/// Live worker slots: (agent id, bound task id if `launch --task`).
+/// Slot file content is `agent` or `agent\ntask-id` (QA-REV-03: the
+/// bound task lets combined cap accounting count a live launch and
+/// its in_progress task as ONE worker, not two). Read-only: never
+/// creates slot files. Probing briefly flock()s a free slot, so
+/// acquirers retry briefly (see acquire_worker_slot).
+fn live_worker_slots(home: &Path, limit: usize) -> Vec<(String, Option<String>)> {
     let mut live = Vec::new();
     for i in 0..limit {
         let path = worker_slot_path(home, i);
@@ -1479,10 +1482,9 @@ fn live_worker_agents(home: &Path, limit: usize) -> Vec<String> {
             match try_flock(&file) {
                 Ok(true) => {} // free; drop releases the probe lock
                 Ok(false) => {
-                    let id = std::fs::read_to_string(&path)
-                        .map(|t| t.trim().to_string())
-                        .unwrap_or_default();
-                    live.push(if id.is_empty() { "?".into() } else { id });
+                    live.push(parse_slot_content(
+                        &std::fs::read_to_string(&path).unwrap_or_default(),
+                    ));
                 }
                 Err(_) => {}
             }
@@ -1490,17 +1492,74 @@ fn live_worker_agents(home: &Path, limit: usize) -> Vec<String> {
         #[cfg(not(unix))]
         {
             if path.exists() {
-                let id = std::fs::read_to_string(&path)
-                    .map(|t| t.trim().to_string())
-                    .unwrap_or_default();
-                live.push(if id.is_empty() { "?".into() } else { id });
+                live.push(parse_slot_content(
+                    &std::fs::read_to_string(&path).unwrap_or_default(),
+                ));
             }
         }
     }
     live
 }
 
-fn acquire_worker_slot(home: &Path, limit: usize, agent_id: &str) -> CliResult<WorkerSlot> {
+fn parse_slot_content(text: &str) -> (String, Option<String>) {
+    let mut lines = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
+    let agent = lines.next().unwrap_or("?").to_string();
+    (agent, lines.next().map(|t| t.to_string()))
+}
+
+/// Agent ids whose launch currently holds a worker slot.
+fn live_worker_agents(home: &Path, limit: usize) -> Vec<String> {
+    live_worker_slots(home, limit)
+        .into_iter()
+        .map(|(agent, _)| agent)
+        .collect()
+}
+
+/// Combined worker-cap accounting (QA-REV-03): persisted in_progress
+/// worker tasks PLUS live launches, deduplicated — a live launch
+/// bound (`--task`) to a task that is already in_progress is the
+/// same worker and counts once. Coordinator-assigned tasks are
+/// cap-exempt; the coordinator never holds a slot. Before this,
+/// launch only saw slots and `task start` only saw tasks, so
+/// 2 in_progress tasks + a third launch (or vice versa) broke cap-2.
+fn combined_worker_count(home: &Path, cfg: &Config, records: &[TaskRecord]) -> usize {
+    combined_worker_count_excluding(home, cfg, records, None)
+}
+
+/// As above, but a live launch bound to `exclude_bound_task` does not
+/// count as an extra worker: it IS that task's worker. The launch
+/// gate acquires the slot (bound to the task) before marking the task
+/// in_progress, so the re-validation in mark must not count its own
+/// slot against itself.
+fn combined_worker_count_excluding(
+    home: &Path,
+    cfg: &Config,
+    records: &[TaskRecord],
+    exclude_bound_task: Option<&str>,
+) -> usize {
+    let coord = cfg.coordinator().map(|c| c.id.as_str());
+    let in_progress: std::collections::HashSet<&str> = records
+        .iter()
+        .filter(|r| r.status == "in_progress" && r.task.assignee.as_deref() != coord)
+        .map(|r| r.task.id.as_str())
+        .collect();
+    let extra_live = live_worker_slots(home, cfg.max_concurrent_workers)
+        .iter()
+        .filter(|(_, task)| {
+            !task.as_deref().is_some_and(|id| {
+                in_progress.contains(id) || Some(id) == exclude_bound_task
+            })
+        })
+        .count();
+    in_progress.len() + extra_live
+}
+
+fn acquire_worker_slot(
+    home: &Path,
+    limit: usize,
+    agent_id: &str,
+    task_id: Option<&str>,
+) -> CliResult<WorkerSlot> {
     ensure_home(home)?;
     // Brief retry: a status probe may hold a free slot for microseconds.
     for _ in 0..50 {
@@ -1521,6 +1580,9 @@ fn acquire_worker_slot(home: &Path, limit: usize, agent_id: &str) -> CliResult<W
                         let _ = file.set_len(0);
                         let _ = file.seek(SeekFrom::Start(0));
                         let _ = writeln!(file, "{agent_id}");
+                        if let Some(task_id) = task_id {
+                            let _ = writeln!(file, "{task_id}");
+                        }
                         return Ok(WorkerSlot { _file: file });
                     }
                     Ok(false) => continue,
@@ -1533,6 +1595,9 @@ fn acquire_worker_slot(home: &Path, limit: usize, agent_id: &str) -> CliResult<W
                 match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                     Ok(mut f) => {
                         let _ = writeln!(f, "{agent_id}");
+                        if let Some(task_id) = task_id {
+                            let _ = writeln!(f, "{task_id}");
+                        }
                         return Ok(WorkerSlot { path });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1902,7 +1967,7 @@ fn cmd_status(home: &Path, args: &Args) -> CliResult<()> {
     let tasks = load_tasks(home, &cfg)?;
     let inbox = load_inbox(home)?;
     let live = live_worker_agents(home, limit);
-    let active = active_workers(&cfg, &tasks).max(live.len());
+    let active = combined_worker_count(home, &cfg, &tasks);
     match fresh {
         Some((_, age)) => {
             println!(
@@ -2116,6 +2181,7 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
                 return Ok(());
             }
             check_task_startable(
+                home,
                 &cfg,
                 &records,
                 &records[pos].clone(),
@@ -2713,8 +2779,7 @@ fn cmd_summary(home: &Path, args: &Args) -> CliResult<()> {
     println!("workspace: {} (config: {source})", clean(&cfg.workspace_name));
     println!(
         "workers: {}/{} active (live launches: {}; persisted active tasks: {})",
-        active_workers(&cfg, &tasks)
-            .max(live_worker_agents(home, cfg.max_concurrent_workers).len()),
+        combined_worker_count(home, &cfg, &tasks),
         cfg.max_concurrent_workers,
         live_worker_agents(home, cfg.max_concurrent_workers).len(),
         active_workers(&cfg, &tasks)
@@ -3391,6 +3456,7 @@ fn unmet_dep_ids(records: &[TaskRecord], rec: &TaskRecord) -> Vec<String> {
 /// edit / older bug), starting another is refused with a repair
 /// hint, but list/done/cancel keep working (see load_tasks).
 fn check_task_startable(
+    home: &Path,
     cfg: &Config,
     records: &[TaskRecord],
     rec: &TaskRecord,
@@ -3428,19 +3494,17 @@ fn check_task_startable(
     if rec.status != "in_progress" {
         let coord = cfg.coordinator().map(|c| c.id.as_str());
         if effective_assignee != coord {
-            let active = records
-                .iter()
-                .filter(|r| {
-                    r.status == "in_progress"
-                        && r.task.assignee.as_deref() != coord
-                        && r.task.id != rec.task.id
-                })
-                .count();
+            // QA-REV-03: combined count — live launches count too,
+            // not just persisted in_progress tasks.
+            let active =
+                combined_worker_count_excluding(home, cfg, records, Some(&rec.task.id));
             if active >= cfg.max_concurrent_workers {
                 return Err(CliError::runtime(format!(
-                    "worker cap reached: {active}/{} tasks already in_progress; \
-                     finish or cancel one (`locus task list`, `locus task done <id> --summary S`, \
-                     `locus task cancel <id>`) before starting {}",
+                    "worker cap reached: {active}/{} workers already active \
+                     (in_progress tasks + live launches); finish or cancel one \
+                     (`locus task list`, `locus task done <id> --summary S`, \
+                     `locus task cancel <id>`) or wait for a launch to finish \
+                     before starting {}",
                     cfg.max_concurrent_workers, rec.task.id
                 )));
             }
@@ -3450,6 +3514,7 @@ fn check_task_startable(
 }
 
 fn check_task_launchable(
+    home: &Path,
     cfg: &Config,
     records: &[TaskRecord],
     rec: &TaskRecord,
@@ -3463,25 +3528,26 @@ fn check_task_launchable(
             )));
         }
     }
-    check_task_startable(cfg, records, rec, Some(agent_id))
+    check_task_startable(home, cfg, records, rec, Some(agent_id))
 }
 
-/// Mark the bound task in_progress just before spawn, under the home
-/// lock, re-validating against fresh state (the pre-approval check
-/// may be stale). Unassigned tasks adopt the launching agent.
+/// Mark the bound task in_progress just before spawn, re-validating
+/// against fresh state (the pre-approval check may be stale).
+/// Unassigned tasks adopt the launching agent. Caller MUST hold the
+/// home lock (QA-REV-03: cap check + slot acquire + mark are one
+/// serialized gate; see cmd_launch).
 fn mark_task_in_progress_for_launch(
     home: &Path,
     cfg: &Config,
     task_id: &str,
     agent: &locus_core::AgentProfile,
 ) -> CliResult<()> {
-    let _lock = acquire_home_lock(home)?;
     let mut records = load_tasks(home, cfg)?;
     let pos = records
         .iter()
         .position(|r| r.task.id == task_id)
         .ok_or_else(|| CliError::runtime(format!("--task: no such task: {task_id}")))?;
-    check_task_launchable(cfg, &records, &records[pos].clone(), &agent.id)?;
+    check_task_launchable(home, cfg, &records, &records[pos].clone(), &agent.id)?;
     if records[pos].status != "in_progress" {
         records[pos].status = "in_progress".into();
         records[pos].task.state = LifecycleState::Working;
@@ -3627,7 +3693,7 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 .iter()
                 .find(|r| &r.task.id == id)
                 .ok_or_else(|| CliError::runtime(format!("--task: no such task: {id}")))?;
-            check_task_launchable(&cfg, &records, rec, &agent.id)?;
+            check_task_launchable(home, &cfg, &records, rec, &agent.id)?;
             Some(rec.task.title.clone())
         }
         None => None,
@@ -3683,14 +3749,64 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         grant_target.clone(),
         now_unix() + 300,
     );
+    // QA-REV-03 combined cap gate, serialized under the home lock
+    // (briefly — released before spawn): fresh combined count
+    // (in_progress tasks + live launches, bound task deduplicated),
+    // then slot acquire, then mark --task in_progress. Without the
+    // lock, two launches could both pass the count check and both
+    // acquire slots; without the combined count, persisted tasks
+    // and live launches each enforced cap-2 separately (split-brain:
+    // 2 in_progress + a third launch spawned). A launch bound to an
+    // already-in_progress task is that same worker and needs no
+    // extra room; the coordinator is cap-exempt throughout.
     let _worker_slot = if agent.is_coordinator() {
+        if let Some(id) = &task_id {
+            let _lock = acquire_home_lock(home)?;
+            mark_task_in_progress_for_launch(home, &cfg, id, &agent)?;
+        }
         None
     } else {
-        Some(acquire_worker_slot(home, cfg.max_concurrent_workers, &agent.id)?)
+        let _lock = acquire_home_lock(home)?;
+        let records = load_tasks(home, &cfg)?;
+        match &task_id {
+            Some(id) => {
+                let rec = records
+                    .iter()
+                    .find(|r| &r.task.id == id)
+                    .ok_or_else(|| CliError::runtime(format!("--task: no such task: {id}")))?;
+                check_task_launchable(home, &cfg, &records, rec, &agent.id)?;
+                if live_worker_slots(home, cfg.max_concurrent_workers)
+                    .iter()
+                    .any(|(_, bound)| bound.as_deref() == Some(id.as_str()))
+                {
+                    return Err(CliError::runtime(format!(
+                        "--task {id} already has a live launch running; wait for it to finish"
+                    )));
+                }
+            }
+            None => {
+                let active = combined_worker_count(home, &cfg, &records);
+                if active >= cfg.max_concurrent_workers {
+                    return Err(CliError::runtime(format!(
+                        "worker cap reached: {active}/{} workers already active \
+                         (in_progress tasks + live launches) — finish or cancel a task \
+                         or wait for a launch to finish before launching {}",
+                        cfg.max_concurrent_workers, agent.id
+                    )));
+                }
+            }
+        }
+        let slot = acquire_worker_slot(
+            home,
+            cfg.max_concurrent_workers,
+            &agent.id,
+            task_id.as_deref(),
+        )?;
+        if let Some(id) = &task_id {
+            mark_task_in_progress_for_launch(home, &cfg, id, &agent)?;
+        }
+        Some(slot)
     };
-    if let Some(id) = &task_id {
-        mark_task_in_progress_for_launch(home, &cfg, id, &agent)?;
-    }
     grant
         .consume(ActionKind::PrivilegedCommand, &agent.id, &grant_target, now_unix())
         .map_err(|e| CliError::runtime(format!("approval grant rejected: {e:?}")))?;
