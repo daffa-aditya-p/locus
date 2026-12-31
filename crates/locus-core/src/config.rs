@@ -59,6 +59,29 @@ use std::collections::BTreeMap;
 
 /// Default cap on simultaneously active workers (coordinator exempt).
 pub const DEFAULT_MAX_CONCURRENT_WORKERS: usize = 2;
+/// Hard ceiling on simultaneously active workers. Config may lower the
+/// cap to 1 but never raise it above 2: the cap is a resource/safety
+/// invariant, not a preference a config edit can relax.
+pub const MAX_CONCURRENT_WORKERS: usize = 2;
+/// Upper bounds for config numbers, so a hostile or corrupted config
+/// cannot request unbounded memory/context/message volume.
+pub const MAX_CORE_TOKENS: usize = 8192;
+pub const MAX_RETRIEVED_TOKENS: usize = 16384;
+pub const MAX_MESSAGES_PER_TASK: usize = 10_000;
+pub const MAX_AGENTS: usize = 64;
+/// Engines a profile may name. Anything else (paths, flag-like strings,
+/// shell fragments) is rejected at load instead of being handed to a
+/// spawner. `claude` is known-but-unadapted: reported unavailable by
+/// the CLI, never executed by core.
+pub const KNOWN_ENGINES: [&str; 7] = [
+    "agy",
+    "codex",
+    "opencode",
+    "api",
+    "external-api",
+    "external_api",
+    "claude",
+];
 /// Default always-loaded core memory budget, in estimated tokens.
 pub const DEFAULT_CORE_TOKENS: usize = 2048;
 /// Default retrieved-memory budget per task, in estimated tokens.
@@ -114,6 +137,15 @@ impl Config {
 
     /// Parse a config from TOML-subset text. See module docs for the shape.
     pub fn from_toml_str(input: &str) -> Result<Config, ConfigError> {
+        // A roster config is kilobytes; refuse megabyte inputs before
+        // the parser allocates anything proportional to them.
+        const MAX_CONFIG_BYTES: usize = 256 * 1024;
+        if input.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::msg(format!(
+                "config is {} bytes, max is {MAX_CONFIG_BYTES}",
+                input.len()
+            )));
+        }
         let root = parse_spanned(input)?;
         let mut cfg = Config::default_locus();
         // Agents are replaced wholesale if the file defines any.
@@ -142,8 +174,7 @@ impl Config {
         if let Some(mem) = table_of(&root, "memory")? {
             // Authored-example aliases first; canonical keys below win.
             if let Some(node) = mem.get("worker_budget_tokens") {
-                cfg.memory.core_tokens =
-                    as_positive_usize(node, "memory.worker_budget_tokens")?;
+                cfg.memory.core_tokens = as_positive_usize(node, "memory.worker_budget_tokens")?;
             }
             if let Some(node) = mem.get("coordinator_budget_tokens") {
                 cfg.memory.retrieved_tokens =
@@ -153,8 +184,7 @@ impl Config {
                 cfg.memory.core_tokens = as_positive_usize(node, "memory.core_tokens")?;
             }
             if let Some(node) = mem.get("retrieved_tokens") {
-                cfg.memory.retrieved_tokens =
-                    as_positive_usize(node, "memory.retrieved_tokens")?;
+                cfg.memory.retrieved_tokens = as_positive_usize(node, "memory.retrieved_tokens")?;
             }
         }
         if let Some(msg) = table_of(&root, "messaging")? {
@@ -188,13 +218,9 @@ impl Config {
                     "push" => (ActionKind::Push, false),
                     "merge" => (ActionKind::Merge, false),
                     "pull_request" | "create_pr" | "pr" => (ActionKind::CreatePr, false),
-                    "privileged" | "privileged_command" => {
-                        (ActionKind::PrivilegedCommand, false)
-                    }
+                    "privileged" | "privileged_command" => (ActionKind::PrivilegedCommand, false),
                     "destructive" | "destructive_fs" => (ActionKind::DestructiveFs, false),
-                    "outside_scope" | "outside_scope_fs" => {
-                        (ActionKind::OutsideScopeFs, false)
-                    }
+                    "outside_scope" | "outside_scope_fs" => (ActionKind::OutsideScopeFs, false),
                     "sensitive_transmission" => (ActionKind::SensitiveTransmission, false),
                     "skill_install" => (ActionKind::SkillInstall, false),
                     "mcp_install" => (ActionKind::SkillInstall, true),
@@ -271,6 +297,16 @@ impl Config {
         }
         // Absent agents => default roster, by design.
 
+        // Hard floor, normalized into the stored list too: no config
+        // spelling (`require_approval = []`, `require_for_push = false`)
+        // can switch a sensitive gate off. Config may only add gates
+        // (e.g. `normal`) or deny kinds outright.
+        for kind in ActionKind::SENSITIVE {
+            if !cfg.approvals.require_approval.contains(&kind) {
+                cfg.approvals.require_approval.push(kind);
+            }
+        }
+
         cfg.validate()?;
         Ok(cfg)
     }
@@ -279,19 +315,46 @@ impl Config {
     /// non-empty unique agent ids, at most one coordinator, positive caps
     /// and budgets, parseable denied-action names.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.max_concurrent_workers == 0 {
-            return Err(ConfigError::msg(
-                "max_concurrent_workers must be at least 1",
-            ));
+        if self.max_concurrent_workers == 0 || self.max_concurrent_workers > MAX_CONCURRENT_WORKERS
+        {
+            return Err(ConfigError::msg(format!(
+                "max_concurrent_workers must be 1..={MAX_CONCURRENT_WORKERS}, got {}",
+                self.max_concurrent_workers
+            )));
         }
-        if self.memory.core_tokens == 0 || self.memory.retrieved_tokens == 0 {
-            return Err(ConfigError::msg("memory token budgets must be positive"));
+        if self.memory.core_tokens == 0
+            || self.memory.core_tokens > MAX_CORE_TOKENS
+            || self.memory.retrieved_tokens == 0
+            || self.memory.retrieved_tokens > MAX_RETRIEVED_TOKENS
+        {
+            return Err(ConfigError::msg(format!(
+                "memory token budgets must be core 1..={MAX_CORE_TOKENS}, \
+                 retrieved 1..={MAX_RETRIEVED_TOKENS}"
+            )));
+        }
+        if self.max_messages_per_task > MAX_MESSAGES_PER_TASK {
+            return Err(ConfigError::msg(format!(
+                "max_messages_per_task must be at most {MAX_MESSAGES_PER_TASK}"
+            )));
+        }
+        if self.agents.len() > MAX_AGENTS {
+            return Err(ConfigError::msg(format!(
+                "at most {MAX_AGENTS} agents are allowed"
+            )));
         }
         let mut seen: Vec<&str> = Vec::new();
         let mut coordinators = 0;
         for agent in &self.agents {
-            if agent.id.trim().is_empty() {
-                return Err(ConfigError::msg("agent id must not be empty"));
+            // Ids become namespace suffixes, assignee addresses, and
+            // (in consumers) path components: keep them to a safe
+            // charset so traversal or namespace-smuggling ids can
+            // never be minted as an identity.
+            if !valid_agent_id(&agent.id) {
+                return Err(ConfigError::msg(format!(
+                    "invalid agent id {:?} (1..=64 chars: A-Za-z0-9_-, \
+                     starting alphanumeric)",
+                    agent.id
+                )));
             }
             if seen.contains(&agent.id.as_str()) {
                 return Err(ConfigError::msg(format!(
@@ -303,6 +366,39 @@ impl Config {
             if agent.is_coordinator() {
                 coordinators += 1;
             }
+            // Per-agent memory isolation: a profile may only name its
+            // own namespace, never another agent's or a shared/global
+            // one. Both spellings (`suro`, `agent:suro`) are accepted.
+            if agent.memory_namespace != agent.id
+                && agent.memory_namespace != format!("agent:{}", agent.id)
+            {
+                return Err(ConfigError::msg(format!(
+                    "agent {:?}: memory_namespace {:?} is not its own namespace",
+                    agent.id, agent.memory_namespace
+                )));
+            }
+            for engine in std::iter::once(&agent.engine).chain(&agent.fallback_engines) {
+                if !KNOWN_ENGINES.contains(&engine.trim().to_ascii_lowercase().as_str()) {
+                    return Err(ConfigError::msg(format!(
+                        "agent {:?}: unknown engine {engine:?} (allowed: {})",
+                        agent.id,
+                        KNOWN_ENGINES.join(", ")
+                    )));
+                }
+            }
+            // `approve` is the coordinator's privilege; a worker profile
+            // granting it to itself is privilege expansion.
+            if !agent.is_coordinator()
+                && agent
+                    .permissions
+                    .iter()
+                    .any(|p| p.trim().eq_ignore_ascii_case("approve"))
+            {
+                return Err(ConfigError::msg(format!(
+                    "agent {:?}: workers may not hold the \"approve\" permission",
+                    agent.id
+                )));
+            }
             for denied in &agent.denied_actions {
                 if ActionKind::parse(denied).is_none() {
                     return Err(ConfigError::msg(format!(
@@ -313,9 +409,7 @@ impl Config {
             }
         }
         if coordinators > 1 {
-            return Err(ConfigError::msg(
-                "at most one coordinator agent is allowed",
-            ));
+            return Err(ConfigError::msg("at most one coordinator agent is allowed"));
         }
         Ok(())
     }
@@ -404,6 +498,15 @@ impl Default for Config {
     fn default() -> Self {
         Config::default_locus()
     }
+}
+
+fn valid_agent_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn kind_names(kinds: &[ActionKind]) -> Vec<String> {
@@ -714,7 +817,7 @@ mod tests {
     fn roundtrip_custom_with_model_and_escapes() {
         let mut cfg = Config::default_locus();
         cfg.workspace_name = "my \"quoted\" ws".into();
-        cfg.max_concurrent_workers = 3;
+        cfg.max_concurrent_workers = 1;
         cfg.agents[1].model = Some("some-model".into());
         cfg.agents[1].denied_actions = vec!["push".into(), "spending".into()];
         cfg.approvals.deny = vec![ActionKind::SkillInstall];
@@ -732,10 +835,9 @@ mod tests {
 
     #[test]
     fn parse_partial_config_keeps_defaults() {
-        let cfg = Config::from_toml_str(
-            "[workspace]\nname = \"kelas\"\n[memory]\ncore_tokens = 1024\n",
-        )
-        .unwrap();
+        let cfg =
+            Config::from_toml_str("[workspace]\nname = \"kelas\"\n[memory]\ncore_tokens = 1024\n")
+                .unwrap();
         assert_eq!(cfg.workspace_name, "kelas");
         assert_eq!(cfg.memory.core_tokens, 1024);
         assert_eq!(cfg.memory.retrieved_tokens, 4096);
@@ -773,8 +875,9 @@ mod tests {
     #[test]
     fn errors_have_line_numbers() {
         // Type error on line 3.
-        let e = Config::from_toml_str("[workspace]\nname = \"x\"\nmax_concurrent_workers = \"two\"\n")
-            .unwrap_err();
+        let e =
+            Config::from_toml_str("[workspace]\nname = \"x\"\nmax_concurrent_workers = \"two\"\n")
+                .unwrap_err();
         assert_eq!(e.line, Some(3), "{e}");
         // Bad role.
         let e = Config::from_toml_str("[[agents]]\nid = \"a\"\nrole = \"boss\"\n").unwrap_err();
@@ -810,18 +913,24 @@ mod tests {
         assert_eq!(cfg.memory.core_tokens, 2048);
         assert_eq!(cfg.memory.retrieved_tokens, 4096);
         assert!(cfg.approvals.require_approval.contains(&ActionKind::Push));
-        assert!(!cfg.approvals.require_approval.contains(&ActionKind::Merge));
-        assert!(cfg.approvals.require_approval.contains(&ActionKind::CreatePr));
-        assert!(cfg.approvals.require_approval.contains(&ActionKind::SkillInstall));
+        // require_for_merge = false cannot switch the gate off (hard floor).
+        assert!(cfg.approvals.require_approval.contains(&ActionKind::Merge));
+        assert!(cfg
+            .approvals
+            .require_approval
+            .contains(&ActionKind::CreatePr));
+        assert!(cfg
+            .approvals
+            .require_approval
+            .contains(&ActionKind::SkillInstall));
         let michie = cfg.coordinator().unwrap();
         assert_eq!(michie.fallback_engines, vec!["codex"]);
         assert_eq!(michie.mcp_servers, vec!["filesystem", "github"]);
         assert_eq!(michie.model, None);
         // Canonical budget keys win over aliases; typo'd flag errors.
-        let cfg = Config::from_toml_str(
-            "[memory]\nworker_budget_tokens = 111\ncore_tokens = 222\n",
-        )
-        .unwrap();
+        let cfg =
+            Config::from_toml_str("[memory]\nworker_budget_tokens = 111\ncore_tokens = 222\n")
+                .unwrap();
         assert_eq!(cfg.memory.core_tokens, 222);
         assert!(Config::from_toml_str("[approval]\nrequire_for_yolo = true\n").is_err());
         assert!(Config::from_toml_str("[approval]\nrequire_for_push = \"yes\"\n").is_err());
@@ -829,8 +938,8 @@ mod tests {
 
     #[test]
     fn validation_rejects_dup_ids_and_two_coordinators() {
-        let e = Config::from_toml_str("[[agents]]\nid = \"a\"\n[[agents]]\nid = \"a\"\n")
-            .unwrap_err();
+        let e =
+            Config::from_toml_str("[[agents]]\nid = \"a\"\n[[agents]]\nid = \"a\"\n").unwrap_err();
         assert!(e.message.contains("duplicate"), "{e}");
         let e = Config::from_toml_str(
             "[[agents]]\nid = \"a\"\nrole = \"coordinator\"\n\
