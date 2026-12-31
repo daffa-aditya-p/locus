@@ -106,7 +106,8 @@ export default class LocusInbox extends StateView {
         ["inbox unavailable (no state) — not the same as empty"]);
     }
     const pending = inbox.filter(
-      (i) => i && i.status !== "resolved" && i.status !== "dismissed");
+      (i) => i && typeof i === "object" &&
+        i.status !== "resolved" && i.status !== "dismissed");
     const lines = ["pending decisions: " + pending.length];
     if (pending.length === 0) lines.push("no pending decisions in current state");
     for (const item of pending) {

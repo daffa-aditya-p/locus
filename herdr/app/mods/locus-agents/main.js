@@ -132,7 +132,7 @@ export default class LocusAgents extends StateView {
         rows.push(this.agentRow(t, name, match || null));
       }
       for (const a of agents) {
-        if (a && !seen[a.id || a.name]) {
+        if (a && typeof a === "object" && !seen[a.id || a.name]) {
           rows.push(this.agentRow(t, val(a.name || a.id), a));
         }
       }

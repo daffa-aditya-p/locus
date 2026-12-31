@@ -121,7 +121,7 @@ function githubLines(state, withItems) {
     if (prs === null) lines.push("- PR list unavailable");
     else if (prs.length === 0) lines.push("- no open PRs in snapshot");
     for (const pr of prs || []) {
-      if (!pr) continue;
+      if (!pr || typeof pr !== "object") continue;
       let line = "- PR #" + val(pr.number) + " " + val(pr.title);
       if (pr.is_draft === true) line += " [draft]";
       if (pr.review_decision) line += " [review: " + val(pr.review_decision) + "]";
@@ -131,10 +131,11 @@ function githubLines(state, withItems) {
     if (issues === null) lines.push("- issue list unavailable");
     else if (issues.length === 0) lines.push("- no open issues in snapshot");
     for (const issue of issues || []) {
-      if (!issue) continue;
+      if (!issue || typeof issue !== "object") continue;
       let line = "- issue #" + val(issue.number) + " " + val(issue.title);
       const labels = arr(issue.labels);
-      if (labels && labels.length > 0) line += " [" + labels.join(", ") + "]";
+      const labelNames = labels ? labels.filter((l) => typeof l === "string") : [];
+      if (labelNames.length > 0) line += " [" + labelNames.join(", ") + "]";
       if (issue.author) line += " by " + val(issue.author);
       lines.push(line);
     }
@@ -174,9 +175,11 @@ export default class LocusSummary extends StateView {
     const agents = arr(state.agents);
     const tasks = arr(state.tasks);
     const inbox = arr(state.inbox);
-    lines.push("agents in state: " + (agents ? agents.length : "unavailable"));
-    lines.push("tasks in state: " + (tasks ? tasks.length : "unavailable"));
-    lines.push("inbox items in state: " + (inbox ? inbox.length : "unavailable"));
+    const objCount = (list) => list
+      ? list.filter((x) => x && typeof x === "object").length : "unavailable";
+    lines.push("agents in state: " + objCount(agents));
+    lines.push("tasks in state: " + objCount(tasks));
+    lines.push("inbox items in state: " + objCount(inbox));
     return panel(t, "Summary", this.cache, lines.concat(githubLines(state, true)));
   }
 }

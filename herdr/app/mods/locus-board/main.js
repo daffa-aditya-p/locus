@@ -119,7 +119,7 @@ function githubLines(state, withItems) {
     if (prs === null) lines.push("- PR list unavailable");
     else if (prs.length === 0) lines.push("- no open PRs in snapshot");
     for (const pr of prs || []) {
-      if (!pr) continue;
+      if (!pr || typeof pr !== "object") continue;
       let line = "- PR #" + val(pr.number) + " " + val(pr.title);
       if (pr.is_draft === true) line += " [draft]";
       if (pr.review_decision) line += " [review: " + val(pr.review_decision) + "]";
@@ -129,10 +129,11 @@ function githubLines(state, withItems) {
     if (issues === null) lines.push("- issue list unavailable");
     else if (issues.length === 0) lines.push("- no open issues in snapshot");
     for (const issue of issues || []) {
-      if (!issue) continue;
+      if (!issue || typeof issue !== "object") continue;
       let line = "- issue #" + val(issue.number) + " " + val(issue.title);
       const labels = arr(issue.labels);
-      if (labels && labels.length > 0) line += " [" + labels.join(", ") + "]";
+      const labelNames = labels ? labels.filter((l) => typeof l === "string") : [];
+      if (labelNames.length > 0) line += " [" + labelNames.join(", ") + "]";
       if (issue.author) line += " by " + val(issue.author);
       lines.push(line);
     }
@@ -145,7 +146,8 @@ function columns(t, tasks, cols, taskLine) {
   const known = {};
   const colEls = cols.map((col) => {
     known[col] = true;
-    const inCol = tasks.filter((task) => task && task.state === col);
+    const inCol = tasks.filter(
+      (task) => task && typeof task === "object" && task.state === col);
     const rows = [div().font_semibold().text_color(t.muted)
       .child(col + " (" + inCol.length + ")")];
     if (inCol.length === 0) rows.push(div().text_color(t.dim).child("- none"));
@@ -154,7 +156,8 @@ function columns(t, tasks, cols, taskLine) {
     }
     return v_flex().flex_1().gap(3).children(rows);
   });
-  const other = tasks.filter((task) => task && !known[task.state]);
+  const other = tasks.filter(
+    (task) => task && typeof task === "object" && !known[task.state]);
   const foot = [];
   if (other.length > 0) {
     foot.push("other/unknown state (" + other.length + ")");

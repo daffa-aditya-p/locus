@@ -150,10 +150,13 @@ export default class LocusInspector extends StateView {
       shared("locus.selected_agent") ||
       (this.cache.state && this.cache.state.selected_agent_id) || null;
     if (wanted) {
-      const match = agents.find((a) => a && (a.id === wanted || a.name === wanted));
-      if (match) return match;
+      const match = agents.find(
+        (a) => a && typeof a === "object" && (a.id === wanted || a.name === wanted));
+      // A named selection that is not in state is unavailable; showing
+      // a different agent instead would misattribute its engine/task.
+      return match || null;
     }
-    return agents[0];
+    return agents.find((a) => a && typeof a === "object") || null;
   }
 
   render(cx) {
