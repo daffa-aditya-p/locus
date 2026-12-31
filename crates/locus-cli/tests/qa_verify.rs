@@ -461,3 +461,35 @@ fn test_cmd_env_is_minimized() {
         combined(&out)
     );
 }
+
+// ------------------------------------------------------------ QA3 review-fix B
+
+#[test]
+fn grandchild_holding_pipe_keeps_partial_output() {
+    // The test command exits but a grandchild keeps stdout open:
+    // output already captured must still be used for
+    // --expect-output (not discarded on collect timeout).
+    let h = home_with_task("grandchild");
+    let repo = git_repo("grandchild");
+    let started = std::time::Instant::now();
+    let out = run(
+        &h.0,
+        &verify_args(
+            &repo.0,
+            &[
+                "--test-cmd",
+                "sh -c 'echo partial-evidence; (sleep 3 &); exit 0'",
+                "--expect-output",
+                "partial-evidence",
+                "--approve",
+            ],
+        ),
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "collect deadline must be overall, took {:?}",
+        started.elapsed()
+    );
+    assert!(task_status(&h.0, "t-1").contains("done"));
+}

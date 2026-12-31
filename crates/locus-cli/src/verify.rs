@@ -40,6 +40,8 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -614,6 +616,7 @@ fn split_argv(cmd: &str) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
+#[derive(Clone)]
 struct CapturedStream {
     /// Head of the stream, up to CAPTURE_CAP bytes (searched).
     head: Vec<u8>,
@@ -622,33 +625,55 @@ struct CapturedStream {
     total: u64,
 }
 
-fn read_stream(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<CapturedStream> {
-    let (tx, rx) = std::sync::mpsc::channel();
+/// Live capture shared between a reader thread and the collector.
+/// The reader appends each chunk as it arrives, so output already
+/// produced is never discarded just because a grandchild keeps the
+/// pipe open past the collect deadline (the old channel design
+/// dropped the whole stream in that case).
+struct StreamCapture {
+    state: Mutex<CapturedStream>,
+    done: AtomicBool,
+}
+
+impl StreamCapture {
+    fn snapshot(&self) -> CapturedStream {
+        self.state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| empty_stream())
+    }
+}
+
+fn read_stream(mut pipe: impl Read + Send + 'static) -> Arc<StreamCapture> {
+    let capture = Arc::new(StreamCapture {
+        state: Mutex::new(empty_stream()),
+        done: AtomicBool::new(false),
+    });
+    let writer = Arc::clone(&capture);
     std::thread::spawn(move || {
-        let mut head: Vec<u8> = Vec::new();
-        let mut tail: Vec<u8> = Vec::new();
-        let mut total: u64 = 0;
         let mut buf = [0u8; 8192];
         loop {
             match pipe.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    total += n as u64;
-                    if head.len() < CAPTURE_CAP {
-                        let take = (CAPTURE_CAP - head.len()).min(n);
-                        head.extend_from_slice(&buf[..take]);
-                    }
-                    tail.extend_from_slice(&buf[..n]);
-                    if tail.len() > 8192 {
-                        let excess = tail.len() - 8192;
-                        tail.drain(..excess);
+                    if let Ok(mut s) = writer.state.lock() {
+                        s.total += n as u64;
+                        if s.head.len() < CAPTURE_CAP {
+                            let take = (CAPTURE_CAP - s.head.len()).min(n);
+                            s.head.extend_from_slice(&buf[..take]);
+                        }
+                        s.tail.extend_from_slice(&buf[..n]);
+                        if s.tail.len() > 8192 {
+                            let excess = s.tail.len() - 8192;
+                            s.tail.drain(..excess);
+                        }
                     }
                 }
             }
         }
-        let _ = tx.send(CapturedStream { head, tail, total });
+        writer.done.store(true, Ordering::SeqCst);
     });
-    rx
+    capture
 }
 
 struct TestRun {
@@ -722,15 +747,21 @@ fn run_test_cmd(argv: &[String], cwd: &Path, timeout: Duration) -> TestRun {
         }
     };
     // Readers finish at pipe EOF; bound the wait in case a detached
-    // grandchild keeps the pipe open (Windows has no group kill).
-    let collect = |rx: Option<std::sync::mpsc::Receiver<CapturedStream>>| match rx {
-        Some(rx) => rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap_or_else(|_| empty_stream()),
-        None => empty_stream(),
-    };
-    let stdout = collect(out_rx);
-    let stderr = collect(err_rx);
+    // grandchild keeps a pipe open (Windows has no group kill). One
+    // overall deadline for both streams, and whatever partial
+    // output was captured by then is used, not discarded.
+    let collect_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let pending = [&out_rx, &err_rx]
+            .iter()
+            .any(|c| c.as_ref().is_some_and(|c| !c.done.load(Ordering::SeqCst)));
+        if !pending || Instant::now() >= collect_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stdout = out_rx.map(|c| c.snapshot()).unwrap_or_else(empty_stream);
+    let stderr = err_rx.map(|c| c.snapshot()).unwrap_or_else(empty_stream);
     #[cfg(unix)]
     let signal = {
         use std::os::unix::process::ExitStatusExt;
