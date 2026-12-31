@@ -532,7 +532,7 @@ fn launch_isolate_parallel_workers_use_own_worktrees() {
     let fake = bin_dir.join("codex");
     std::fs::write(
         &fake,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.0.0-fake'; exit 0; fi\npwd > pwd.txt\necho marker > marker.txt\nsleep 1\npwd\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.0.0-fake'; exit 0; fi\nif [ \"$1\" = \"--help\" ]; then echo 'usage: codex exec resume mcp --json -s --sandbox'; exit 0; fi\npwd > pwd.txt\necho marker > marker.txt\nsleep 1\npwd\n",
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();

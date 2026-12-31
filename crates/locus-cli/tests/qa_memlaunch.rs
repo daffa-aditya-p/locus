@@ -72,6 +72,7 @@ fn setup_fake_codex(home: &Path) -> (PathBuf, String) {
         &fake,
         "#!/bin/sh\n\
          if [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.0.0-fake'; exit 0; fi\n\
+         if [ \"$1\" = \"--help\" ]; then echo 'usage: codex exec resume mcp --json -s --sandbox'; exit 0; fi\n\
          for a in \"$@\"; do last=\"$a\"; done\n\
          printf '%s' \"$last\" > \"$LOCUS_TEST_CAPTURE\"\n\
          echo fake-done\n",
