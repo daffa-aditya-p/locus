@@ -34,7 +34,9 @@ use locus_engine::{
 };
 use locus_memory::{MemoryStore, NewEntry, Trust};
 
+mod approvalcli;
 mod coord;
+mod mcpcli;
 mod verify;
 mod worktree;
 mod memlaunch;
@@ -4327,7 +4329,7 @@ fn engine_env() -> Vec<(String, String)> {
 
 fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
     if args.help() {
-        println!("usage: locus launch [--agent ID] [--approve] [--cwd DIR] [--sandbox read-only|workspace-write] [--task ID] [--isolate] [--headless --prompt P] [--timeout SECS] [--no-memory]\n\nLaunch an agent (default: coordinator) on its engine chain,\ntrying fallbacks when a binary is missing. Interactive inherits\nstdio; headless runs via the fallback chain. The whole engine\nchain is probed in parallel first (5s budget per engine); for\nheadless, --timeout is the TOTAL budget for probe + run, and\nthe probe share is capped at half of it so the run keeps the\nrest. Interactive probing is capped at 5s per engine.\nDangerously-skip-permissions flags are never added.\n\nApproval (QA-SEC-07): spawning an autonomous agent process is a\nsensitive action, so EVERY launch (worker and coordinator alike;\nApprovalPolicy has no coordinator exemption, only the worker cap\ndoes) needs explicit `--approve`. Without it, locus prints the\nexact agent/engine-chain/cwd/sandbox that would run and exits 1\nwithout spawning anything. With it, a single-use ApprovalGrant\nbound to agent + engine chain + cwd + sandbox is minted via\nApprovalPolicy and consumed immediately before spawn. A policy or\nper-agent deny of privileged_command blocks launch even with\n--approve (config can add gates, never remove the hard floor).\n\n--cwd defaults to the current directory and must exist.\n--sandbox defaults to workspace-write (codex `-s workspace-write`,\nagy `--sandbox`); opencode has no OS sandbox and says so.\n--task ID binds the launch to an existing task: dependencies must\nbe done, assignee (if set) must match the agent, and the task is\nmarked in_progress (cap-2 enforced) just before spawn; it stays\nin_progress until `task done`/`task cancel`, even if every engine\nturns out unavailable.\n\n--isolate (requires --task; isolation is per task) runs the engine\nin a per-task git worktree or snapshot of --cwd instead of --cwd\nitself (CORE-X1: parallel workers on one repo never share a cwd);\nsee `locus worktree --help`. The approval summary shows the\nisolated path; it is created only after approval passes, and\nreused on later launches of the same task.\n\nMemory (headless only): a delimited reference-data block (pinned\ncore agent:+global, retrieved agent:+global+shared; never another\nagent's namespace) is prepended to --prompt, sized by the [memory]\ncore_tokens/retrieved_tokens budgets and secret-redacted. The\nretrieval query is the --task title when bound, else the prompt.\nThe approval summary shows memory counts only, never content.\n--no-memory opts out. Interactive launches inject nothing (no\nuniform prompt to prepend to) and the summary says so. A missing\nmemory.db launches with memory: none and creates nothing.");
+        println!("usage: locus launch [--agent ID] [--approve] [--cwd DIR] [--sandbox read-only|workspace-write] [--task ID] [--isolate] [--headless --prompt P] [--timeout SECS] [--no-memory] [--mcp] [--no-approval-shims]\n\nLaunch an agent (default: coordinator) on its engine chain,\ntrying fallbacks when a binary is missing. Interactive inherits\nstdio; headless runs via the fallback chain. The whole engine\nchain is probed in parallel first (5s budget per engine); for\nheadless, --timeout is the TOTAL budget for probe + run, and\nthe probe share is capped at half of it so the run keeps the\nrest. Interactive probing is capped at 5s per engine.\nDangerously-skip-permissions flags are never added.\n\nApproval (QA-SEC-07): spawning an autonomous agent process is a\nsensitive action, so EVERY launch (worker and coordinator alike;\nApprovalPolicy has no coordinator exemption, only the worker cap\ndoes) needs explicit `--approve`. Without it, locus prints the\nexact agent/engine-chain/cwd/sandbox that would run and exits 1\nwithout spawning anything. With it, a single-use ApprovalGrant\nbound to agent + engine chain + cwd + sandbox is minted via\nApprovalPolicy and consumed immediately before spawn. A policy or\nper-agent deny of privileged_command blocks launch even with\n--approve (config can add gates, never remove the hard floor).\n\n--cwd defaults to the current directory and must exist.\n--sandbox defaults to workspace-write (codex `-s workspace-write`,\nagy `--sandbox`); opencode has no OS sandbox and says so.\n--task ID binds the launch to an existing task: dependencies must\nbe done, assignee (if set) must match the agent, and the task is\nmarked in_progress (cap-2 enforced) just before spawn; it stays\nin_progress until `task done`/`task cancel`, even if every engine\nturns out unavailable.\n\n--isolate (requires --task; isolation is per task) runs the engine\nin a per-task git worktree or snapshot of --cwd instead of --cwd\nitself (CORE-X1: parallel workers on one repo never share a cwd);\nsee `locus worktree --help`. The approval summary shows the\nisolated path; it is created only after approval passes, and\nreused on later launches of the same task.\n\nMemory (headless only): a delimited reference-data block (pinned\ncore agent:+global, retrieved agent:+global+shared; never another\nagent's namespace) is prepended to --prompt, sized by the [memory]\ncore_tokens/retrieved_tokens budgets and secret-redacted. The\nretrieval query is the --task title when bound, else the prompt.\nThe approval summary shows memory counts only, never content.\n--no-memory opts out. Interactive launches inject nothing (no\nuniform prompt to prepend to) and the summary says so. A missing\nmemory.db launches with memory: none and creates nothing.");
         return Ok(());
     }
     if !args.positionals.is_empty() {
@@ -4468,6 +4470,33 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             }
         }
     };
+    // MCP (--mcp): resolve allowlist efektif sebelum summary supaya
+    // yang di-approve persis server yang diinjeksi.
+    let mcp_servers = if args.has("mcp") {
+        let servers = mcpcli::mcp_for_agent(home, &cfg, &agent.id, &cwd)?;
+        if servers.is_empty() {
+            return Err(CliError::runtime(format!(
+                "--mcp: no enabled MCP server in {}'s allowlist (check {}/mcp-servers.toml enabled flags)",
+                agent.id,
+                home.display()
+            )));
+        }
+        servers
+    } else {
+        Vec::new()
+    };
+    let mcp_label = if args.has("mcp") {
+        mcp_servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+    } else {
+        "none (pass --mcp to inject allowlisted servers)".to_string()
+    };
+    let shims_label = if args.has("no-approval-shims") {
+        "OFF (--no-approval-shims: in-run sensitive commands NOT blocked)"
+    } else if cfg!(unix) {
+        "on (push/merge/PR/sudo/rm -r/chmod/upload/ssh/install blocked pending `locus approval grant`)"
+    } else {
+        "unavailable on this platform (sh shims)"
+    };
     // Approval gate (QA-SEC-07): launch gated as PrivilegedCommand.
     // ApprovalPolicy::decide has no coordinator exemption (only the
     // worker cap does), so the coordinator needs --approve too;
@@ -4492,6 +4521,8 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         println!("  sandbox: {sandbox_label}");
         println!("  mode:    {}", if headless { "headless" } else { "interactive" });
         println!("  memory:  {memory_summary}");
+        println!("  mcp:     {mcp_label}");
+        println!("  approval shims: {shims_label}");
         if headless {
             println!(
                 "  timeout: {timeout_secs}s total (parallel probe + run; probe capped at half)"
@@ -4754,6 +4785,27 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             };
             spec.env = engine_env();
             spec.env_clear = true;
+            for name in mcpcli::mcp_env_refs(home, &mcp_servers) {
+                if let Ok(value) = std::env::var(&name) {
+                    spec.env.push((name, value));
+                }
+            }
+            let _shims = if args.has("no-approval-shims") {
+                None
+            } else {
+                match approvalcli::install_shims(home, &cfg, &agent.id, &mut spec) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        return AttemptOutcome::FailedBeforeSideEffects { error: e.message }
+                    }
+                }
+            };
+            let _mcp_guard = match mcpcli::apply_mcp(&mut spec, kind, &mcp_servers, &launch_cwd) {
+                Ok(g) => g,
+                Err(e) => {
+                    return AttemptOutcome::FailedBeforeSideEffects { error: e.message }
+                }
+            };
             for note in &spec.notes {
                 println!("note [{}]: {note}", kind.as_str());
             }
@@ -4882,6 +4934,17 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             let mut spec = adapter.build_interactive_command(&params);
             spec.env = engine_env();
             spec.env_clear = true;
+            for name in mcpcli::mcp_env_refs(home, &mcp_servers) {
+                if let Ok(value) = std::env::var(&name) {
+                    spec.env.push((name, value));
+                }
+            }
+            let _shims = if args.has("no-approval-shims") {
+                None
+            } else {
+                approvalcli::install_shims(home, &cfg, &agent.id, &mut spec)?
+            };
+            let _mcp_guard = mcpcli::apply_mcp(&mut spec, *kind, &mcp_servers, &cwd)?;
             for note in &spec.notes {
                 println!("note [{}]: {note}", kind.as_str());
             }
@@ -5012,6 +5075,7 @@ fn run(argv: &[String]) -> CliResult<()> {
         "github" => true,
         "message" => tail.first().map(|s| s.as_str()) == Some("send"),
         "coordinate" => !tail.iter().any(|a| a == "--dry-run"),
+        "approval" => matches!(tail.first().map(|s| s.as_str()), Some("grant" | "deny")),
         _ => false,
     };
     let _home_lock = if mutating && !tail.iter().any(|a| a == "--help" || a == "-h") {
@@ -5069,8 +5133,10 @@ fn run(argv: &[String]) -> CliResult<()> {
         "github" => cmd_github(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &["repo", "limit"], &[])?),
         "launch" => cmd_launch(
             &resolve_home(explicit_home.as_deref())?,
-            &parse_args(&tail, &["agent", "prompt", "timeout", "cwd", "sandbox", "task"], &["headless", "approve", "isolate", "no-memory"])?,
+            &parse_args(&tail, &["agent", "prompt", "timeout", "cwd", "sandbox", "task"], &["headless", "approve", "isolate", "no-memory", "mcp", "no-approval-shims"])?,
         ),
+        "mcp" => mcpcli::cmd_mcp(&resolve_home(explicit_home.as_deref())?, &tail),
+        "approval" => approvalcli::cmd_approval(&resolve_home(explicit_home.as_deref())?, &tail),
         "message" => coord::cmd_message(&resolve_home(explicit_home.as_deref())?, &tail),
         "coordinate" => coord::cmd_coordinate(&resolve_home(explicit_home.as_deref())?, &tail),
         "state" => cmd_state(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &[], &[])?),
