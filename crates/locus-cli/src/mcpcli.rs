@@ -66,7 +66,9 @@ fn str_array(t: &locus_core::TomlTable, key: &str, path: &Path, ctx: &str) -> Cl
     }
 }
 
-pub fn load_mcp_defs(home: &Path) -> CliResult<Option<(Vec<McpDef>, Vec<(String, Vec<String>)>)>> {
+pub type McpAllowlists = Vec<(String, Vec<String>)>;
+
+pub fn load_mcp_defs(home: &Path) -> CliResult<Option<(Vec<McpDef>, McpAllowlists)>> {
     let path = servers_path(home);
     if !path.exists() {
         return Ok(None);
