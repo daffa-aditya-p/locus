@@ -93,7 +93,7 @@ fn fake_engine(home: &Path, engine: &str) -> (PathBuf, PathBuf) {
         "#!/bin/sh\n\
          if [ \"$1\" = \"--version\" ]; then echo 'fake 1.0.0'; exit 0; fi\n\
          if [ \"$1\" = \"--help\" ]; then echo 'exec run --json --sandbox -s --print -p --output-format resume --continue'; exit 0; fi\n\
-         printf '%s|%s\\n' \"$(pwd)\" \"$*\" >> \"$FAKE_RECORD\"\n\
+         { printf '%s|' \"$(pwd)\"; printf '%s' \"$*\" | tr '\\n' ' '; printf '\\n'; } >> \"$FAKE_RECORD\"\n\
          echo fake-engine-done\n",
     )
     .unwrap();
