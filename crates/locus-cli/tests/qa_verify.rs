@@ -465,6 +465,144 @@ fn test_cmd_env_is_minimized() {
 // ------------------------------------------------------------ QA3 review-fix B
 
 #[test]
+fn git_env_poison_in_repo_never_downgrades_to_weak() {
+    // GIT_DIR/GIT_WORK_TREE poison must be scrubbed from the git
+    // child env: a clean committed file stays FAIL (not WEAK PASS),
+    // and a genuine change still PASSes on real git evidence.
+    let h = home_with_task("gitpoison");
+    let repo = git_repo("gitpoison");
+    let out = locus(&h.0, &verify_args(&repo.0, &["--files", "src.rs"]))
+        .env("GIT_DIR", "/nonexistent-locus-qa")
+        .env("GIT_WORK_TREE", "/nonexistent-locus-qa")
+        .env("GIT_INDEX_FILE", "/nonexistent-locus-qa/index")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(!combined(&out).contains("WEAK"), "{}", combined(&out));
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+    std::fs::write(repo.0.join("src.rs"), "fn main() { /* fixed */ }\n").unwrap();
+    let out = locus(&h.0, &verify_args(&repo.0, &["--files", "src.rs"]))
+        .env("GIT_DIR", "/nonexistent-locus-qa")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(!combined(&out).contains("WEAK"), "{}", combined(&out));
+    assert!(task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn missing_git_binary_in_repo_fails_not_weak() {
+    // .git exists at/above --cwd but git cannot run (PATH without
+    // git): FAIL, never a silent WEAK existence PASS.
+    let h = home_with_task("nogitbin");
+    let repo = git_repo("nogitbin");
+    let out = locus(&h.0, &verify_args(&repo.0, &["--files", "src.rs"]))
+        .env("PATH", "/nonexistent-locus-qa")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains(".git"), "{text}");
+    assert!(!text.contains("WEAK evidence"), "{text}");
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn cwd_subdir_claims_are_strictly_cwd_relative() {
+    // --cwd repo/sub --files a.txt must mean sub/a.txt; a changed
+    // root a.txt is not evidence (no repo-root fallback).
+    let h = home_with_task("subdir");
+    let repo = git_repo("subdir");
+    std::fs::create_dir_all(repo.0.join("sub")).unwrap();
+    std::fs::write(repo.0.join("src.rs"), "fn main() { /* root */ }\n").unwrap();
+    let sub = repo.0.join("sub");
+    let out = run(&h.0, &verify_args(&sub, &["--files", "src.rs"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("NOT changed"), "{}", combined(&out));
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+    // The same claim passes once sub/src.rs really exists/changed.
+    std::fs::write(sub.join("src.rs"), "pub fn sub() {}\n").unwrap();
+    let out = run(&h.0, &verify_args(&sub, &["--files", "src.rs"]));
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(task_status(&h.0, "t-1").contains("done"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mode_only_symlink_and_submodule_claims_are_rejected() {
+    let h = home_with_task("weakclaims");
+    let repo = git_repo("weakclaims");
+    git(&repo.0, &["config", "core.fileMode", "true"]);
+    // Mode-only change: no content diff, not evidence.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        repo.0.join("src.rs"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "src.rs"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("mode-only"), "{}", combined(&out));
+    git(&repo.0, &["checkout", "--", "src.rs"]);
+    // Untracked symlink: not content-bearing evidence.
+    std::os::unix::fs::symlink("src.rs", repo.0.join("link.rs")).unwrap();
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "link.rs"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("symlink"), "{}", combined(&out));
+    std::fs::remove_file(repo.0.join("link.rs")).unwrap();
+    // Nested git repo (submodule-shaped) directory claim.
+    let nested = repo.0.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q", "."]);
+    std::fs::write(nested.join("f.txt"), "x\n").unwrap();
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "nested"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("submodule"), "{}", combined(&out));
+    std::fs::remove_dir_all(&nested).unwrap();
+    // Tracked gitlink (submodule entry) claim.
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&repo.0)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    git(
+        &repo.0,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},submod"),
+        ],
+    );
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "submod"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("submodule"), "{}", combined(&out));
+    git(&repo.0, &["rm", "-q", "--cached", "submod"]);
+    // Added then deleted: net zero vs HEAD, not evidence.
+    std::fs::write(repo.0.join("temp.rs"), "pub fn t() {}\n").unwrap();
+    git(&repo.0, &["add", "temp.rs"]);
+    std::fs::remove_file(repo.0.join("temp.rs")).unwrap();
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "temp.rs"]));
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("no net"), "{}", combined(&out));
+    assert!(!task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
+fn deleted_file_claim_is_labelled_deleted() {
+    let h = home_with_task("deleted");
+    let repo = git_repo("deleted");
+    std::fs::remove_file(repo.0.join("src.rs")).unwrap();
+    let out = run(&h.0, &verify_args(&repo.0, &["--files", "src.rs"]));
+    assert!(out.status.success(), "{}", combined(&out));
+    let text = combined(&out);
+    assert!(text.contains("DELETED"), "{text}");
+    assert!(task_status(&h.0, "t-1").contains("done"));
+}
+
+#[test]
 fn grandchild_holding_pipe_keeps_partial_output() {
     // The test command exits but a grandchild keeps stdout open:
     // output already captured must still be used for

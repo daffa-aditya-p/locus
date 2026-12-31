@@ -399,20 +399,40 @@ fn normalize_claimed(raw: &str) -> CliResult<String> {
 }
 
 /// Run git (argv spawn, no shell) in `cwd`. None = git not spawnable.
+///
+/// The child environment is an allowlist (same as the test re-run):
+/// inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_CONFIG*
+/// etc. must never redirect evidence collection to another repo or
+/// break it into a WEAK downgrade.
 fn run_git(cwd: &Path, args: &[&str]) -> Option<(i32, String)> {
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-optional-locks")
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .env_clear()
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+        .stdin(Stdio::null());
+    for key in ENV_ALLOWLIST {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+    let out = cmd.output().ok()?;
     Some((
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
     ))
+}
+
+/// Nearest `.git` marker at or above `cwd`, if any (directory for a
+/// normal repo, file for a linked worktree/submodule). Its presence
+/// means git evidence is expected: any git failure is then a FAIL,
+/// never a silent downgrade to WEAK existence checks.
+fn git_marker_at_or_above(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|marker| marker.symlink_metadata().is_ok())
 }
 
 /// Parse `git status --porcelain=v1 -z` output into path -> XY code.
@@ -442,7 +462,112 @@ fn parse_porcelain_z(text: &str) -> BTreeMap<String, String> {
     changed
 }
 
+/// Index mode of a repo-root-relative path (`git ls-files -s`), e.g.
+/// 100644 regular, 120000 symlink, 160000 submodule gitlink. None =
+/// not in the index (untracked) or git failed.
+fn index_mode(cwd: &Path, root_rel: &str) -> Option<String> {
+    let spec = format!(":(top,literal){root_rel}");
+    let (code, out) = run_git(cwd, &["ls-files", "-s", "--", &spec])?;
+    if code != 0 {
+        return None;
+    }
+    out.split_whitespace().next().map(|m| m.to_string())
+}
+
+/// True when `git diff HEAD` for the path carries no content change
+/// (numstat empty, or every line 0 added / 0 deleted — a mode-only
+/// change). Binary changes report `-` counts and count as content.
+fn content_diff_is_empty(cwd: &Path, root_rel: &str) -> bool {
+    let spec = format!(":(top,literal){root_rel}");
+    match run_git(cwd, &["diff", "--numstat", "HEAD", "--", &spec]) {
+        Some((0, out)) => out.lines().all(|line| {
+            let mut cols = line.split('\t');
+            matches!(
+                (cols.next(), cols.next()),
+                (Some("0"), Some("0")) | (None, _)
+            )
+        }),
+        // Cannot prove content: treat as no content evidence.
+        _ => true,
+    }
+}
+
+/// Judge one claimed file that git reports as changed. Evidence must
+/// be content-bearing: symlinks, submodule gitlinks, and mode-only
+/// changes are rejected; a deletion passes only under an explicit
+/// DELETED label so it cannot masquerade as created/edited content.
+fn judge_changed_file(cwd: &Path, file: &str, root_rel: &str, xy: &str) -> Check {
+    let shown = clean(root_rel);
+    // Gitlink/symlink index entries are rejected before the DELETED
+    // label: a staged gitlink with no directory on disk reports
+    // status "AD" and must not pass as a deletion.
+    match index_mode(cwd, root_rel).as_deref() {
+        Some("160000") => {
+            return Check::fail(format!(
+                "file {shown} is a submodule gitlink (status {xy:?}), not \
+                 content-bearing file evidence; verify inside the submodule"
+            ));
+        }
+        Some("120000") => {
+            return Check::fail(format!(
+                "file {shown} is a tracked symlink (status {xy:?}) — a link \
+                 target is not content-bearing evidence"
+            ));
+        }
+        _ => {}
+    }
+    if xy == "AD" {
+        // Staged as new, then deleted from the work tree: net zero
+        // vs HEAD, so there is no change to claim at all.
+        return Check::fail(format!(
+            "file {shown} was added then deleted (status {xy:?}) — no net \
+             change vs HEAD, not evidence"
+        ));
+    }
+    if xy.contains('D') {
+        return Check::pass(format!(
+            "file {shown} DELETED in git (status {xy:?}) — deletion is the claimed \
+             change; no file content remains as evidence"
+        ));
+    }
+    // Nested repo / submodule directory reported as `?? dir/`.
+    if root_rel.ends_with('/') {
+        return Check::fail(format!(
+            "file {} is a submodule/nested-repo directory, not content-bearing \
+             file evidence; claim the changed files inside it in that repo",
+            clean(file)
+        ));
+    }
+    let on_disk = cwd.join(file);
+    if let Ok(meta) = on_disk.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            return Check::fail(format!(
+                "file {shown} is a symlink (status {xy:?}) — a link target is not \
+                 content-bearing evidence; claim the real file"
+            ));
+        }
+        if meta.is_dir() {
+            return Check::fail(format!(
+                "file {shown} is a directory (submodule or nested repo), not \
+                 content-bearing file evidence"
+            ));
+        }
+    }
+    // Tracked modification with no content diff = mode-only (chmod).
+    // Untracked/added/renamed paths are new content by construction.
+    if xy.contains('M') && content_diff_is_empty(cwd, root_rel) {
+        return Check::fail(format!(
+            "file {shown} changed mode-only in git (status {xy:?}, no content \
+             diff vs HEAD) — not content-bearing evidence"
+        ));
+    }
+    Check::pass(format!("file {shown} changed in git (status {xy:?})"))
+}
+
 /// File-evidence checks. Returns (checks, changed_files_evidence).
+/// Claimed paths are strictly relative to `cwd`: they map to
+/// repo-root-relative paths through the cwd prefix only, with no
+/// repo-root fallback.
 fn check_files(cwd: &Path, claimed: &[String]) -> (Vec<Check>, Vec<String>) {
     let mut checks = Vec::new();
     let git_probe = run_git(cwd, &["rev-parse", "--is-inside-work-tree"]);
@@ -469,21 +594,25 @@ fn check_files(cwd: &Path, claimed: &[String]) -> (Vec<Check>, Vec<String>) {
                     ));
                 }
                 for file in claimed {
-                    // Accept the claim relative to --cwd (documented)
-                    // or already repo-root-relative.
                     let root_rel = format!("{prefix}{file}");
+                    // A nested repo shows as `?? dir/`; match that
+                    // form too so it is judged (and rejected) as a
+                    // submodule instead of merely "not changed".
+                    let dir_form = format!("{root_rel}/");
                     let hit = changed
                         .get(&root_rel)
                         .map(|xy| (root_rel.clone(), xy.clone()))
-                        .or_else(|| changed.get(file).map(|xy| (file.clone(), xy.clone())));
+                        .or_else(|| {
+                            changed
+                                .get(&dir_form)
+                                .map(|xy| (dir_form.clone(), xy.clone()))
+                        });
                     match hit {
-                        Some((path, xy)) => checks.push(Check::pass(format!(
-                            "file {} changed in git (status {xy:?})",
-                            clean(&path)
-                        ))),
+                        Some((path, xy)) => checks.push(judge_changed_file(cwd, file, &path, &xy)),
                         None => checks.push(Check::fail(format!(
                             "file {} is NOT changed in git (not modified/staged/untracked vs HEAD; \
-                             a committed or gitignored file is not evidence of this claim)",
+                             a committed or gitignored file is not evidence of this claim; \
+                             claimed paths are strictly relative to --cwd)",
                             clean(file)
                         ))),
                     }
@@ -502,27 +631,49 @@ fn check_files(cwd: &Path, claimed: &[String]) -> (Vec<Check>, Vec<String>) {
             }
         }
     }
-    // Non-git cwd (or no git binary): existence only, labelled weak.
-    let why = if git_probe.is_none() {
-        "git binary unavailable"
-    } else {
-        "not a git work tree"
-    };
+    // Not inside a git work tree according to git. If a .git marker
+    // exists at/above cwd, this is a git failure (missing binary,
+    // corrupt repo, cwd inside .git, ...) — FAIL, never downgrade
+    // to WEAK existence evidence inside a repo.
+    if let Some(marker) = git_marker_at_or_above(cwd) {
+        let detail = match &git_probe {
+            None => "git binary could not be spawned (PATH?)".to_string(),
+            Some((code, out)) => {
+                format!("git rev-parse exited {code} (output {:?})", out.trim())
+            }
+        };
+        checks.push(Check::fail(format!(
+            "git: {} exists at/above --cwd but git evidence collection failed \
+             ({detail}); refusing to downgrade to WEAK existence checks inside \
+             a git repo",
+            marker.display()
+        )));
+        return (checks, Vec::new());
+    }
+    // True non-git cwd: existence only, labelled weak. A symlink is
+    // still not content-bearing evidence.
     for file in claimed {
         let path = cwd.join(file);
-        match std::fs::metadata(&path) {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => checks.push(Check::fail(format!(
+                "file {} is a symlink — not content-bearing evidence (WEAK check: \
+                 not a git work tree)",
+                clean(file)
+            ))),
             Ok(meta) if meta.is_file() => checks.push(Check::pass(format!(
-                "file {} exists ({} bytes) — WEAK evidence ({why}: existence only, \
-                 no change detection)",
+                "file {} exists ({} bytes) — WEAK evidence (not a git work tree: \
+                 existence only, no change detection)",
                 clean(file),
                 meta.len()
             ))),
             Ok(_) => checks.push(Check::fail(format!(
-                "file {} exists but is not a regular file — WEAK check ({why})",
+                "file {} exists but is not a regular file — WEAK check \
+                 (not a git work tree)",
                 clean(file)
             ))),
             Err(_) => checks.push(Check::fail(format!(
-                "file {} does not exist under --cwd — WEAK check ({why})",
+                "file {} does not exist under --cwd — WEAK check \
+                 (not a git work tree)",
                 clean(file)
             ))),
         }
