@@ -1,117 +1,128 @@
-// LOCUS locus-statusbar mod for Herdr app (verified against herdr-app 0.1.21:
-// `herdr-app check` passes on a copy; see docs/research/herdr-wave2.md §9).
-// Rendering/clicks in a real window are NOT verified (headless VM).
-// Data rule: LOCUS state comes only from ~/.locus/state.json (see
-// herdr/STATE-SCHEMA.md), re-read every 3 s. Missing/null renders
-// "unavailable" — never 0, idle, or empty-but-healthy. State older than
-// 120 s is labelled STALE with its timestamp. No invented metrics.
-// Bottom status bar: workers n/limit and usage, only from state. Worker
-// count prefers usage.workers_active; falls back to counting agents whose
-// status is "working" in state. If neither exists it is "unavailable",
-// not 0. The limit defaults to the LOCUS policy cap of 2 workers.
-import { View, div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
-import { checking, home, readTextFile, theme } from "herdr";
+// LOCUS locus-statusbar — 28px chrome strip: workspace + active view,
+// workers n/limit with a proportional utilization bar, pending inbox,
+// tokens/cost (or "unavailable", never hidden or faked), live Herdr
+// terminal count, and state freshness with age. Clicking pending opens
+// Inbox, clicking workers opens Summary.
+import { div } from "gpui-kit";
+import { h_flex } from "gpui-base";
+import { spaces, terminals } from "herdr";
+import {
+  StateView, ageLabel, arr, currentView, fmtNum, isStale, num,
+  pendingInbox, selectView,
+} from "./shared.js";
 
-const STALE_AFTER_MS = 120000;
-const REFRESH_MS = 3000;
-
-function val(v) {
-  if (v === null || v === undefined || v === "") return "unavailable";
-  return String(v);
-}
-
-function num(v) {
-  return typeof v === "number" && isFinite(v) ? v : null;
-}
-
-function arr(v) {
-  return Array.isArray(v) ? v : null;
-}
-
-// One-line honesty banner: fresh / STALE+timestamp / unavailable. Never blank.
-function banner(cache) {
-  if (cache.status === "loading") {
-    return "LOCUS state: loading (no live data shown yet)";
-  }
-  if (cache.status === "unsupported") {
-    return "LOCUS state unsupported schema_version " + val(cache.schemaVersion) +
-      " (mods understand 1; no live data shown)";
-  }
-  if (cache.status !== "ok" || !cache.state) {
-    return "LOCUS state unavailable (~/.locus/state.json unreadable; no live data shown)";
-  }
-  const ts = typeof cache.state.updated_at === "string"
-    ? cache.state.updated_at : "unknown time";
-  const t = Date.parse(ts);
-  if (!isFinite(t) || Math.abs(Date.now() - t) > STALE_AFTER_MS) {
-    return "STALE LOCUS state from " + ts + " (not live)";
-  }
-  return "LOCUS state updated " + ts;
-}
-
-// Base view: owns the state.json cache for this copy. Module scope stays
-// free of instance state/host calls (shared across copies, per Herdr guide).
-class StateView extends View {
-  init(_props, cx) {
-    this.cache = { status: "loading", state: null };
-    // init() runs for real during `herdr-app check`; don't start timers or
-    // read the user's state file there.
-    if (checking()) {
-      this.cache = { status: "unavailable", state: null };
-      return;
-    }
-    cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
-    this.refresh(cx);
-  }
-
-  refresh(cx) {
-    cx.spawn(async (cx) => {
-      let next = { status: "unavailable", state: null };
-      try {
-        const raw = await readTextFile(home() + "/.locus/state.json");
-        if (raw !== null) {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            // schema_version is required (STATE-SCHEMA.md); a future
-            // breaking version must not render as if it were v1.
-            next = parsed.schema_version === 1
-              ? { status: "ok", state: parsed }
-              : { status: "unsupported", state: null,
-                  schemaVersion: parsed.schema_version };
-          }
-        }
-      } catch (e) {
-        next = { status: "unavailable", state: null };
-      }
-      this.cache = next;
-      cx.notify();
-    });
-  }
-}
 export default class LocusStatusbar extends StateView {
+  workspaceName() {
+    try {
+      const list = spaces() || [];
+      const active = list.find((s) => s && s.active) || list[0];
+      if (active && typeof active.name === "string" && active.name) {
+        return active.name;
+      }
+    } catch (e) { /* fall through to state */ }
+    const ws = this.cache.state && this.cache.state.workspace;
+    if (ws && typeof ws.name === "string" && ws.name) return ws.name;
+    return "unavailable";
+  }
+
+  liveTerminals() {
+    try {
+      const list = terminals();
+      if (!Array.isArray(list)) return null;
+      return list.filter((x) => x && x.state === "live").length;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  stateText() {
+    const cache = this.cache;
+    if (cache.status === "loading") return { text: "state loading", stale: true };
+    if (cache.status === "unsupported") {
+      return { text: "state unsupported schema", stale: true };
+    }
+    if (cache.status !== "ok" || !cache.state) {
+      return { text: "state unavailable", stale: true };
+    }
+    const age = ageLabel(cache.state.updated_at);
+    return isStale(cache)
+      ? { text: "state STALE · " + age, stale: true }
+      : { text: "state fresh · " + age, stale: false };
+  }
+
   render(cx) {
-    const t = theme();
+    const t = this.t();
     const state = this.cache.state;
-    const usage = state && state.usage ? state.usage : null;
+    const usage = state && state.usage && typeof state.usage === "object"
+      ? state.usage : null;
     const agents = state ? arr(state.agents) : null;
 
     let workers = usage ? num(usage.workers_active) : null;
     if (workers === null && agents) {
       workers = agents.filter((a) => a && a.status === "working").length;
     }
-    const limit = usage && num(usage.workers_limit) !== null
-      ? usage.workers_limit : 2;
+    const limitFromUsage = usage ? num(usage.workers_limit) : null;
+    const limit = limitFromUsage !== null && limitFromUsage > 0
+      ? limitFromUsage : 2;
 
-    const bar = h_flex().size_full().bg(t.chrome).px(12).gap(16).items_center()
-      .text_size(12).text_color(t.muted).border_t(1).border_color(t.border)
-      .child(div().child(
-        "workers " + (workers === null ? "unavailable" : workers) + "/" + limit))
-      .child(div().child(usage && num(usage.tokens_total) !== null
-        ? "tokens " + usage.tokens_total : "tokens unavailable"));
-    if (usage && num(usage.cost_usd) !== null) {
-      bar.child(div().child("cost $" + usage.cost_usd));
+    const pending = pendingInbox(state);
+    const tokens = usage ? num(usage.tokens_total) : null;
+    const cost = usage ? num(usage.cost_usd) : null;
+    const live = this.liveTerminals();
+    const st = this.stateText();
+
+    const sep = () => div().flex_shrink_0().text_color(t.dim).child("·");
+    const item = (text, color) => div().flex_shrink_0().truncate()
+      .text_color(color || t.secondary).child(text);
+
+    const workersEl = h_flex().id("status-workers").flex_shrink_0()
+      .items_center().gap(4).px(4).py(2).rounded(4).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .accessibility_label("Workers, open Summary")
+      .on_click(() => selectView("Summary"))
+      .child(item("workers " +
+        (workers === null ? "unavailable" : workers + "/" + limit),
+        workers === null ? t.unknown : t.secondary));
+    if (workers !== null) {
+      const frac = Math.max(0, Math.min(1, workers / limit));
+      workersEl.child(div().w(40).h(4).rounded(4).bg(t.hover)
+        .overflow_hidden()
+        .child(div().w(Math.round(40 * frac)).h(4).rounded(4)
+          .bg(workers >= limit ? t.waiting : t.accent)));
     }
-    return bar.child(div().flex_1().truncate().child(banner(this.cache)));
+
+    const pendingEl = div().id("status-pending").flex_shrink_0()
+      .px(4).py(2).rounded(4).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .accessibility_label("Pending inbox, open Inbox")
+      .on_click(() => selectView("Inbox"))
+      .child(item(pending === null
+        ? "pending unavailable"
+        : "pending " + pending.length,
+        pending === null ? t.unknown
+          : pending.length > 0 ? t.waiting : t.secondary));
+
+    return h_flex().size_full().items_center().gap(8).px(12)
+      .bg(t.chrome).border_t(1).border_color(t.border).text_size(11)
+      .child(item(this.workspaceName(), t.fg))
+      .child(sep())
+      .child(item(currentView(), t.accentText))
+      .child(sep())
+      .child(workersEl)
+      .child(sep())
+      .child(pendingEl)
+      .child(div().flex_1())
+      .child(item(tokens === null
+        ? "tokens unavailable" : "tokens " + fmtNum(tokens),
+        tokens === null ? t.unknown : t.secondary))
+      .child(sep())
+      .child(item(cost === null ? "cost unavailable" : "cost $" + cost,
+        cost === null ? t.unknown : t.secondary))
+      .child(sep())
+      .child(item(live === null
+        ? "terminals unavailable" : "terminals " + live,
+        live === null ? t.unknown : t.secondary))
+      .child(sep())
+      .child(item(st.text, st.stale ? t.approval : t.done));
   }
 }

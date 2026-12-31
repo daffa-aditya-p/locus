@@ -1,6 +1,1 @@
-{
-  "place": "top",
-  "size": 44,
-  "focusable": false,
-  "title": "LOCUS Top Bar"
-}
+{"focusable":true,"place":"top","size":44,"title":"LOCUS Top Bar"}
