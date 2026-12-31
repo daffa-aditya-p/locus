@@ -30,7 +30,7 @@ error; retrieval namespace filter; no git-push/send path in LOCUS.
 | QA-AG-01/REV-03 | P1 | cap-2 unenforced at launch, status lied; split-brain in_progress vs live launch | FIXED flock slots + unified accounting dedup bound task |
 | QA-AG-09/REL-02/REV-01 | P1 | kill locus → engine orphan (headless + interactive) | FIXED unix PDEATHSIG+watchdog both modes; Windows best-effort; setsid grandchild residual; interactive engine has no controlling tty (/dev/tty fails) |
 | QA-AG-10 | P1 | no depends/start, launch unbound | FIXED --depends persisted, task start, launch --task |
-| QA-AG-11 | P2 | false done summary accepted | OPEN design verifier gate |
+| QA-AG-11 | P2 | false done summary accepted | FIXED `locus verify` evidence gate: claimed files must be git-changed (weak existence check non-git), declared test re-run by verifier (--approve gated, argv/no-shell, minimized env, timeout kill), verdicts in verifications.toml, `task done` refused without latest PASS unless --force-unverified (summary marked UNVERIFIED:); semantic correctness still unverified |
 | QA-AG-02/03 | P2 | extra args/duplicate flags ignored | FIXED exit 2 |
 | QA-AG-04/05/06 | P2 | ghost namespaces, read creates db, --home false success | FIXED |
 | QA-AG-07 | P2 | broken-pipe panic | FIXED SIG_DFL |

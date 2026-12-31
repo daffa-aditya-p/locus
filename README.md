@@ -156,7 +156,10 @@ table intentionally does not invent them.
    locus task add "…" --assignee sweet --priority high
    locus task add "…" --assignee suro --depends t-1
    locus task start t-1       # todo -> in_progress (deps + cap checked)
-   locus task done t-1 --summary "…"   # --summary is required
+   locus verify t-1 --cwd . --claim "…" --files src/a.rs \
+       --test-cmd "cargo test" --approve   # evidence gate: PASS marks done
+   locus task done t-1 --summary "…"   # refused without PASS verdict;
+                                       # --force-unverified marks UNVERIFIED:
    locus memory add --namespace shared --title "…" --body "…"
    locus memory search "…" --agent sweet   # or --all-namespaces
    locus status --oneline     # one line for Herdr TUI tab_bar_right
