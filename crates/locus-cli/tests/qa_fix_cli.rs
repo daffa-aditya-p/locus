@@ -264,3 +264,87 @@ fn launch_policy_deny_blocks_even_with_approve() {
     assert!(combined(&out).contains("denied"), "{}", combined(&out));
     assert!(!record.exists());
 }
+
+/// QA-SEC-08: search without a scope must not read all namespaces;
+/// --agent scopes to that agent (+shared/global), --all-namespaces
+/// is the explicit opt-in.
+#[test]
+fn memory_search_requires_explicit_scope() {
+    let h = TempHome::new("memscope");
+    init(&h.0);
+    ok(&h.0, &["memory", "add", "--namespace", "agent:sweet", "--title", "zebra sweet", "--body", "x"]);
+    ok(&h.0, &["memory", "add", "--namespace", "agent:suro", "--title", "zebra suro", "--body", "x"]);
+    assert_eq!(code(&h.0, &["memory", "search", "zebra"]), 2);
+    assert_eq!(
+        code(&h.0, &["memory", "search", "zebra", "--agent", "sweet", "--all-namespaces"]),
+        2
+    );
+    let scoped = ok(&h.0, &["memory", "search", "zebra", "--agent", "sweet"]);
+    assert!(scoped.contains("zebra sweet"), "{scoped}");
+    assert!(!scoped.contains("zebra suro"), "cross-namespace leak: {scoped}");
+    let all = ok(&h.0, &["memory", "search", "zebra", "--all-namespaces"]);
+    assert!(all.contains("zebra sweet") && all.contains("zebra suro"), "{all}");
+}
+
+/// QA-SEC-08: --pinned needs explicit --yes.
+#[test]
+fn memory_pinned_requires_yes() {
+    let h = TempHome::new("mempin");
+    init(&h.0);
+    for ns in ["agent:suro", "global", "shared"] {
+        let out = run(
+            &h.0,
+            &["memory", "add", "--namespace", ns, "--title", "pinned thing", "--body", "x", "--pinned"],
+        );
+        assert_eq!(out.status.code(), Some(1), "{ns}: {}", combined(&out));
+        assert!(combined(&out).contains("--yes"), "{}", combined(&out));
+    }
+    let search = ok(&h.0, &["memory", "search", "pinned", "--all-namespaces"]);
+    assert!(search.contains("no matches"), "pinned written without --yes: {search}");
+    ok(
+        &h.0,
+        &["memory", "add", "--namespace", "global", "--title", "pinned thing", "--body", "x", "--pinned", "--yes"],
+    );
+    let search = ok(&h.0, &["memory", "search", "pinned", "--all-namespaces"]);
+    assert!(search.contains("pinned thing"), "{search}");
+    // Unpinned add needs no confirmation.
+    ok(&h.0, &["memory", "add", "--namespace", "global", "--title", "plain thing", "--body", "x"]);
+}
+
+/// QA-REL-03: restore needs --yes, shows what it overwrites, and
+/// with --yes first writes a safety backup that still holds the
+/// pre-restore entries.
+#[test]
+fn memory_restore_requires_yes_and_makes_safety_backup() {
+    let h = TempHome::new("memrestore");
+    init(&h.0);
+    ok(&h.0, &["memory", "add", "--namespace", "shared", "--title", "old entry", "--body", "x"]);
+    let backup = h.0.join("backup.db");
+    ok(&h.0, &["memory", "backup", backup.to_str().unwrap()]);
+    ok(&h.0, &["memory", "add", "--namespace", "shared", "--title", "newer entry", "--body", "y"]);
+
+    let out = run(&h.0, &["memory", "restore", backup.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+    assert!(combined(&out).contains("would overwrite"), "{}", combined(&out));
+    assert!(combined(&out).contains("--yes"), "{}", combined(&out));
+    let search = ok(&h.0, &["memory", "search", "newer", "--all-namespaces"]);
+    assert!(search.contains("newer entry"), "restore ran without --yes: {search}");
+
+    let out = ok(&h.0, &["memory", "restore", backup.to_str().unwrap(), "--yes"]);
+    assert!(out.contains("safety backup"), "{out}");
+    let safety: Vec<PathBuf> = std::fs::read_dir(&h.0)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with("memory-pre-restore-"))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(safety.len(), 1, "safety backups: {safety:?}");
+    // The safety backup is itself restorable and holds the newer entry.
+    ok(&h.0, &["memory", "restore", safety[0].to_str().unwrap(), "--yes"]);
+    let search = ok(&h.0, &["memory", "search", "newer", "--all-namespaces"]);
+    assert!(search.contains("newer entry"), "safety backup lost data: {search}");
+}

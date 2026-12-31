@@ -492,7 +492,31 @@ fn check_home_dir(home: &Path) -> CliResult<()> {
 }
 
 fn ensure_home(home: &Path) -> CliResult<()> {
-    std::fs::create_dir_all(home).map_err(|e| io_err(&format!("create {}", home.display()), e))
+    std::fs::create_dir_all(home).map_err(|e| io_err(&format!("create {}", home.display()), e))?;
+    // QA-SEC-11: the home holds config, tasks, and the memory DB;
+    // keep it owner-only on Unix. Best-effort: a pre-existing home
+    // owned by someone else must not make every command fail here.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Best-effort owner-only permissions for a sensitive file
+/// (QA-SEC-11: memory DB, safety backups; atomic_write creates its
+/// files 0600 from the start).
+fn restrict_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 /// (config, source). Missing config => defaults, said out loud;
@@ -1975,13 +1999,13 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
     match sub {
         "" | "--help" | "-h" | "help" => {
-            println!("usage:\n  locus memory add --namespace NS --title T --body B [--pinned]\n  locus memory search <query> [--agent ID] [--limit N]\n  locus memory export-core <agent>\n  locus memory backup <path>\n  locus memory restore <path>\n  locus memory consolidate --namespace NS\n\nNamespaces: shared | global | agent:<id> | workspace:<name>;\na bare name means agent:<name>. CLI entries: source=\"cli\", trust=user.");
+            println!("usage:\n  locus memory add --namespace NS --title T --body B [--pinned --yes]\n  locus memory search <query> (--agent ID | --all-namespaces) [--limit N]\n  locus memory export-core <agent>\n  locus memory backup <path>\n  locus memory restore <path> --yes\n  locus memory consolidate --namespace NS\n\nNamespaces: shared | global | agent:<id> | workspace:<name>;\na bare name means agent:<name>. CLI entries: source=\"cli\", trust=user.\nSearch never reads every namespace implicitly: pass --agent for\none agent (+shared/global) or --all-namespaces explicitly.\n--pinned promotes into core memory and needs --yes. Restore\noverwrites memory.db, needs --yes, and first writes an automatic\nsafety backup (memory-pre-restore-*.db) next to it.");
             Ok(())
         }
         "add" => {
-            let args = parse_args(&rest[1..], &["namespace", "title", "body"], &["pinned"])?;
+            let args = parse_args(&rest[1..], &["namespace", "title", "body"], &["pinned", "yes"])?;
             if args.help() {
-                println!("usage: locus memory add --namespace NS --title T --body B [--pinned]");
+                println!("usage: locus memory add --namespace NS --title T --body B [--pinned --yes]");
                 return Ok(());
             }
             if !args.positionals.is_empty() {
@@ -1994,6 +2018,15 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                 .ok_or_else(|| CliError::usage("memory add requires --title T"))?;
             let body = args.flag("body").ok_or_else(|| CliError::usage("memory add requires --body B"))?;
             let ns = validated_namespace(home, ns_raw)?;
+            // QA-SEC-08: pinning promotes an entry into an agent's
+            // core memory (or global/shared). The CLI has no acting
+            // agent identity of its own, so every pinned write is
+            // "another namespace's core" and needs explicit --yes.
+            if args.has("pinned") && !args.has("yes") {
+                return Err(CliError::runtime(format!(
+                    "memory add --pinned into {ns} promotes the entry to core memory;                      nothing was written. Re-run with --yes to confirm"
+                )));
+            }
             let store = open_memory(home)?;
             let mut entry = NewEntry::new(&ns, title, body, "cli", "locus-cli memory add", Trust::User)
                 .pinned(args.has("pinned"));
@@ -2003,7 +2036,7 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             let outcome = store.add(&entry).map_err(|e| CliError::runtime(format!("memory add: {e}")))?;
             drop(store);
             let (cfg, _) = load_config(home)?;
-            write_state(home, &cfg)?;
+            write_state_best_effort(home, &cfg, None, None);
             println!(
                 "memory #{} {} in {} (pinned={}, flagged_instruction_like={})",
                 outcome.id,
@@ -2015,9 +2048,9 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "search" => {
-            let args = parse_args(&rest[1..], &["agent", "limit"], &[])?;
+            let args = parse_args(&rest[1..], &["agent", "limit"], &["all-namespaces"])?;
             if args.help() {
-                println!("usage: locus memory search <query> [--agent ID] [--limit N]");
+                println!("usage: locus memory search <query> (--agent ID | --all-namespaces) [--limit N]");
                 return Ok(());
             }
             let query = args.positionals.join(" ");
@@ -2035,8 +2068,20 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                 )));
             }
             let (cfg, _) = load_config(home)?;
-            let namespaces: Vec<String> = match args.flag("agent") {
-                Some(agent) => {
+            // QA-SEC-08: no implicit all-namespace read. The caller
+            // must name one agent or explicitly ask for everything.
+            let namespaces: Vec<String> = match (args.flag("agent"), args.has("all-namespaces")) {
+                (Some(_), true) => {
+                    return Err(CliError::usage(
+                        "memory search: --agent and --all-namespaces are mutually exclusive",
+                    ))
+                }
+                (None, false) => {
+                    return Err(CliError::usage(
+                        "memory search requires --agent ID (that agent + shared/global)                          or --all-namespaces (explicitly read every namespace)",
+                    ))
+                }
+                (Some(agent), false) => {
                     if cfg.agent(agent).is_none() {
                         return Err(CliError::runtime(format!("unknown agent {agent:?}")));
                     }
@@ -2046,7 +2091,7 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                         "global".into(),
                     ]
                 }
-                None => {
+                (None, true) => {
                     let mut v = vec!["global".to_string(), "shared".to_string()];
                     v.extend(cfg.agents.iter().map(|a| locus_memory::agent_namespace(&a.id)));
                     v
@@ -2067,12 +2112,12 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                     "#{} [{}] {}{}",
                     hit.entry.id,
                     hit.entry.namespace,
-                    hit.entry.title,
+                    clean(&hit.entry.title),
                     if hit.entry.pinned { " (pinned)" } else { "" }
                 );
                 let snippet = hit.snippet.trim();
                 if !snippet.is_empty() {
-                    println!("    {snippet}");
+                    println!("    {}", clean(snippet));
                 }
             }
             Ok(())
@@ -2121,20 +2166,84 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "restore" => {
-            let args = parse_args(&rest[1..], &[], &[])?;
+            let args = parse_args(&rest[1..], &[], &["yes"])?;
             if args.help() {
-                println!("usage: locus memory restore <path>");
+                println!("usage: locus memory restore <path> --yes\n\nReplace memory.db with the backup at <path>. Without --yes,\nprints what would be overwritten and changes nothing. With\n--yes, an automatic safety backup of the current database is\nwritten first (memory-pre-restore-<unix>-<pid>.db in the LOCUS\nhome); if that backup fails, the restore does not happen.");
                 return Ok(());
             }
             let path = one_positional(&args, "memory restore")?;
+            let db_path = home.join("memory.db");
+            if !args.has("yes") {
+                // QA-REL-03: restore used to silently overwrite newer
+                // entries. Show exactly what would be lost first.
+                let current = if db_path.exists() {
+                    match open_memory_existing(home) {
+                        Ok(Some(store)) => match store.count(None) {
+                            Ok(n) => format!("{} ({n} entries)", db_path.display()),
+                            Err(e) => format!("{} (entry count unavailable: {e})", db_path.display()),
+                        },
+                        Ok(None) => format!("{} (absent)", db_path.display()),
+                        Err(e) => format!("{} (unreadable: {})", db_path.display(), e.message),
+                    }
+                } else {
+                    format!("{} (absent; restore would create it)", db_path.display())
+                };
+                println!("memory restore would overwrite: {current}");
+                println!("restore source: {path}");
+                return Err(CliError::runtime(
+                    "restore not confirmed: nothing was changed. Re-run with --yes;                      a safety backup of the current database is made first",
+                ));
+            }
+            if !Path::new(&path).is_file() {
+                return Err(CliError::runtime(format!(
+                    "memory restore: source {path} does not exist or is not a file"
+                )));
+            }
+            let had_db = db_path.exists();
             let mut store = open_memory(home)?;
+            // Safety backup BEFORE touching the live database; a
+            // failed backup aborts the restore (QA-REL-03).
+            let safety = if had_db {
+                let mut candidate = None;
+                for n in 0..100 {
+                    let name = if n == 0 {
+                        format!("memory-pre-restore-{}-{}.db", now_unix(), std::process::id())
+                    } else {
+                        format!("memory-pre-restore-{}-{}-{n}.db", now_unix(), std::process::id())
+                    };
+                    let cand = home.join(name);
+                    if !cand.exists() {
+                        candidate = Some(cand);
+                        break;
+                    }
+                }
+                let cand = candidate.ok_or_else(|| {
+                    CliError::runtime("memory restore: cannot find a free safety-backup name")
+                })?;
+                store.backup_to(&cand).map_err(|e| {
+                    CliError::runtime(format!(
+                        "memory restore aborted: safety backup to {} failed: {e}",
+                        cand.display()
+                    ))
+                })?;
+                restrict_file_permissions(&cand);
+                Some(cand)
+            } else {
+                None
+            };
             store.restore_from(&path)
                 .map_err(|e| CliError::runtime(format!("memory restore: {e}")))?;
             let count = store.count(None).unwrap_or(0);
             drop(store);
             let (cfg, _) = load_config(home)?;
-            write_state(home, &cfg)?;
-            println!("memory restored from {path} ({count} entries)");
+            write_state_best_effort(home, &cfg, None, None);
+            match &safety {
+                Some(cand) => println!(
+                    "memory restored from {path} ({count} entries); safety backup of previous database: {}",
+                    cand.display()
+                ),
+                None => println!("memory restored from {path} ({count} entries)"),
+            }
             Ok(())
         }
         "consolidate" => {
@@ -2154,7 +2263,7 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                 .map_err(|e| CliError::runtime(format!("memory consolidate: {e}")))?;
             drop(store);
             let (cfg, _) = load_config(home)?;
-            write_state(home, &cfg)?;
+            write_state_best_effort(home, &cfg, None, None);
             println!(
                 "consolidated {ns}: {} duplicate groups merged, {} entries removed, {} remaining",
                 report.duplicate_groups_merged, report.entries_removed, report.entries_remaining
