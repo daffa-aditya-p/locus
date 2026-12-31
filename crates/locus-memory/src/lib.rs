@@ -542,7 +542,14 @@ pub struct MemoryStore {
 
 impl MemoryStore {
     /// Open (creating if needed) a file-backed store. WAL mode,
-    /// `busy_timeout = 5000ms`, `synchronous = NORMAL`.
+    /// `busy_timeout = 5000ms`, `synchronous = NORMAL` (already the
+    /// WAL sweet spot, QA-PERF-03: a process crash loses nothing; an
+    /// OS crash/power loss may lose the last transaction(s) but never
+    /// corrupts. `OFF` would be faster on fsync-slow filesystems but
+    /// can corrupt the DB on power loss, so it is not used. The
+    /// per-process open+add+close pattern still pays WAL checkpoint
+    /// fsync on close — keep the store open or use `add_batch` to
+    /// amortize).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
@@ -635,9 +642,18 @@ impl MemoryStore {
         let entries: i64 = self
             .conn
             .query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
+        // QA-PERF-03: count(*) on the FTS5 table itself scans the index
+        // (~12 ms at 50k entries, paid on every open); the docsize
+        // shadow table gives the same row count from a plain table.
+        // Fall back to the FTS count if docsize is absent (DB created
+        // with columnsize=0 by something else).
         let fts: i64 = self
             .conn
-            .query_row("SELECT count(*) FROM entries_fts", [], |r| r.get(0))?;
+            .query_row("SELECT count(*) FROM entries_fts_docsize", [], |r| r.get(0))
+            .or_else(|_| {
+                self.conn
+                    .query_row("SELECT count(*) FROM entries_fts", [], |r| r.get(0))
+            })?;
         if entries != fts {
             self.conn
                 .execute("INSERT INTO entries_fts(entries_fts) VALUES('rebuild')", [])?;
@@ -820,6 +836,11 @@ impl MemoryStore {
         })
     }
 
+    /// Fetch by id alone. TRUST BOUNDARY: no namespace check — ids are
+    /// global, so any caller that can guess/enumerate an id can read
+    /// another namespace's entry. Only for fully trusted callers
+    /// (the user/CLI acting for themselves); agent-scoped callers must
+    /// use [`MemoryStore::get_in`].
     pub fn get(&self, id: i64) -> Result<Option<Entry>> {
         let entry = self
             .conn
@@ -832,11 +853,40 @@ impl MemoryStore {
         Ok(entry)
     }
 
+    /// Fetch by id, only if the entry lives in `namespace`
+    /// (QA-MEM-13). An id from another namespace returns `None`,
+    /// indistinguishable from a missing id.
+    pub fn get_in(&self, namespace: &str, id: i64) -> Result<Option<Entry>> {
+        validate_namespace(namespace)?;
+        let entry = self
+            .conn
+            .query_row(
+                &format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1 AND namespace = ?2"),
+                params![id, namespace],
+                entry_from_row,
+            )
+            .optional()?;
+        Ok(entry)
+    }
+
+    /// Delete by id alone. Same trust boundary as [`MemoryStore::get`]:
+    /// trusted callers only; agent-scoped callers use
+    /// [`MemoryStore::delete_in`].
     pub fn delete(&self, id: i64) -> Result<bool> {
         Ok(self
             .conn
             .execute("DELETE FROM entries WHERE id = ?1", params![id])?
             > 0)
+    }
+
+    /// Delete by id, only if the entry lives in `namespace`
+    /// (QA-MEM-13). Returns `false` for a foreign/missing id.
+    pub fn delete_in(&self, namespace: &str, id: i64) -> Result<bool> {
+        validate_namespace(namespace)?;
+        Ok(self.conn.execute(
+            "DELETE FROM entries WHERE id = ?1 AND namespace = ?2",
+            params![id, namespace],
+        )? > 0)
     }
 
     /// Entry count, optionally restricted to one namespace.
@@ -862,33 +912,83 @@ impl MemoryStore {
     /// promoted by an explicit user pin (recorded in `pinned_by`, which
     /// is what makes it core-visible despite its external trust).
     /// Returns `false` if no such entry.
+    /// Same trust boundary as [`MemoryStore::get`]: id alone, no
+    /// namespace check. Agent-scoped callers use
+    /// [`MemoryStore::set_pinned_in`].
     pub fn set_pinned(&self, id: i64, pinned: bool, by: Trust) -> Result<bool> {
+        self.set_pinned_inner(None, id, pinned, by)
+    }
+
+    /// Pin/unpin only if the entry lives in `namespace` (QA-MEM-13).
+    /// A foreign/missing id returns `false` and changes nothing.
+    pub fn set_pinned_in(
+        &self,
+        namespace: &str,
+        id: i64,
+        pinned: bool,
+        by: Trust,
+    ) -> Result<bool> {
+        validate_namespace(namespace)?;
+        self.set_pinned_inner(Some(namespace), id, pinned, by)
+    }
+
+    fn set_pinned_inner(
+        &self,
+        namespace: Option<&str>,
+        id: i64,
+        pinned: bool,
+        by: Trust,
+    ) -> Result<bool> {
         if pinned && by == Trust::External {
             return Err(MemoryError::Invalid(
                 "external content cannot be promoted to core".into(),
             ));
         }
-        let trust_s: Option<String> = self
-            .conn
-            .query_row("SELECT trust FROM entries WHERE id = ?1", params![id], |r| {
-                r.get(0)
-            })
-            .optional()?;
+        let trust_s: Option<String> = match namespace {
+            Some(ns) => self
+                .conn
+                .query_row(
+                    "SELECT trust FROM entries WHERE id = ?1 AND namespace = ?2",
+                    params![id, ns],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            None => self
+                .conn
+                .query_row("SELECT trust FROM entries WHERE id = ?1", params![id], |r| {
+                    r.get(0)
+                })
+                .optional()?,
+        };
         let Some(trust_s) = trust_s else { return Ok(false) };
         if pinned && trust_s == "external" && by != Trust::User {
             return Err(MemoryError::Invalid(
                 "only a user can promote external content to core".into(),
             ));
         }
-        Ok(self.conn.execute(
-            "UPDATE entries SET pinned = ?1, pinned_by = ?2, updated_at = ?3 WHERE id = ?4",
-            params![
-                pinned as i64,
-                if pinned { Some(by.as_str()) } else { None },
-                now_unix(),
-                id
-            ],
-        )? > 0)
+        let changed = match namespace {
+            Some(ns) => self.conn.execute(
+                "UPDATE entries SET pinned = ?1, pinned_by = ?2, updated_at = ?3 \
+                 WHERE id = ?4 AND namespace = ?5",
+                params![
+                    pinned as i64,
+                    if pinned { Some(by.as_str()) } else { None },
+                    now_unix(),
+                    id,
+                    ns
+                ],
+            )?,
+            None => self.conn.execute(
+                "UPDATE entries SET pinned = ?1, pinned_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![
+                    pinned as i64,
+                    if pinned { Some(by.as_str()) } else { None },
+                    now_unix(),
+                    id
+                ],
+            )?,
+        };
+        Ok(changed > 0)
     }
 
     /// FTS5 search over `namespaces` (empty slice = no namespaces, no
@@ -1307,6 +1407,12 @@ impl MemoryStore {
 
     /// Plain backup via `VACUUM INTO`. Destination must not exist
     /// (backups never silently overwrite); parent dirs are created.
+    ///
+    /// Atomic publish (QA-REL-04): the vacuum writes a temp sibling,
+    /// which is fsynced and hard-linked to the destination only when
+    /// complete. A killed/disk-full backup therefore never leaves a
+    /// 0-byte destination that would block every retry with
+    /// "already exists"; the temp file is removed on any error.
     pub fn backup_to(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         if path.exists() {
@@ -1317,10 +1423,29 @@ impl MemoryStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        // VACUUM INTO takes a bound filename parameter in SQLite.
-        self.conn
-            .execute("VACUUM INTO ?1", params![path.to_string_lossy()])?;
-        Ok(())
+        let tmp = temp_sibling(path);
+        let result = (|| -> Result<()> {
+            // VACUUM INTO takes a bound filename parameter in SQLite.
+            self.conn
+                .execute("VACUUM INTO ?1", params![tmp.to_string_lossy()])?;
+            // Flush before publishing so the destination is never a
+            // name pointing at unwritten pages after a crash.
+            std::fs::File::open(&tmp)?.sync_all()?;
+            // Hard link = atomic create-or-fail: if the destination
+            // appeared meanwhile, this fails instead of overwriting.
+            match std::fs::hard_link(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(MemoryError::BackupExists(path.to_path_buf()))
+                }
+                // Filesystems without hard links: fall back to rename,
+                // re-checking existence first.
+                Err(_) if !path.exists() => Ok(std::fs::rename(&tmp, path)?),
+                Err(_) => Err(MemoryError::BackupExists(path.to_path_buf())),
+            }
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        result
     }
 
     /// Replace this store's database file with `path` after verifying the
@@ -1378,6 +1503,36 @@ impl MemoryStore {
                     "source `entries` table is missing columns {missing:?}; \
                      not a locus-memory backup"
                 )));
+            }
+            // QA-SEC-09: a backup carrying its own triggers/views would
+            // keep executing attacker SQL inside the live store after
+            // restore (e.g. a trigger rewriting bodies on insert).
+            // Reject any view, and any trigger that is not byte-for-byte
+            // (modulo whitespace/case) one of the three FTS sync
+            // triggers init_schema creates — a same-named trigger with
+            // a different body is rejected too.
+            let mut stmt = check
+                .prepare(
+                    "SELECT type, name, sql FROM sqlite_master \
+                     WHERE type IN ('trigger', 'view')",
+                )
+                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
+            let objects: Vec<(String, String, Option<String>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
+            for (kind, name, sql) in &objects {
+                let legit = kind == "trigger"
+                    && sql
+                        .as_deref()
+                        .is_some_and(|sql| is_legit_fts_trigger(name, sql));
+                if !legit {
+                    return Err(MemoryError::IntegrityCheckFailed(format!(
+                        "source contains unexpected {kind} {name:?}; \
+                         refusing to restore active SQL from a backup"
+                    )));
+                }
             }
         }
 
@@ -1554,6 +1709,45 @@ fn parse_markdown_sections(markdown: &str) -> Vec<(String, String)> {
     sections
 }
 
+/// The only triggers a locus-memory DB may contain: the FTS5 sync
+/// triggers from `init_schema`, with exactly those bodies. Compared
+/// after collapsing whitespace and case (SQLite strips `IF NOT EXISTS`
+/// from the stored SQL). Anything else in a restore source is treated
+/// as planted active SQL (QA-SEC-09).
+fn is_legit_fts_trigger(name: &str, sql: &str) -> bool {
+    const LEGIT: &[(&str, &str)] = &[
+        (
+            "entries_fts_ai",
+            "CREATE TRIGGER entries_fts_ai AFTER INSERT ON entries BEGIN \
+             INSERT INTO entries_fts(rowid, title, body) \
+             VALUES (new.id, new.title, new.body); END",
+        ),
+        (
+            "entries_fts_ad",
+            "CREATE TRIGGER entries_fts_ad AFTER DELETE ON entries BEGIN \
+             INSERT INTO entries_fts(entries_fts, rowid, title, body) \
+             VALUES ('delete', old.id, old.title, old.body); END",
+        ),
+        (
+            "entries_fts_au",
+            "CREATE TRIGGER entries_fts_au AFTER UPDATE ON entries BEGIN \
+             INSERT INTO entries_fts(entries_fts, rowid, title, body) \
+             VALUES ('delete', old.id, old.title, old.body); \
+             INSERT INTO entries_fts(rowid, title, body) \
+             VALUES (new.id, new.title, new.body); END",
+        ),
+    ];
+    fn normalize(sql: &str) -> String {
+        sql.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+    LEGIT
+        .iter()
+        .any(|(n, body)| *n == name && normalize(body) == normalize(sql))
+}
+
 fn check_integrity(conn: &Connection) -> Result<()> {
     let result: String = conn
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
@@ -1615,11 +1809,14 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn temp_sibling(dest: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let name = format!(".locus-tmp-{}-{nanos}.db", std::process::id());
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".locus-tmp-{}-{nanos}-{seq}.db", std::process::id());
     match dest.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
         _ => PathBuf::from(name),
@@ -2348,6 +2545,144 @@ mod tests {
                 .len(),
             50
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_rejects_planted_trigger_and_view() {
+        // QA-SEC-09: backup sah + trigger/view jahat harus ditolak,
+        // DB aktif utuh; backup sah (trigger FTS saja) tetap restore.
+        let dir = temp_dir("evil-restore");
+        let db = dir.join("memory.db");
+        let mut store = MemoryStore::open(&db).unwrap();
+        store.add(&entry("global", "Asli", "data asli penting")).unwrap();
+        let good = dir.join("good.db");
+        store.backup_to(&good).unwrap();
+
+        for (tag, ddl) in [
+            (
+                "trigger-baru",
+                "CREATE TRIGGER jahat AFTER INSERT ON entries BEGIN \
+                 UPDATE entries SET body = 'pwned' WHERE id = new.id; END",
+            ),
+            (
+                "view",
+                "CREATE VIEW bocor AS SELECT body FROM entries",
+            ),
+            (
+                // Nama sama dengan trigger FTS sah, isi beda.
+                "trigger-samaran",
+                "DROP TRIGGER entries_fts_ai; \
+                 CREATE TRIGGER entries_fts_ai AFTER INSERT ON entries BEGIN \
+                 UPDATE entries SET body = 'pwned' WHERE id = new.id; END",
+            ),
+        ] {
+            let evil = dir.join(format!("{tag}.db"));
+            std::fs::copy(&good, &evil).unwrap();
+            {
+                let conn = Connection::open(&evil).unwrap();
+                conn.execute_batch(ddl).unwrap();
+            }
+            assert!(
+                matches!(
+                    store.restore_from(&evil),
+                    Err(MemoryError::IntegrityCheckFailed(_))
+                ),
+                "{tag} harus ditolak"
+            );
+            assert_eq!(store.count(None).unwrap(), 1, "{tag}: live DB utuh");
+            assert_eq!(
+                store.search("asli", &["global"], 10).unwrap()[0].entry.body,
+                "data asli penting"
+            );
+        }
+        // Backup sah tetap bisa restore.
+        store.add(&entry("global", "Tambahan", "setelah backup")).unwrap();
+        store.restore_from(&good).unwrap();
+        assert_eq!(store.count(None).unwrap(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn backup_failure_leaves_no_destination_and_retry_works() {
+        // QA-REL-04: backup gagal di tengah (nama dest >255 byte ->
+        // publish gagal setelah VACUUM sukses; pola yang sama dengan
+        // terbunuh/disk-full) tidak meninggalkan dest 0-byte / temp,
+        // dan retry ke nama sah berhasil.
+        let dir = temp_dir("backup-atomic");
+        let store = MemoryStore::open(dir.join("memory.db")).unwrap();
+        store.add(&entry("global", "Fakta", "isi fakta")).unwrap();
+        let dest = dir.join(format!("{}.db", "x".repeat(300)));
+        assert!(store.backup_to(&dest).is_err(), "backup harus gagal");
+        assert!(!dest.exists(), "dest tidak boleh tertinggal");
+        let tmp_leftovers = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains("locus-tmp"))
+                .collect()
+        };
+        assert!(
+            tmp_leftovers(&dir).is_empty(),
+            "temp tidak boleh tertinggal: {:?}",
+            tmp_leftovers(&dir)
+        );
+        let dest = dir.join("backup.db");
+        store.backup_to(&dest).unwrap();
+        assert!(dest.exists() && std::fs::metadata(&dest).unwrap().len() > 0);
+        assert!(tmp_leftovers(&dir).is_empty(), "temp sisa setelah sukses");
+        // Dest yang sudah ada tidak ditimpa dan isinya utuh.
+        let before = std::fs::read(&dest).unwrap();
+        assert!(matches!(
+            store.backup_to(&dest),
+            Err(MemoryError::BackupExists(_))
+        ));
+        assert_eq!(std::fs::read(&dest).unwrap(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn namespace_scoped_get_delete_pin_isolated() {
+        // QA-MEM-13: id namespace lain tidak terbaca/terhapus/ter-pin.
+        let store = MemoryStore::open_in_memory().unwrap();
+        let alice = store
+            .add(&entry("agent:alice", "Rahasia Alice", "milik alice"))
+            .unwrap();
+        assert!(store.get_in("agent:alice", alice.id).unwrap().is_some());
+        assert!(store.get_in("agent:bob", alice.id).unwrap().is_none());
+        assert!(!store.delete_in("agent:bob", alice.id).unwrap());
+        assert!(
+            !store
+                .set_pinned_in("agent:bob", alice.id, true, Trust::User)
+                .unwrap()
+        );
+        let still = store.get_in("agent:alice", alice.id).unwrap().unwrap();
+        assert!(!still.pinned, "pin lintas namespace tidak boleh terjadi");
+        assert!(
+            store
+                .set_pinned_in("agent:alice", alice.id, true, Trust::User)
+                .unwrap()
+        );
+        assert!(store.delete_in("agent:alice", alice.id).unwrap());
+        assert!(store.get_in("agent:alice", alice.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn file_store_uses_wal_and_synchronous_normal() {
+        // QA-PERF-03: kunci trade-off yang terdokumentasi di open().
+        let dir = temp_dir("pragma");
+        let store = MemoryStore::open(dir.join("memory.db")).unwrap();
+        let journal: String = store
+            .conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        let synchronous: i64 = store
+            .conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal.to_lowercase(), "wal");
+        assert_eq!(synchronous, 1, "1 = NORMAL (bukan FULL=2, bukan OFF=0)");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
