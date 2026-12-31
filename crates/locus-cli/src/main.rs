@@ -1821,17 +1821,6 @@ fn cmd_inbox(home: &Path, rest: &[String]) -> CliResult<()> {
 
 // ---------------------------------------------------------------- commands: memory
 
-/// `shared`/`global`/`agent:<id>`/`workspace:<name>` pass through;
-/// a bare name means that agent's namespace (`agent:<name>`).
-fn normalize_namespace(ns: &str) -> String {
-    let ns = ns.trim();
-    if ns == "shared" || ns == "global" || ns.contains(':') {
-        ns.to_string()
-    } else {
-        locus_memory::agent_namespace(ns)
-    }
-}
-
 fn open_memory(home: &Path) -> CliResult<MemoryStore> {
     ensure_home(home)?;
     MemoryStore::open(home.join("memory.db"))
