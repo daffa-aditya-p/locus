@@ -462,7 +462,11 @@ fn no_memory_flag_excludes_block() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(captured(&capture), "kerja saja");
+    // Identity preamble is always injected; memory block is not.
+    let prompt = captured(&capture);
+    assert!(prompt.contains("LOCUS AGENT IDENTITY") && prompt.contains("You are Sweet"), "{prompt}");
+    assert!(prompt.ends_with("kerja saja"), "{prompt}");
+    assert!(!prompt.contains("CORE-MARKER"), "{prompt}");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(stdout.contains("memory:  none (--no-memory)"), "{stdout}");
 }
@@ -496,7 +500,11 @@ fn missing_db_launch_works_and_creates_no_db() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(captured(&capture), "kerja saja");
+    // Identity preamble is always injected; memory block is not.
+    let prompt = captured(&capture);
+    assert!(prompt.contains("LOCUS AGENT IDENTITY") && prompt.contains("You are Sweet"), "{prompt}");
+    assert!(prompt.ends_with("kerja saja"), "{prompt}");
+    assert!(!prompt.contains("CORE-MARKER"), "{prompt}");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(stdout.contains("memory:  none (no memory.db)"), "{stdout}");
     assert!(!h.0.join("memory.db").exists(), "launch created memory.db");
