@@ -1,0 +1,28 @@
+# doctor (probe engine/Herdr/gh nyata di mesin ini)
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus doctor
+LOCUS doctor — home <sandbox>/home/.locus
+config      ok (5 agents, max 2 workers, memory core 2048 / retrieved 4096 tokens)
+memory.db   ok (integrity ok, 0 entries)
+tasks.toml  ok (0 entries)
+inbox.toml  ok (0 entries)
+engine agy       unavailable (not installed/configured; capabilities unavailable)
+            note: agy not found on PATH
+engine codex     installed, version codex-cli 0.164.0-alpha.9, headless yes, json no, resume yes, mcp yes, sandbox yes
+            note: binary: /opt/hatch-image/bin/codex
+            note: probe ran in a neutral temp cwd with a minimized env allowlist          (no API keys, no project config)
+            note: codex exec defaults to read-only sandbox; exit-code table UNKNOWN per audit
+engine opencode  unavailable (not installed/configured; capabilities unavailable)
+            note: opencode not found on PATH
+engine api       unavailable (not installed/configured; capabilities unavailable)
+            note: api not configured: set LOCUS_EXTERNAL_API_ENDPOINT, LOCUS_EXTERNAL_API_KEY_ENV, LOCUS_EXTERNAL_API_MODEL
+            note: api engine: OpenAI-compatible chat completions over HTTPS via curl; text-only, no tool/file access
+herdr       unavailable (not on PATH)
+herdr-app   unavailable (not on PATH)
+hc          unavailable (not on PATH)
+gh          present (/usr/bin/gh)
+age         unavailable (encrypted memory backup needs the age CLI)
+state.json  fresh (0s old)
+[exit 0]

@@ -1,0 +1,14 @@
+# locus mcp --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus mcp --help
+usage:
+  locus mcp list [--agent ID]
+  locus mcp render --agent ID --engine agy|codex|opencode [--cwd DIR]
+
+Definitions: <home>/mcp-servers.toml ([[servers]] + [allowlists],
+see mcp/servers.example.toml). Only enabled servers in the
+agent's allowlist are injected at `launch --mcp`. Secrets are
+env-var names only.
+[exit 0]

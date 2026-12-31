@@ -1,0 +1,14 @@
+# agents rename lalu roster
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus agents rename sweet 'Sweet (SE)'; locus agents
+sweet: display label is now "Sweet (SE)" (id/role/memory unchanged)
+roster source: <sandbox>/home/.locus/config.toml
+status source: state.json (0s old)
+coordinator    Coordinator                  role=coordinator engine=agy       fallback=claude         status=dormant
+sweet          Sweet (SE)                   role=worker      engine=agy       fallback=claude         status=assigned
+suro           Suro                         role=worker      engine=agy       fallback=claude         status=dormant
+alexandra      Alexandra                    role=worker      engine=agy       fallback=claude         status=dormant
+dipan          Dipan                        role=worker      engine=agy       fallback=claude         status=dormant
+[exit 0]

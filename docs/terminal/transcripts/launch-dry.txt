@@ -1,0 +1,19 @@
+# launch tanpa --approve (dry, tidak spawn apa pun)
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus launch --agent sweet --task t-1
+engine "claude": no LOCUS adapter — skipped (unavailable)
+launch approval summary:
+  agent:   Sweet (SE) (sweet, role=worker)
+  engines: agy
+  cwd:     <sandbox>/proj
+  sandbox: agy --sandbox (terminal sandbox; no read-only/workspace-write level)
+  mode:    interactive
+  memory:  not injected (interactive launch; memory context is headless-only)
+  mcp:     none (pass --mcp to inject allowlisted servers)
+  approval shims: on (push/merge/PR/sudo/rm -r/chmod/upload/ssh/install blocked pending `locus approval grant`)
+  task:    t-1 Perbaiki parser config
+  policy:  privileged_command for sweet = require_approval
+locus: launch not approved: nothing was spawned. Re-run with --approve to approve exactly the agent/engine/cwd/sandbox above
+[exit 1]

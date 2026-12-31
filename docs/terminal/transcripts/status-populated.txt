@@ -1,0 +1,12 @@
+# status terisi
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus status; locus status --oneline
+workers: 1/2 active (live launches: 0; state.json, 0s old)
+tasks: 3 total, 3 open
+inbox: 0 pending
+memory: 0 entries
+tokens: unavailable (no engine reporting yet)
+LOCUS 1/2 workers | 3 open tasks | 0 inbox
+[exit 0]

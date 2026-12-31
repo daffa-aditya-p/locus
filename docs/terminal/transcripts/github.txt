@@ -1,0 +1,16 @@
+# github (gh nyata; hasil apa adanya di mesin ini)
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus github --repo daffa-aditya-p/locus --limit 5
+repo: daffa-aditya-p/locus
+== pull requests ==
+unavailable: gh is not authenticated — run `gh auth login` (locus never handles tokens)
+  gh: To get started with GitHub CLI, please run:  gh auth login
+  gh: Alternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.
+== issues ==
+unavailable: gh is not authenticated — run `gh auth login` (locus never handles tokens)
+  gh: To get started with GitHub CLI, please run:  gh auth login
+  gh: Alternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.
+locus: github query failed (status: unauthenticated; see above)
+[exit 1]

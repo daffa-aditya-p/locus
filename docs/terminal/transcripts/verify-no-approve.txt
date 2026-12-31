@@ -1,0 +1,13 @@
+# verify --test-cmd tanpa --approve (tidak menjalankan apa pun)
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus verify t-1 --claim 'parser selesai' --test-cmd 'true'
+verify t-1: claim "parser selesai"
+  cwd: <sandbox>/proj
+  PASS task t-1 lifecycle: status in_progress, dependencies done, assignee sweet, no --agent given (assignee not enforced)
+  would re-run (NOT executed): argv ["true"]
+  in cwd <sandbox>/proj, timeout 120s, minimized env (PATH/HOME/USERPROFILE/SystemRoot/LANG/LC_ALL/TMPDIR/TEMP/TMP/CARGO_HOME/RUSTUP_HOME), stdin closed
+  expected: exit 0
+locus: refusing to re-run the declared test command without --approve (code execution, same approval model as `launch`): "true" — no verdict recorded, t-1 not done
+[exit 1]

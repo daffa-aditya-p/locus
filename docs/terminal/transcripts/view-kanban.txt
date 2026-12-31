@@ -1,0 +1,11 @@
+# Workspace view Kanban (terisi)
+# label: MOCK STATE
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474
+
+Rekonstruksi layout herdr/app/layouts/locus.json (topbar 44px, agents 240px,
+center stack, inspector 280px, statusbar 28px) dengan label dari
+herdr/app/mods/*/main.js. Data: state.json asli hasil capture ini
+(state setelah task/inbox/memory dibuat via CLI). Ini BUKAN screenshot herdr-app: binary herdr/herdr-app/hc
+tidak ada di mesin capture (lihat herdr-attempt.txt), dan menurut
+herdr/README.md `herdr-app shot` belum terimplementasi di Linux.
+Angka yang tidak dilaporkan engine ditampilkan unavailable.

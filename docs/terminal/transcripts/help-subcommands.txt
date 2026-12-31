@@ -1,0 +1,61 @@
+# Subcommand tanpa argumen / tidak dikenal
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus task; echo ---; locus inbox bogus; echo ---; locus memory bogus; echo ---; locus mcp bogus; echo ---; locus approval bogus; echo ---; locus message bogus; echo ---; locus worktree bogus
+usage:
+  locus task add <title> [--assignee ID] [--priority low|normal|high|critical] [--depends t-1,t-2]
+  locus task list
+  locus task start <id>
+  locus task done <id> --summary S [--force-unverified]
+  locus task cancel <id>
+
+`task done` is gated (QA-AG-11): it refuses unless the latest
+`locus verify` verdict for the task is PASS. --force-unverified
+bypasses the gate and marks the summary UNVERIFIED:.
+--depends persists depends_on in tasks.toml; ids must already
+exist. `task start` moves todo/blocked to in_progress only when
+all dependencies are done and the worker cap has room.
+---
+locus: unknown inbox subcommand "bogus" (list|add|resolve)
+---
+locus: unknown memory subcommand "bogus" (add|search|export-core|backup|restore|delete|consolidate)
+---
+locus: unknown mcp subcommand "bogus" (list|render)
+---
+locus: unknown approval subcommand "bogus" (list|grant|deny)
+---
+locus: unknown message subcommand "bogus" (send|list)
+---
+locus: unknown worktree subcommand "bogus"
+
+usage:
+  locus worktree create --task ID --cwd DIR [--base REF]
+  locus worktree list
+  locus worktree status --task ID
+  locus worktree merge --task ID --approve
+  locus worktree remove --task ID [--force]
+
+Per-task same-repo isolation (CORE-X1): parallel workers never share
+a cwd. Git repo -> `git worktree add` at <home>/worktrees/<task> on
+branch locus/<task> from --base (default HEAD); a dirty source repo
+is refused (commit/stash first — the worktree only holds the base
+commit). Non-git dir -> bounded snapshot copy at
+<home>/snapshots/<task> (excludes .git, target, node_modules at any
+depth; symlinks skipped, never followed; cap 5000 files / 256 MiB,
+refused before copying). Metadata in <home>/worktrees.toml.
+Task ids: [A-Za-z0-9._-], max 64, no ".." (they become paths).
+
+merge requires --approve (without it: plan printed, refused).
+Git: conflicts are detected with `git merge-tree` before merging —
+on conflict both trees stay untouched and conflicting files are
+listed; dirty worktree/source is refused; success is a --no-ff merge
+commit into the source's current branch. Snapshot: changed files
+copy back only where the source is unchanged from the original;
+changed on both sides = conflict, refused before writing.
+remove refuses dirty/unmerged isolation unless --force discards it;
+ignored files (git), excluded-dir contents, new empty dirs and
+mode-only changes (snapshot) also block remove and are counted in
+status (old snapshot manifests cannot detect mode/empty-dir work).
+Do not remove isolation while its worker is still running.
+[exit 2]

@@ -1,0 +1,13 @@
+# locus message --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus message --help
+usage:
+  locus message send --from ID --to ID|shared [--task ID] --body TEXT
+  locus message list --as ID [--task ID] [--limit N]
+
+Append-only log (messages.toml). Coordinator sees every message;
+a worker sees its own sent/received plus shared. Per-task cap
+from config [messaging] max_messages_per_task.
+[exit 0]

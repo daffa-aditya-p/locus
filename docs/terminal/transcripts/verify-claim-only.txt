@@ -1,0 +1,7 @@
+# verify klaim saja (ditolak, QA-AG-11)
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus verify t-1 --claim 'parser selesai'
+locus: verify requires evidence: --files a.rs,b.rs and/or --test-cmd "CMD" (a claim alone is never accepted, QA-AG-11)
+[exit 2]

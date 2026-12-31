@@ -1,0 +1,11 @@
+# locus init --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus init --help
+usage: locus init [--home DIR]
+
+Create LOCUS home (default ~/.locus or $LOCUS_HOME): config.toml
+(default roster; never overwrites an existing config), memory.db,
+tasks.toml, inbox.toml, state.json. Idempotent.
+[exit 0]

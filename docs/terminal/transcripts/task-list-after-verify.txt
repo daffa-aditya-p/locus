@@ -1,0 +1,17 @@
+# task list setelah verify PASS
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus task list; locus board
+t-1    done         high     sweet      Perbaiki parser config
+t-2    todo         normal   suro       Riset embedding lokal
+t-3    todo         normal   -          Review hasil parser (depends: t-1)
+== TODO (2) ==
+  t-2 [normal] Riset embedding lokal
+  t-3 [normal] Review hasil parser
+== IN_PROGRESS (0) ==
+== BLOCKED (0) ==
+== DONE (1) ==
+  t-1 [high] Perbaiki parser config
+== CANCELLED (0) ==
+[exit 0]

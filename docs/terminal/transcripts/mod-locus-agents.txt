@@ -1,0 +1,7 @@
+# Mod locus-agents
+# label: MOCK STATE
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474
+
+Crop panel locus-agents dari rekonstruksi layout (lihat view-terminal.txt).
+Source mod: herdr/app/mods/locus-agents/main.js + mod.json.
+Bukan screenshot herdr-app.

@@ -1,0 +1,53 @@
+# locus launch --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus launch --help
+usage: locus launch [--agent ID] [--approve] [--cwd DIR] [--sandbox read-only|workspace-write] [--task ID] [--isolate] [--headless --prompt P] [--timeout SECS] [--no-memory] [--mcp] [--no-approval-shims]
+
+Launch an agent (default: coordinator) on its engine chain,
+trying fallbacks when a binary is missing. Interactive inherits
+stdio; headless runs via the fallback chain. The whole engine
+chain is probed in parallel first (5s budget per engine); for
+headless, --timeout is the TOTAL budget for probe + run, and
+the probe share is capped at half of it so the run keeps the
+rest. Interactive probing is capped at 5s per engine.
+Dangerously-skip-permissions flags are never added.
+
+Approval (QA-SEC-07): spawning an autonomous agent process is a
+sensitive action, so EVERY launch (worker and coordinator alike;
+ApprovalPolicy has no coordinator exemption, only the worker cap
+does) needs explicit `--approve`. Without it, locus prints the
+exact agent/engine-chain/cwd/sandbox that would run and exits 1
+without spawning anything. With it, a single-use ApprovalGrant
+bound to agent + engine chain + cwd + sandbox is minted via
+ApprovalPolicy and consumed immediately before spawn. A policy or
+per-agent deny of privileged_command blocks launch even with
+--approve (config can add gates, never remove the hard floor).
+
+--cwd defaults to the current directory and must exist.
+--sandbox defaults to workspace-write (codex `-s workspace-write`,
+agy `--sandbox`); opencode has no OS sandbox and says so.
+--task ID binds the launch to an existing task: dependencies must
+be done, assignee (if set) must match the agent, and the task is
+marked in_progress (cap-2 enforced) just before spawn; it stays
+in_progress until `task done`/`task cancel`, even if every engine
+turns out unavailable.
+
+--isolate (requires --task; isolation is per task) runs the engine
+in a per-task git worktree or snapshot of --cwd instead of --cwd
+itself (CORE-X1: parallel workers on one repo never share a cwd);
+see `locus worktree --help`. The approval summary shows the
+isolated path; it is created only after approval passes, and
+reused on later launches of the same task.
+
+Memory (headless only): a delimited reference-data block (pinned
+core agent:+global, retrieved agent:+global+shared; never another
+agent's namespace) is prepended to --prompt, sized by the [memory]
+core_tokens/retrieved_tokens budgets and secret-redacted. The
+retrieval query is the --task title when bound, else the prompt.
+The approval summary shows memory counts only, never content.
+--no-memory opts out. Interactive launches inject nothing (no
+uniform prompt to prepend to) and the summary says so. A missing
+memory.db launches with memory: none and creates nothing.
+[exit 0]

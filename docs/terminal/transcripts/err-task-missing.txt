@@ -1,0 +1,7 @@
+# task start id tidak ada
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus task start t-999
+locus: no such task: t-999
+[exit 1]

@@ -1,0 +1,31 @@
+# perintah tidak dikenal
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus bogus
+locus: unknown command "bogus"
+
+locus — LOCUS personal AI agent harness
+
+usage: locus [--home DIR] <command> [args]
+       (home also from $LOCUS_HOME, default ~/.locus)
+
+commands:
+  init [--home DIR]     create home, config, memory.db, state.json
+  doctor                probe config/memory/engines/Herdr/age/gh
+  agents [rename ID [NAME...]]  roster; rename sets/clears display name only
+  status [--oneline]    worker/task/inbox status
+  task add|list|start|done|cancel
+  verify <task-id> --claim S [--files a,b] [--test-cmd CMD --approve]
+  inbox list|add|resolve
+  memory add|search|export-core|backup|restore|delete|consolidate
+  board | kanban        task views grouped by state
+  summary               real counts; tokens unavailable
+  github [--repo o/n] [--limit N]  open PRs/issues via gh (refreshes cache)
+  launch [--agent ID] --approve [--cwd DIR] [--sandbox S] [--task ID] [--isolate] [--headless --prompt P] [--no-memory]
+  worktree create|list|status|merge|remove  per-task same-repo isolation
+  state                 rewrite state.json snapshot
+  version
+
+`locus <command> --help` for details. Exit codes: 0 ok, 1 failure, 2 usage.
+[exit 2]

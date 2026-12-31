@@ -1,0 +1,80 @@
+# locus verify --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus verify --help
+usage: locus verify <task-id> --claim S [--cwd DIR] [--agent ID]
+              [--files a.rs,b.rs] [--test-cmd "CMD" [--approve]
+              [--expect-exit N] [--expect-output SUBSTR]
+              [--timeout SECS]]
+
+Verify a worker's completion claim against evidence collected here,
+not worker-reported output (QA-AG-11). At least one evidence source
+is required: a claim alone is rejected.
+
+  --claim S          what the worker claims was done (becomes the
+                     task summary on PASS)
+  --cwd DIR          workspace the claim is about (default: current
+                     directory; must exist)
+  --agent ID         worker the claim is attributed to; if the task
+                     has an assignee it must match. Without --agent
+                     the assignee is recorded in the verdict but not
+                     enforced (the coordinator may verify on behalf
+                     of a worker).
+  --files a,b        files the claim says changed, strictly relative
+                     to --cwd (no repo-root fallback: --cwd repo/sub
+                     --files a.txt means sub/a.txt). In a git work
+                     tree each must be a content-bearing change vs
+                     HEAD/index or untracked (clean tree = FAIL):
+                     mode-only changes, symlinks, and submodule /
+                     nested-repo directories are rejected; a deleted
+                     file counts only as an explicitly DELETED
+                     verdict line. Outside git each must merely exist
+                     as a regular file — weaker, labelled WEAK. If a
+                     .git exists at or above --cwd, git failure is a
+                     FAIL, never a silent WEAK downgrade.
+  --test-cmd "CMD"   test command to RE-RUN here; worker-reported
+                     test output is never trusted. Argv-split, no
+                     shell: metacharacters (; & | < > ` $) outside
+                     quotes are rejected. Declare e.g. sh -c '...'
+                     explicitly if a shell is really needed.
+  --approve          required to actually re-run --test-cmd (code
+                     execution, same approval model as `launch`).
+                     Without it, verify prints what would run and
+                     refuses without spawning anything.
+  --expect-exit N    expected exit code of --test-cmd (default 0)
+  --expect-output X  substring that must appear in the re-run's real
+                     stdout+stderr (catches fabricated test reports)
+  --timeout SECS     kill the re-run after SECS (default 120,
+                     max 3600; whole process group on Unix)
+
+The re-run gets cwd as working directory, closed stdin, and a
+minimized environment (PATH/HOME/LANG/TMPDIR/CARGO_HOME/... only —
+no API keys or tokens). This is not an OS sandbox: an approved
+command runs with your user's privileges, so approve only commands
+you would run yourself.
+
+Lifecycle: verify refuses a blocked task and a task whose
+--depends dependencies are not all done (todo with dependencies
+done, or in_progress, may verify). File evidence is rechecked
+after the test re-run, so a test command that checks out, commits,
+or deletes the claimed files destroys its own evidence and FAILs.
+
+Verdict lines are printed per check. PASS records the verdict in
+<home>/verifications.toml and marks the task done with the claim as
+summary. FAIL records the verdict, leaves the task open, exits 1.
+`locus task done` refuses without a latest PASS verdict here, and
+its --summary must equal the verified claim, unless
+--force-unverified (summary is then prefixed UNVERIFIED:). A PASS
+has no expiry.
+
+Ordering with isolation: if --cwd is under <home>/worktrees or
+<home>/snapshots, PASS marks the task done before that isolation
+is merged — run `locus worktree merge` after PASS
+(verify -> merge), or merge first and verify in the main tree.
+
+Limit: this proves evidence consistency (files changed, declared
+test really passes), not that the change is correct. There is no
+baseline: a stale/unrelated dirty file plus a trivial test still
+PASSes.
+[exit 0]

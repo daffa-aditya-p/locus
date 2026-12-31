@@ -1,0 +1,10 @@
+# task done tanpa verdict PASS (ditolak)
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus task done t-1 --summary 'parser selesai'
+locus: refusing to mark t-1 done: it has no verification verdict (QA-AG-11). Verify the claim against evidence first:
+  locus verify t-1 --cwd DIR --claim "parser selesai" --files a.rs,b.rs
+  locus verify t-1 --cwd DIR --claim "parser selesai" --test-cmd "CMD" --approve
+or, if you accept the claim on trust, re-run with --force-unverified (the summary will be marked UNVERIFIED:)
+[exit 1]

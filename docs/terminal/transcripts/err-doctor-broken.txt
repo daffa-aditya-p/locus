@@ -1,0 +1,29 @@
+# doctor dengan tasks/inbox korup
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ LOCUS_HOME="$HOME/../home-broken/.locus" locus doctor
+LOCUS doctor — home <sandbox>/home/../home-broken/.locus
+config      ok (5 agents, max 2 workers, memory core 2048 / retrieved 4096 tokens)
+memory.db   ok (integrity ok, 1 entries)
+tasks.toml  BROKEN: <sandbox>/home/../home-broken/.locus/tasks.toml: corrupt: "tasks" must be an array of tables ([[tasks]]), got string — file left untouched; fix or move it aside
+inbox.toml  BROKEN: <sandbox>/home/../home-broken/.locus/inbox.toml: corrupt: "inbox" must be an array of tables ([[inbox]]), got integer — file left untouched; fix or move it aside
+engine agy       unavailable (not installed/configured; capabilities unavailable)
+            note: agy not found on PATH
+engine codex     installed, version codex-cli 0.164.0-alpha.9, headless yes, json no, resume yes, mcp yes, sandbox yes
+            note: binary: /opt/hatch-image/bin/codex
+            note: probe ran in a neutral temp cwd with a minimized env allowlist          (no API keys, no project config)
+            note: codex exec defaults to read-only sandbox; exit-code table UNKNOWN per audit
+engine opencode  unavailable (not installed/configured; capabilities unavailable)
+            note: opencode not found on PATH
+engine api       unavailable (not installed/configured; capabilities unavailable)
+            note: api not configured: set LOCUS_EXTERNAL_API_ENDPOINT, LOCUS_EXTERNAL_API_KEY_ENV, LOCUS_EXTERNAL_API_MODEL
+            note: api engine: OpenAI-compatible chat completions over HTTPS via curl; text-only, no tool/file access
+herdr       unavailable (not on PATH)
+herdr-app   unavailable (not on PATH)
+hc          unavailable (not on PATH)
+gh          present (/usr/bin/gh)
+age         unavailable (encrypted memory backup needs the age CLI)
+state.json  unavailable (run `locus init` or `locus state`)
+locus: doctor found broken config/tasks/inbox/memory (see above)
+[exit 1]

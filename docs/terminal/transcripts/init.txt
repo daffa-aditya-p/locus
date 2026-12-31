@@ -1,0 +1,14 @@
+# init di HOME segar
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus init
+LOCUS home: <sandbox>/home/.locus
+config.toml: written (default roster: Coordinator + 4 workers; set a display name with `locus agents rename coordinator <name>`)
+memory.db: created (0 entries, integrity ok)
+tasks.toml: created (empty)
+inbox.toml: created (empty)
+state.json: snapshot written (schema_version 1)
+profiles: agent personalities/skills are defined in profiles/*.md in the repo; config.toml holds the roster.
+next: locus doctor && locus agents
+[exit 0]

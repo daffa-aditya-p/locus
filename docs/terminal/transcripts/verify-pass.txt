@@ -1,0 +1,15 @@
+# verify PASS (bukti file + test-cmd dijalankan ulang)
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus verify t-1 --claim 'parser selesai' --files parser.txt --test-cmd 'grep -q v2 parser.txt' --approve
+verify t-1: claim "parser selesai"
+  cwd: <sandbox>/proj
+  PASS task t-1 lifecycle: status in_progress, dependencies done, assignee sweet, no --agent given (assignee not enforced)
+  PASS file parser.txt changed in git (status " M")
+  evidence: 1 changed file(s) in git: parser.txt
+  re-running declared test command: argv ["grep", "-q", "v2", "parser.txt"]
+  PASS test exit code 0 == expected 0 (re-run here, not worker-reported)
+  PASS after test re-run: file parser.txt changed in git (status " M")
+verdict: PASS (recorded in <sandbox>/home/.locus/verifications.toml); t-1 done
+[exit 0]

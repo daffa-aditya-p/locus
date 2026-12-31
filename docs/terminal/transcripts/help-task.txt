@@ -1,0 +1,19 @@
+# locus task --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus task --help
+usage:
+  locus task add <title> [--assignee ID] [--priority low|normal|high|critical] [--depends t-1,t-2]
+  locus task list
+  locus task start <id>
+  locus task done <id> --summary S [--force-unverified]
+  locus task cancel <id>
+
+`task done` is gated (QA-AG-11): it refuses unless the latest
+`locus verify` verdict for the task is PASS. --force-unverified
+bypasses the gate and marks the summary UNVERIFIED:.
+--depends persists depends_on in tasks.toml; ids must already
+exist. `task start` moves todo/blocked to in_progress only when
+all dependencies are done and the worker cap has room.
+[exit 0]

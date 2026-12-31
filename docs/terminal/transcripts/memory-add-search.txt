@@ -1,0 +1,9 @@
+# memory add + search
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus memory add --namespace agent:sweet --title 'Konvensi parser' --body 'Parser config menolak key tak dikenal.'; locus memory search parser --agent sweet
+memory #1 created in agent:sweet (trust=agent, pinned=false, flagged_instruction_like=false)
+#1 [agent:sweet] Konvensi parser
+    [Parser] config menolak key tak dikenal.
+[exit 0]

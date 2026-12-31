@@ -1,0 +1,26 @@
+# locus memory --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus memory --help
+usage:
+  locus memory add --namespace NS --title T --body B [--trust agent|external|user] [--pinned --yes]
+  locus memory search <query> (--agent ID | --all-namespaces) [--limit N]
+  locus memory export-core <agent>
+  locus memory backup <path> [--recipient age1...]
+  locus memory restore <path> --yes [--identity AGE-KEY-FILE]
+  locus memory delete <id> --yes
+  locus memory consolidate --namespace NS
+
+Namespaces: shared | global | agent:<id> | workspace:<name>;
+a bare name means agent:<name>. CLI entries default trust=agent
+(the CLI cannot prove a human typed it; a worker shelling out to
+`memory add` must not mint user-trust core memory). --trust user
+requires --yes and is recorded as self-asserted in provenance;
+--trust external for imported/untrusted content.
+Search never reads every namespace implicitly: pass --agent for
+one agent (+shared/global) or --all-namespaces explicitly.
+--pinned promotes into core memory and needs --yes. Restore
+overwrites memory.db, needs --yes, and first writes an automatic
+safety backup (memory-pre-restore-*.db) next to it.
+[exit 0]

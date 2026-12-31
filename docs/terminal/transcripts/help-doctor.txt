@@ -1,0 +1,13 @@
+# locus doctor --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus doctor --help
+usage: locus doctor
+
+Probe config, tasks/inbox, memory DB, engine CLIs (agy/codex/
+opencode/api, probed in parallel with a 5s total budget each),
+Herdr stack (herdr/herdr-app/hc), age, and gh.
+Missing = unavailable, never assumed. Exit 1 if config, tasks,
+inbox, or memory DB is broken (BROKEN lines).
+[exit 0]

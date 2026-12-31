@@ -1,0 +1,7 @@
+# Mod locus-inspector
+# label: MOCK STATE
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474
+
+Crop panel locus-inspector dari rekonstruksi layout (lihat view-terminal.txt).
+Source mod: herdr/app/mods/locus-inspector/main.js + mod.json.
+Bukan screenshot herdr-app.

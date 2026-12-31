@@ -1,0 +1,23 @@
+# launch --approve headless (engine chain apa adanya)
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus launch --agent sweet --headless --prompt 'halo' --approve --timeout 20
+engine "claude": no LOCUS adapter — skipped (unavailable)
+launch approval summary:
+  agent:   Sweet (SE) (sweet, role=worker)
+  engines: agy
+  cwd:     <sandbox>/proj
+  sandbox: agy --sandbox (terminal sandbox; no read-only/workspace-write level)
+  mode:    headless
+  memory:  none (no matching entries)
+  mcp:     none (pass --mcp to inject allowlisted servers)
+  approval shims: on (push/merge/PR/sudo/rm -r/chmod/upload/ssh/install blocked pending `locus approval grant`)
+  timeout: 20s total (parallel probe + run; probe capped at half)
+  policy:  privileged_command for sweet = require_approval (approved via --approve)
+launching Sweet (SE) (sweet) via chain: agy (cwd <sandbox>/proj, sandbox workspace-write)
+probing 1 engine(s) in parallel (5000ms budget each, counts toward --timeout)
+checkpoint: locus-launch-sweet-1798706208 (pre-launch checkpoint marker (no snapshot taken by CLI))
+  agy: agy not installed
+locus: all engines unavailable before side effects (1 attempts, checkpoint locus-launch-sweet-1798706208)
+[exit 1]

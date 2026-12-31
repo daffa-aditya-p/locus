@@ -1,0 +1,13 @@
+# agents sebelum init
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus agents
+roster source: built-in defaults (no config.toml — run `locus init`)
+status source: no live daemon/state — all dormant
+coordinator    Coordinator                  role=coordinator engine=agy       fallback=claude         status=dormant
+sweet          Sweet                        role=worker      engine=agy       fallback=claude         status=dormant
+suro           Suro                         role=worker      engine=agy       fallback=claude         status=dormant
+alexandra      Alexandra                    role=worker      engine=agy       fallback=claude         status=dormant
+dipan          Dipan                        role=worker      engine=agy       fallback=claude         status=dormant
+[exit 0]

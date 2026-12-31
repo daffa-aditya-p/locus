@@ -1,0 +1,11 @@
+# locus state --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus state --help
+usage: locus state
+
+Rewrite state.json from config + tasks + inbox + memory counts
++ cached github snapshot (github.json). Never touches the network;
+run `locus github` to refresh GitHub data.
+[exit 0]

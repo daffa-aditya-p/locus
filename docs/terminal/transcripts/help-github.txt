@@ -1,0 +1,13 @@
+# locus github --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus github --help
+usage: locus github [--repo owner/name] [--limit N]
+
+List open PRs and issues via the `gh` CLI JSON output (15s timeout
+per list, fetched in parallel, default limit 20, max 100) and cache the snapshot in
+github.json for state.json/mods. No token handling: gh uses its
+own auth (`gh auth login`). Exit 1 when gh is missing,
+unauthenticated, has no repo context, or the query fails.
+[exit 0]

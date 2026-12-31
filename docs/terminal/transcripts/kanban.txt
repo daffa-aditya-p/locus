@@ -1,0 +1,14 @@
+# kanban terisi
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus kanban
+== TODO (2) ==
+  t-2 [normal] @suro Riset embedding lokal
+  t-3 [normal] @- Review hasil parser
+== IN_PROGRESS (1) ==
+  t-1 [high] @sweet Perbaiki parser config
+== BLOCKED (0) ==
+== DONE (0) ==
+== CANCELLED (0) ==
+[exit 0]

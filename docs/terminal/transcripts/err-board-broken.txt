@@ -1,0 +1,7 @@
+# board dengan tasks korup
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ LOCUS_HOME="$HOME/../home-broken/.locus" locus board
+locus: <sandbox>/home/../home-broken/.locus/tasks.toml: corrupt: "tasks" must be an array of tables ([[tasks]]), got string — file left untouched; fix or move it aside
+[exit 1]

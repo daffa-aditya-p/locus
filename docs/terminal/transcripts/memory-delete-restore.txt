@@ -1,0 +1,11 @@
+# memory delete lalu restore dari backup
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus memory delete 1 --yes; locus memory search parser --agent sweet; locus memory restore "$HOME/memory-backup.db" --yes; locus memory search parser --agent sweet
+memory entry #1 deleted: true
+no matches
+memory restored from <sandbox>/home/memory-backup.db (1 entries); safety backup of previous database: <sandbox>/home/.locus/memory-pre-restore-1798706208-170337.db
+#1 [agent:sweet] Konvensi parser
+    [Parser] config menolak key tak dikenal.
+[exit 0]

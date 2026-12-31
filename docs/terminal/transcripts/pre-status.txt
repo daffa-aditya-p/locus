@@ -1,0 +1,11 @@
+# status sebelum init
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus status
+workers: 0/2 active (live launches: 0; no fresh state — no state.json)
+tasks: 0 total, 0 open
+inbox: 0 pending
+memory: unavailable (no memory.db — run `locus init`)
+tokens: unavailable (no engine reporting yet)
+[exit 0]

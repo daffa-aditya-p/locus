@@ -1,0 +1,9 @@
+# task add x3 (assignee, priority, depends)
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus task add 'Perbaiki parser config' --assignee sweet --priority high; locus task add 'Riset embedding lokal' --assignee suro; locus task add 'Review hasil parser' --depends t-1
+t-1  todo  Perbaiki parser config
+t-2  todo  Riset embedding lokal
+t-3  todo  Review hasil parser (depends: t-1)
+[exit 0]

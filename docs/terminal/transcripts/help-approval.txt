@@ -1,0 +1,15 @@
+# locus approval --help
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus approval --help
+usage:
+  locus approval list
+  locus approval grant <req-id> --yes
+  locus approval deny <req-id>
+
+In-run sensitive commands (push/merge/PR/sudo/rm -r/chmod/
+upload/ssh/install...) are blocked by PATH shims during launch
+and written as requests. Grant is one-time, bound to the exact
+command+cwd; the agent retries the same command to consume it.
+[exit 0]

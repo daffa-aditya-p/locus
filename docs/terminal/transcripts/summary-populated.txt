@@ -1,0 +1,17 @@
+# summary terisi
+# label: REAL
+# dicapture: 2026-12-31 15:36 WIB dari locus @ 5074474, HOME sandbox segar
+
+$ locus summary
+workspace: locus (config: <sandbox>/home/.locus/config.toml)
+workers: 1/2 active (live launches: 0; persisted active tasks: 1)
+tasks todo: 2
+tasks in_progress: 1
+tasks blocked: 0
+tasks done: 0
+tasks cancelled: 0
+inbox: 2 pending, 0 resolved
+memory entries: 1
+token usage: unavailable (no engine reporting yet)
+cost: unavailable
+[exit 0]
