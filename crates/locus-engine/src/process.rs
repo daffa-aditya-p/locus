@@ -75,6 +75,22 @@ impl Default for RunOptions {
 /// interactive sessions. On unix the child calls `setsid`, becoming a
 /// session/group leader so the whole tree can be killed by group.
 pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
+    // Config-supplied env must not silently become a malformed
+    // environment ("BAD=KEY=v") or fail deep inside spawn.
+    for (key, value) in &spec.env {
+        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid env entry for key {key:?}"),
+            ));
+        }
+    }
+    if spec.program.is_empty() || spec.program.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty or NUL-containing program",
+        ));
+    }
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .envs(spec.env.iter().cloned())
@@ -101,23 +117,41 @@ pub fn spawn_command_spec(spec: &CommandSpec) -> io::Result<Child> {
     cmd.spawn()
 }
 
-/// Kill the child's whole process group (unix: negative pid). Falls back
-/// to killing just the child elsewhere / if the group is already gone.
-pub fn kill_process_group(child: &mut Child, hard: bool) {
+/// Signal the process group led by `pid` (unix). Returns true if the
+/// group existed. The leader may already be reaped; leftover members
+/// keep the group alive under the same id.
+fn signal_group(pid: u32, hard: bool) -> bool {
     #[cfg(unix)]
     {
         let sig = if hard { sys::SIGKILL } else { sys::SIGTERM };
-        let pid = child.id() as i32;
         // SAFETY: plain libc call; negative pid targets the group whose
-        // leader is the setsid'd child.
-        let rc = unsafe { sys::kill(-pid, sig) };
-        if rc != 0 {
-            let _ = child.kill();
-        }
+        // leader is/was the setsid'd child.
+        unsafe { sys::kill(-(pid as i32), sig) == 0 }
     }
     #[cfg(not(unix))]
     {
-        let _ = hard;
+        let _ = (pid, hard);
+        false
+    }
+}
+
+fn group_exists(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 performs existence/permission check only.
+        unsafe { sys::kill(-(pid as i32), 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Kill the child's whole process group (unix: negative pid). Falls back
+/// to killing just the child elsewhere / if the group is already gone.
+pub fn kill_process_group(child: &mut Child, hard: bool) {
+    if !signal_group(child.id(), hard) {
         let _ = child.kill();
     }
 }
@@ -222,38 +256,73 @@ pub fn run_command_spec(spec: &CommandSpec, opts: &RunOptions) -> io::Result<Pro
     // is a no-op then) — explicit for the zero-dormant guarantee.
     let _ = child.wait();
 
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let mut stdout_truncated = false;
-    let mut stderr_truncated = false;
-    let mut received = 0usize;
-    // Pipes EOF once the group is dead; bound the wait in case a detached
-    // grandchild holds a pipe open.
-    while received < readers {
-        match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok((true, data, trunc)) => {
-                stdout = data;
-                stdout_truncated = trunc;
-                received += 1;
+    if timed_out {
+        // The leader may have died on SIGTERM during the grace period
+        // while a grandchild ignored it; SIGKILL the leftover group
+        // unconditionally so a timeout never leaves orphans.
+        signal_group(pid, true);
+    }
+
+    #[derive(Default)]
+    struct Collected {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        stdout_truncated: bool,
+        stderr_truncated: bool,
+        received: usize,
+    }
+    fn collect(
+        rx: &mpsc::Receiver<(bool, Vec<u8>, bool)>,
+        readers: usize,
+        wait: Duration,
+        into: &mut Collected,
+    ) {
+        let deadline = Instant::now() + wait;
+        while into.received < readers {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
             }
-            Ok((false, data, trunc)) => {
-                stderr = data;
-                stderr_truncated = trunc;
-                received += 1;
+            match rx.recv_timeout(left) {
+                Ok((true, data, trunc)) => {
+                    into.stdout = data;
+                    into.stdout_truncated = trunc;
+                    into.received += 1;
+                }
+                Ok((false, data, trunc)) => {
+                    into.stderr = data;
+                    into.stderr_truncated = trunc;
+                    into.received += 1;
+                }
+                Err(_) => break,
             }
-            Err(_) => break,
+        }
+    }
+
+    let mut got = Collected::default();
+    collect(&rx, readers, Duration::from_millis(500), &mut got);
+    // Zero dormant processes also after a NORMAL exit: a grandchild
+    // left in the group (holding a pipe open, or with output detached)
+    // is terminated, then killed if it ignores SIGTERM. A grandchild
+    // that called setsid itself has left the group and is out of reach.
+    if got.received < readers || group_exists(pid) {
+        signal_group(pid, false);
+        collect(&rx, readers, Duration::from_millis(300), &mut got);
+        if got.received < readers || group_exists(pid) {
+            signal_group(pid, true);
+            collect(&rx, readers, Duration::from_millis(300), &mut got);
         }
     }
 
     Ok(ProcessOutput {
         pid,
         status_code: status.code(),
-        stdout,
-        stderr,
-        stdout_truncated,
-        stderr_truncated,
+        stdout: got.stdout,
+        stderr: got.stderr,
+        stdout_truncated: got.stdout_truncated,
+        stderr_truncated: got.stderr_truncated,
         timed_out,
-        output_incomplete: received < readers,
+        output_incomplete: got.received < readers,
     })
 }
 

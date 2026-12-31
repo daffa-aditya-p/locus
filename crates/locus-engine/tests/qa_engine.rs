@@ -1,0 +1,173 @@
+//! Regresi QA ENGINE (2026-12-31). Mock binary = fault injection saja,
+//! bukan bukti integrasi engine nyata. Authenticated run = BLOCKED
+//! (codex unauthenticated, agy/opencode absen di environment QA).
+
+#[cfg(unix)]
+mod unix_process {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use locus_engine::process::{process_exists, run_command_spec, RunOptions};
+    use locus_engine::CommandSpec;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn script(tag: &str, body: &str) -> (PathBuf, PathBuf) {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "locus-qa-engine-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mock");
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, path)
+    }
+
+    fn spec(prog: &PathBuf, args: Vec<String>) -> CommandSpec {
+        CommandSpec {
+            program: prog.to_string_lossy().into_owned(),
+            args,
+            env: vec![],
+            cwd: None,
+            notes: vec![],
+        }
+    }
+
+    fn wait_gone(pid: u32) -> bool {
+        for _ in 0..50 {
+            if !process_exists(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// QA-ENG-01: timeout, leader mati kena SIGTERM, grandchild
+    /// mengabaikan SIGTERM -> dulu orphan hidup; sekarang SIGKILL grup.
+    #[test]
+    fn timeout_kills_term_ignoring_grandchild() {
+        let (dir, bin) = script(
+            "orphan-term",
+            "#!/bin/sh\nsh -c 'trap \"\" TERM; echo $$ > \"$1\"; sleep 20' _ \"$1\" &\nwait\n",
+        );
+        let pidfile = dir.join("gpid");
+        let out = run_command_spec(
+            &spec(&bin, vec![pidfile.to_string_lossy().into_owned()]),
+            &RunOptions {
+                timeout: Duration::from_millis(600),
+                max_output_bytes: 4096,
+            },
+        )
+        .unwrap();
+        assert!(out.timed_out);
+        let gpid: u32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        assert!(wait_gone(gpid), "grandchild {gpid} orphan setelah timeout");
+    }
+
+    /// QA-ENG-02: exit normal tapi grandchild tertinggal di grup
+    /// (memegang pipe) -> dulu orphan + output_incomplete; sekarang
+    /// grup sisa diterminasi dan output lengkap.
+    #[test]
+    fn normal_exit_leaves_no_grandchild() {
+        let (dir, bin) = script(
+            "orphan-normal",
+            "#!/bin/sh\nsleep 20 &\necho $! > \"$1\"\necho done\n",
+        );
+        let pidfile = dir.join("gpid");
+        let out = run_command_spec(
+            &spec(&bin, vec![pidfile.to_string_lossy().into_owned()]),
+            &RunOptions {
+                timeout: Duration::from_secs(10),
+                max_output_bytes: 4096,
+            },
+        )
+        .unwrap();
+        assert!(out.success());
+        assert!(!out.output_incomplete);
+        assert!(out.stdout_lossy().contains("done"));
+        let gpid: u32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        assert!(wait_gone(gpid), "grandchild {gpid} orphan setelah exit normal");
+    }
+
+    /// QA-ENG-02b: grandchild output-nya detached tapi masih di grup.
+    #[test]
+    fn normal_exit_kills_detached_output_grandchild() {
+        let (dir, bin) = script(
+            "orphan-detached",
+            "#!/bin/sh\nsleep 20 >/dev/null 2>&1 &\necho $! > \"$1\"\necho done\n",
+        );
+        let pidfile = dir.join("gpid");
+        let out = run_command_spec(
+            &spec(&bin, vec![pidfile.to_string_lossy().into_owned()]),
+            &RunOptions {
+                timeout: Duration::from_secs(10),
+                max_output_bytes: 4096,
+            },
+        )
+        .unwrap();
+        assert!(out.success());
+        let gpid: u32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        assert!(wait_gone(gpid), "grandchild detached {gpid} orphan");
+    }
+
+    /// Flood stdout+stderr bersamaan tidak deadlock, cap + trunc flag.
+    #[test]
+    fn stdout_and_stderr_flood_no_deadlock() {
+        let (_dir, bin) = script(
+            "flood",
+            "#!/bin/sh\nyes stdoutline | head -c 5000000 &\nyes stderrline | head -c 5000000 >&2 &\nwait\nexit 0\n",
+        );
+        let out = run_command_spec(
+            &spec(&bin, vec![]),
+            &RunOptions {
+                timeout: Duration::from_secs(15),
+                max_output_bytes: 65536,
+            },
+        )
+        .unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout.len(), 65536);
+        assert_eq!(out.stderr.len(), 65536);
+        assert!(out.stdout_truncated && out.stderr_truncated);
+    }
+
+    /// Signal death + stdin tertutup (EOF langsung).
+    #[test]
+    fn signal_death_and_closed_stdin() {
+        let (_d, bin) = script("sig", "#!/bin/sh\nkill -SEGV $$\n");
+        let out = run_command_spec(&spec(&bin, vec![]), &RunOptions::default()).unwrap();
+        assert_eq!(out.status_code, None);
+        assert!(!out.success() && !out.timed_out);
+
+        let (_d, bin) = script("catstdin", "#!/bin/sh\ncat; echo stdin-eof\n");
+        let out = run_command_spec(
+            &spec(&bin, vec![]),
+            &RunOptions {
+                timeout: Duration::from_secs(5),
+                max_output_bytes: 1024,
+            },
+        )
+        .unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout_lossy(), "stdin-eof\n");
+    }
+
+    /// Env key invalid dari config ditolak eksplisit, bukan diam-diam
+    /// jadi environment rusak.
+    #[test]
+    fn invalid_env_key_rejected_before_spawn() {
+        let (_d, bin) = script("trueish", "#!/bin/sh\nexit 0\n");
+        for key in ["BAD=KEY", "", "A\0B"] {
+            let mut s = spec(&bin, vec![]);
+            s.env = vec![(key.to_string(), "v".into())];
+            let err = run_command_spec(&s, &RunOptions::default()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "key {key:?}");
+        }
+    }
+}
