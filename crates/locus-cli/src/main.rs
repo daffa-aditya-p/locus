@@ -34,6 +34,7 @@ use locus_engine::{
 use locus_memory::{MemoryStore, NewEntry, Trust};
 
 mod verify;
+mod worktree;
 
 // ---------------------------------------------------------------- errors
 
@@ -3882,11 +3883,16 @@ impl CliSandbox {
 
 fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
     if args.help() {
-        println!("usage: locus launch [--agent ID] [--approve] [--cwd DIR] [--sandbox read-only|workspace-write] [--task ID] [--headless --prompt P] [--timeout SECS]\n\nLaunch an agent (default: coordinator) on its engine chain,\ntrying fallbacks when a binary is missing. Interactive inherits\nstdio; headless runs via the fallback chain. The whole engine\nchain is probed in parallel first (5s budget per engine); for\nheadless, --timeout is the TOTAL budget for probe + run, and\nthe probe share is capped at half of it so the run keeps the\nrest. Interactive probing is capped at 5s per engine.\nDangerously-skip-permissions flags are never added.\n\nApproval (QA-SEC-07): spawning an autonomous agent process is a\nsensitive action, so EVERY launch (worker and coordinator alike;\nApprovalPolicy has no coordinator exemption, only the worker cap\ndoes) needs explicit `--approve`. Without it, locus prints the\nexact agent/engine-chain/cwd/sandbox that would run and exits 1\nwithout spawning anything. With it, a single-use ApprovalGrant\nbound to agent + engine chain + cwd + sandbox is minted via\nApprovalPolicy and consumed immediately before spawn. A policy or\nper-agent deny of privileged_command blocks launch even with\n--approve (config can add gates, never remove the hard floor).\n\n--cwd defaults to the current directory and must exist.\n--sandbox defaults to workspace-write (codex `-s workspace-write`,\nagy `--sandbox`); opencode has no OS sandbox and says so.\n--task ID binds the launch to an existing task: dependencies must\nbe done, assignee (if set) must match the agent, and the task is\nmarked in_progress (cap-2 enforced) just before spawn; it stays\nin_progress until `task done`/`task cancel`, even if every engine\nturns out unavailable.");
+        println!("usage: locus launch [--agent ID] [--approve] [--cwd DIR] [--sandbox read-only|workspace-write] [--task ID] [--isolate] [--headless --prompt P] [--timeout SECS]\n\nLaunch an agent (default: coordinator) on its engine chain,\ntrying fallbacks when a binary is missing. Interactive inherits\nstdio; headless runs via the fallback chain. The whole engine\nchain is probed in parallel first (5s budget per engine); for\nheadless, --timeout is the TOTAL budget for probe + run, and\nthe probe share is capped at half of it so the run keeps the\nrest. Interactive probing is capped at 5s per engine.\nDangerously-skip-permissions flags are never added.\n\nApproval (QA-SEC-07): spawning an autonomous agent process is a\nsensitive action, so EVERY launch (worker and coordinator alike;\nApprovalPolicy has no coordinator exemption, only the worker cap\ndoes) needs explicit `--approve`. Without it, locus prints the\nexact agent/engine-chain/cwd/sandbox that would run and exits 1\nwithout spawning anything. With it, a single-use ApprovalGrant\nbound to agent + engine chain + cwd + sandbox is minted via\nApprovalPolicy and consumed immediately before spawn. A policy or\nper-agent deny of privileged_command blocks launch even with\n--approve (config can add gates, never remove the hard floor).\n\n--cwd defaults to the current directory and must exist.\n--sandbox defaults to workspace-write (codex `-s workspace-write`,\nagy `--sandbox`); opencode has no OS sandbox and says so.\n--task ID binds the launch to an existing task: dependencies must\nbe done, assignee (if set) must match the agent, and the task is\nmarked in_progress (cap-2 enforced) just before spawn; it stays\nin_progress until `task done`/`task cancel`, even if every engine\nturns out unavailable.\n\n--isolate (requires --task; isolation is per task) runs the engine\nin a per-task git worktree or snapshot of --cwd instead of --cwd\nitself (CORE-X1: parallel workers on one repo never share a cwd);\nsee `locus worktree --help`. The approval summary shows the\nisolated path; it is created only after approval passes, and\nreused on later launches of the same task.");
         return Ok(());
     }
     if !args.positionals.is_empty() {
         return Err(CliError::usage("launch takes no positional arguments"));
+    }
+    if args.has("isolate") && args.flag("task").is_none() {
+        return Err(CliError::usage(
+            "launch --isolate requires --task ID (isolation is per task)",
+        ));
     }
     let headless = args.has("headless");
     let prompt = args.flag("prompt").map(|s| s.to_string());
@@ -3928,9 +3934,10 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             cwd_raw.display()
         )));
     }
-    let cwd = cwd_raw
+    let mut cwd = cwd_raw
         .canonicalize()
         .map_err(|e| io_err(&format!("resolve --cwd {}", cwd_raw.display()), e))?;
+    let source_cwd = cwd.clone();
     let (cfg, _) = load_config(home)?;
     let agent = match args.flag("agent") {
         Some(id) => cfg.agent(id).ok_or_else(|| {
@@ -3976,6 +3983,16 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         }
         None => None,
     };
+    // CORE-X1: --isolate swaps cwd for the task's worktree/snapshot.
+    // Plan first (no side effects) so the approval summary shows the
+    // exact isolated path; creation happens after approval below.
+    let isolation = if args.has("isolate") {
+        let plan = worktree::plan_isolation(home, task_id.as_deref().unwrap(), &source_cwd)?;
+        cwd = plan.effective_cwd.clone();
+        Some(plan)
+    } else {
+        None
+    };
     // Approval gate (QA-SEC-07): launch gated as PrivilegedCommand.
     // ApprovalPolicy::decide has no coordinator exemption (only the
     // worker cap does), so the coordinator needs --approve too;
@@ -3994,6 +4011,9 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         println!("  agent:   {} ({}, role={})", clean(&agent.name), agent.id, agent.role.as_str());
         println!("  engines: {chain_label}");
         println!("  cwd:     {}", cwd.display());
+        if let Some(plan) = &isolation {
+            println!("  isolation: {}", plan.label);
+        }
         println!("  sandbox: {sandbox_label}");
         println!("  mode:    {}", if headless { "headless" } else { "interactive" });
         if headless {
@@ -4027,6 +4047,20 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         Decision::Allow => "allow",
         Decision::Deny => "deny",
     });
+    if isolation.is_some() {
+        let actual =
+            worktree::ensure_isolation(home, task_id.as_deref().unwrap(), &source_cwd)?;
+        let same = actual.canonicalize().ok() == cwd.canonicalize().ok()
+            && actual.canonicalize().is_ok();
+        if !same {
+            return Err(CliError::runtime(format!(
+                "isolation path {} does not match approved summary path {}; not spawning",
+                actual.display(),
+                cwd.display()
+            )));
+        }
+        cwd = actual;
+    }
     let grant_target = format!(
         "launch:{}:{}:{}:{}",
         agent.id,
@@ -4334,7 +4368,8 @@ commands:
   board | kanban        task views grouped by state
   summary               real counts; tokens unavailable
   github [--repo o/n] [--limit N]  open PRs/issues via gh (refreshes cache)
-  launch [--agent ID] --approve [--cwd DIR] [--sandbox S] [--task ID] [--headless --prompt P]
+  launch [--agent ID] --approve [--cwd DIR] [--sandbox S] [--task ID] [--isolate] [--headless --prompt P]
+  worktree create|list|status|merge|remove  per-task same-repo isolation
   state                 rewrite state.json snapshot
   version
 
@@ -4441,9 +4476,10 @@ fn run(argv: &[String]) -> CliResult<()> {
         "github" => cmd_github(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &["repo", "limit"], &[])?),
         "launch" => cmd_launch(
             &resolve_home(explicit_home.as_deref())?,
-            &parse_args(&tail, &["agent", "prompt", "timeout", "cwd", "sandbox", "task"], &["headless", "approve"])?,
+            &parse_args(&tail, &["agent", "prompt", "timeout", "cwd", "sandbox", "task"], &["headless", "approve", "isolate"])?,
         ),
         "state" => cmd_state(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &[], &[])?),
+        "worktree" => worktree::cmd_worktree(&resolve_home(explicit_home.as_deref())?, &tail),
         other => Err(CliError::usage(format!(
             "unknown command {other:?}\n\n{TOP_HELP}"
         ))),

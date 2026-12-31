@@ -1,0 +1,1541 @@
+//! Isolasi same-repo per task (CORE-X1): dua worker paralel pada repo
+//! yang sama tidak boleh berbagi cwd.
+//!
+//! - Repo git: `git worktree add` di `<home>/worktrees/<task-id>` pada
+//!   branch `locus/<task-id>`, dari base ref (default HEAD). Source
+//!   yang dirty DITOLAK saat create: worktree hanya berisi commit base,
+//!   perubahan belum-commit di source tidak akan terlihat worker dan
+//!   merge-back jadi rawan — commit/stash dulu. Ini keputusan sadar,
+//!   bukan keterbatasan git.
+//! - Direktori non-git: snapshot copy terbatas ke
+//!   `<home>/snapshots/<task-id>`. Dikecualikan di semua kedalaman:
+//!   `.git`, `target`, `node_modules`. Symlink tidak diikuti dan tidak
+//!   disalin (dihitung, dilaporkan). Cap: 5000 file / 256 MiB total;
+//!   di atas cap create ditolak sebelum menyalin apa pun. Manifest
+//!   hash SHA-256 file asli disimpan di
+//!   `<home>/snapshots/<task-id>.orig.toml` untuk deteksi konflik
+//!   merge-back.
+//! - Metadata semua isolasi di `<home>/worktrees.toml` (atomic write,
+//!   pola sama seperti tasks.toml; file korup = error, tidak ditimpa).
+//! - Merge-back git: wajib `--approve`; tanpa itu hanya mencetak plan
+//!   lalu menolak. Konflik dideteksi SEBELUM merge dengan
+//!   `git merge-tree --write-tree` (menulis tree object ke object DB,
+//!   tapi tidak menyentuh working tree/ref mana pun); konflik = tolak,
+//!   kedua tree utuh, file konflik dicetak. Sukses = merge commit
+//!   `--no-ff` ke HEAD source saat ini (tanpa force/rebase). Worktree
+//!   atau source dirty = tolak (commit dulu), supaya tidak ada
+//!   perubahan yang tertinggal senyap.
+//! - Merge-back snapshot: file yang berubah di snapshot disalin balik
+//!   hanya bila source tidak berubah dari aslinya; berubah di kedua
+//!   sisi (atau symlink menghalangi) = konflik, tolak sebelum menulis
+//!   apa pun. Penghapusan di snapshot diteruskan bila source utuh.
+//!   Direktori terkecuali tidak pernah disentuh merge.
+//! - Semua panggilan git argv-spawn, tanpa shell.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use crate::{
+    acquire_home_lock, atomic_write, clean, ensure_home, io_err, iso8601_utc, now_unix, parse_args,
+    root_tables, table_str, toml_quote, Args, CliError, CliResult,
+};
+
+const SNAPSHOT_MAX_FILES: usize = 5_000;
+const SNAPSHOT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Cap jalan-jalan direktori saat status/merge snapshot (worker bisa
+/// menambah file; jauh di atas cap create tapi tetap terbatas).
+const SNAPSHOT_WALK_MAX_FILES: usize = 50_000;
+const SNAPSHOT_EXCLUDED: [&str; 3] = [".git", "target", "node_modules"];
+
+#[derive(Debug, Clone, PartialEq)]
+struct Record {
+    task: String,
+    source: PathBuf,
+    path: PathBuf,
+    branch: String,
+    kind: String,   // "git" | "snapshot"
+    base: String,   // commit sha (git) / "" (snapshot)
+    subdir: String, // rel path cwd di dalam repo (git), "" bila root
+    created_at: String,
+}
+
+// ------------------------------------------------------------ task id
+
+/// Task id jadi nama direktori + suffix branch, jadi charset-nya
+/// ketat: tolak, jangan petakan diam-diam (pemetaan `a/b`->`a_b`
+/// bisa tabrakan dengan task `a_b` beneran). Ini sekaligus menutup
+/// path traversal (`../evil`, `/abs`, `a/b`).
+fn validate_task_id(id: &str) -> CliResult<String> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !id.contains("..")
+        && !id.ends_with('.')
+        && !id.ends_with(".lock");
+    if ok {
+        Ok(id.to_string())
+    } else {
+        Err(CliError::usage(format!(
+            "invalid --task {id:?}: use 1-64 chars [A-Za-z0-9._-], starting alphanumeric, no \"..\""
+        )))
+    }
+}
+
+// ------------------------------------------------------------ git spawn
+
+fn git(dir: &Path, args: &[&str]) -> CliResult<Output> {
+    Command::new("git")
+        .args(["-c", "core.quotepath=false", "-C"])
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_MERGE_AUTOEDIT", "no")
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| io_err("spawn git", e))
+}
+
+fn git_ok(dir: &Path, args: &[&str], ctx: &str) -> CliResult<String> {
+    let out = git(dir, args)?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(CliError::runtime(format!(
+            "{ctx}: git {} failed: {}",
+            args.join(" "),
+            clean(String::from_utf8_lossy(&out.stderr).trim())
+        )))
+    }
+}
+
+/// (repo root, subdir relatif) bila `cwd` di dalam work tree git.
+/// `Ok(None)` = bukan repo (atau git tidak ada dan tidak ada `.git`);
+/// `.git` ada tapi git gagal spawn = error jujur, bukan snapshot yang
+/// diam-diam membuang history.
+fn git_repo_of(cwd: &Path) -> CliResult<Option<(PathBuf, String)>> {
+    let out = match git(cwd, &["rev-parse", "--show-toplevel"]) {
+        Ok(o) => o,
+        Err(e) => {
+            if cwd.join(".git").exists() {
+                return Err(e);
+            }
+            return Ok(None);
+        }
+    };
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let root_raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let root = PathBuf::from(&root_raw)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(root_raw));
+    let subdir = cwd
+        .strip_prefix(&root)
+        .map(|rel| {
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_default();
+    Ok(Some((root, subdir)))
+}
+
+fn git_dirty_files(dir: &Path) -> CliResult<Vec<String>> {
+    let out = git_ok(dir, &["status", "--porcelain"], "git status")?;
+    Ok(out.lines().map(|l| l.to_string()).collect())
+}
+
+fn git_ahead(dir: &Path, base: &str) -> Option<usize> {
+    if base.is_empty() {
+        return None;
+    }
+    git_ok(
+        dir,
+        &["rev-list", "--count", &format!("{base}..HEAD")],
+        "git rev-list",
+    )
+    .ok()
+    .and_then(|s| s.parse().ok())
+}
+
+// ------------------------------------------------------------ metadata
+
+fn metadata_path(home: &Path) -> PathBuf {
+    home.join("worktrees.toml")
+}
+
+fn load_records(home: &Path) -> CliResult<Vec<Record>> {
+    let path = metadata_path(home);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| io_err(&format!("read {}", path.display()), e))?;
+    let root = crate::parse_toml(&text)
+        .map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))?;
+    let mut records = Vec::new();
+    if let Some(tables) = root_tables(&root, "worktrees", &path)? {
+        for t in tables {
+            let field = |key: &str| -> CliResult<String> {
+                table_str(t, key, &path, "worktree")?.ok_or_else(|| {
+                    CliError::runtime(format!(
+                        "{}: corrupt: worktree record missing {key:?} — file left untouched",
+                        path.display()
+                    ))
+                })
+            };
+            let kind = field("kind")?;
+            if kind != "git" && kind != "snapshot" {
+                return Err(CliError::runtime(format!(
+                    "{}: corrupt: worktree kind {kind:?} (git|snapshot) — file left untouched",
+                    path.display()
+                )));
+            }
+            let task = validate_task_id(&field("task")?).map_err(|_| {
+                CliError::runtime(format!(
+                    "{}: corrupt: invalid task id in worktree record — file left untouched",
+                    path.display()
+                ))
+            })?;
+            if records.iter().any(|r: &Record| r.task == task) {
+                return Err(CliError::runtime(format!(
+                    "{}: corrupt: duplicate worktree record for task {task} — file left untouched",
+                    path.display()
+                )));
+            }
+            records.push(Record {
+                task,
+                source: PathBuf::from(field("source")?),
+                path: PathBuf::from(field("path")?),
+                branch: field("branch")?,
+                kind,
+                base: field("base")?,
+                subdir: field("subdir")?,
+                created_at: field("created_at")?,
+            });
+        }
+    }
+    Ok(records)
+}
+
+fn save_records(home: &Path, records: &[Record]) -> CliResult<()> {
+    let mut out = String::from("# LOCUS worktree/snapshot isolation metadata (CORE-X1)\n");
+    for r in records {
+        out.push_str("\n[[worktrees]]\n");
+        for (key, value) in [
+            ("task", r.task.as_str()),
+            ("source", &r.source.to_string_lossy()),
+            ("path", &r.path.to_string_lossy()),
+            ("branch", r.branch.as_str()),
+            ("kind", r.kind.as_str()),
+            ("base", r.base.as_str()),
+            ("subdir", r.subdir.as_str()),
+            ("created_at", r.created_at.as_str()),
+        ] {
+            out.push_str(&format!("{key} = {}\n", toml_quote(value)));
+        }
+    }
+    atomic_write(&metadata_path(home), &out)
+}
+
+fn find_record<'a>(records: &'a [Record], task: &str) -> CliResult<&'a Record> {
+    records.iter().find(|r| r.task == task).ok_or_else(|| {
+        CliError::runtime(format!(
+            "no isolation for task {task} (see `locus worktree list`; create with `locus worktree create --task {task} --cwd DIR`)"
+        ))
+    })
+}
+
+// ------------------------------------------------------------ snapshot
+
+/// SHA-256 kecil mandiri (zero dependency) untuk manifest snapshot.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(v);
+        }
+    }
+    h.iter().map(|v| format!("{v:08x}")).collect()
+}
+
+fn hash_file(path: &Path) -> CliResult<String> {
+    // Snapshot ter-cap 256 MiB total saat create; file hasil kerja
+    // worker bisa lebih besar tapi tetap dibaca utuh untuk hash —
+    // batas praktis didokumentasikan di LIMITATIONS.
+    let data = std::fs::read(path).map_err(|e| io_err(&format!("read {}", path.display()), e))?;
+    Ok(sha256_hex(&data))
+}
+
+struct Walk {
+    /// (rel path dengan '/', ukuran) file reguler, terurut.
+    files: Vec<(String, u64)>,
+    dirs: Vec<String>,
+    skipped_symlinks: usize,
+    skipped_other: usize,
+}
+
+fn walk_snapshot(root: &Path, max_files: usize) -> CliResult<Walk> {
+    let mut walk = Walk {
+        files: Vec::new(),
+        dirs: Vec::new(),
+        skipped_symlinks: 0,
+        skipped_other: 0,
+    };
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|e| io_err(&format!("read dir {}", dir.display()), e))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| io_err(&format!("read dir {}", dir.display()), e))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_name().to_str().is_none() {
+                return Err(CliError::runtime(format!(
+                    "snapshot: non-UTF8 filename under {} — refusing (rename it first)",
+                    dir.display()
+                )));
+            }
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let ft = entry
+                .file_type()
+                .map_err(|e| io_err(&format!("stat {}", entry.path().display()), e))?;
+            if ft.is_symlink() {
+                walk.skipped_symlinks += 1;
+            } else if ft.is_dir() {
+                if SNAPSHOT_EXCLUDED.contains(&name.as_str()) {
+                    continue;
+                }
+                walk.dirs.push(child_rel.clone());
+                stack.push((entry.path(), child_rel));
+            } else if ft.is_file() {
+                let size = entry
+                    .metadata()
+                    .map_err(|e| io_err(&format!("stat {}", entry.path().display()), e))?
+                    .len();
+                walk.files.push((child_rel, size));
+                if walk.files.len() > max_files {
+                    return Err(CliError::runtime(format!(
+                        "snapshot: more than {max_files} files under {} (excluding {}) — refusing",
+                        root.display(),
+                        SNAPSHOT_EXCLUDED.join(", ")
+                    )));
+                }
+            } else {
+                walk.skipped_other += 1;
+            }
+        }
+    }
+    walk.files.sort();
+    walk.dirs.sort();
+    Ok(walk)
+}
+
+fn manifest_path(home: &Path, task: &str) -> PathBuf {
+    home.join("snapshots").join(format!("{task}.orig.toml"))
+}
+
+fn save_manifest(home: &Path, task: &str, files: &[(String, String, u64)]) -> CliResult<()> {
+    let mut out = String::from("# LOCUS snapshot originals (path + sha256 + size)\n");
+    for (rel, hash, size) in files {
+        out.push_str("\n[[files]]\n");
+        out.push_str(&format!("path = {}\n", toml_quote(rel)));
+        out.push_str(&format!("sha256 = {}\n", toml_quote(hash)));
+        out.push_str(&format!("size = {size}\n"));
+    }
+    atomic_write(&manifest_path(home, task), &out)
+}
+
+fn load_manifest(home: &Path, task: &str) -> CliResult<BTreeMap<String, String>> {
+    let path = manifest_path(home, task);
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        io_err(
+            &format!(
+                "read snapshot manifest {} (snapshot merge/status needs it)",
+                path.display()
+            ),
+            e,
+        )
+    })?;
+    let root = crate::parse_toml(&text)
+        .map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))?;
+    let mut map = BTreeMap::new();
+    if let Some(tables) = root_tables(&root, "files", &path)? {
+        for t in tables {
+            let rel = table_str(t, "path", &path, "file")?.ok_or_else(|| {
+                CliError::runtime(format!(
+                    "{}: corrupt: file entry missing path",
+                    path.display()
+                ))
+            })?;
+            let hash = table_str(t, "sha256", &path, "file")?.ok_or_else(|| {
+                CliError::runtime(format!(
+                    "{}: corrupt: file entry missing sha256",
+                    path.display()
+                ))
+            })?;
+            // Manifest adalah data: path traversal di dalamnya tidak
+            // boleh mengarahkan merge keluar source/snapshot.
+            if rel.starts_with('/')
+                || rel.split('/').any(|c| c == ".." || c.is_empty())
+                || rel.contains('\\')
+            {
+                return Err(CliError::runtime(format!(
+                    "{}: corrupt: unsafe path {rel:?} in manifest — refusing",
+                    path.display()
+                )));
+            }
+            map.insert(rel, hash);
+        }
+    }
+    Ok(map)
+}
+
+/// Hash file snapshot saat ini: rel -> sha256.
+fn snapshot_hashes(root: &Path) -> CliResult<BTreeMap<String, String>> {
+    let walk = walk_snapshot(root, SNAPSHOT_WALK_MAX_FILES)?;
+    let mut map = BTreeMap::new();
+    for (rel, _) in &walk.files {
+        map.insert(rel.clone(), hash_file(&root.join(rel))?);
+    }
+    Ok(map)
+}
+
+/// rel yang berubah vs manifest: diubah, baru, atau dihapus.
+fn snapshot_changed(
+    orig: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut changed: Vec<String> = Vec::new();
+    for (rel, hash) in current {
+        if orig.get(rel) != Some(hash) {
+            changed.push(rel.clone());
+        }
+    }
+    for rel in orig.keys() {
+        if !current.contains_key(rel) {
+            changed.push(rel.clone());
+        }
+    }
+    changed.sort();
+    changed
+}
+
+// ------------------------------------------------------------ create
+
+fn home_canonical(home: &Path) -> CliResult<PathBuf> {
+    ensure_home(home)?;
+    home.canonicalize()
+        .map_err(|e| io_err(&format!("resolve home {}", home.display()), e))
+}
+
+fn refuse_nested(source: &Path, dest: &Path) -> CliResult<()> {
+    if dest.starts_with(source) || source.starts_with(dest) {
+        return Err(CliError::runtime(format!(
+            "isolation path {} is inside source {} (or vice versa); set LOCUS_HOME outside the repo so the worktree does not dirty the source",
+            dest.display(),
+            source.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Buat isolasi baru. Pemanggil memegang home lock dan sudah memastikan
+/// belum ada record untuk task ini.
+fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> CliResult<Record> {
+    if !cwd.is_dir() {
+        return Err(CliError::runtime(format!(
+            "--cwd {} does not exist or is not a directory",
+            cwd.display()
+        )));
+    }
+    let cwd = cwd
+        .canonicalize()
+        .map_err(|e| io_err(&format!("resolve --cwd {}", cwd.display()), e))?;
+    let home_canon = home_canonical(home)?;
+    let created_at = iso8601_utc(now_unix());
+    match git_repo_of(&cwd)? {
+        Some((root, subdir)) => {
+            let dest = home_canon.join("worktrees").join(task);
+            refuse_nested(&root, &dest)?;
+            if dest.exists() {
+                return Err(CliError::runtime(format!(
+                    "{} already exists but has no metadata record; refusing to adopt it (move it aside or `git worktree remove` it)",
+                    dest.display()
+                )));
+            }
+            let branch = format!("locus/{task}");
+            let branch_exists = git(
+                &root,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )?
+            .status
+            .success();
+            if branch_exists {
+                return Err(CliError::runtime(format!(
+                    "branch {branch} already exists in {}; refusing to reuse it (delete it or pick another task id)",
+                    root.display()
+                )));
+            }
+            let dirty = git_dirty_files(&root)?;
+            if !dirty.is_empty() {
+                return Err(CliError::runtime(format!(
+                    "source repo {} is dirty ({} file(s), first: {}); a worktree only contains the base commit, so uncommitted work would be invisible to the worker — commit or stash first",
+                    root.display(),
+                    dirty.len(),
+                    clean(dirty[0].trim())
+                )));
+            }
+            let base = match base_ref {
+                Some(r) => {
+                    if r.is_empty()
+                        || r.starts_with('-')
+                        || !r.chars().all(|c| {
+                            c.is_ascii_alphanumeric()
+                                || matches!(c, '.' | '_' | '/' | '-' | '~' | '^')
+                        })
+                    {
+                        return Err(CliError::usage(format!("invalid --base {r:?}")));
+                    }
+                    r.to_string()
+                }
+                None => "HEAD".to_string(),
+            };
+            let base_commit = git_ok(
+                &root,
+                &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+                "resolve --base (repo with no commits yet? commit first)",
+            )?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| io_err(&format!("create {}", parent.display()), e))?;
+            }
+            let dest_s = dest.to_string_lossy().into_owned();
+            let out = git(
+                &root,
+                &["worktree", "add", "-b", &branch, &dest_s, &base_commit],
+            )?;
+            if !out.status.success() {
+                return Err(CliError::runtime(format!(
+                    "git worktree add failed: {}",
+                    clean(String::from_utf8_lossy(&out.stderr).trim())
+                )));
+            }
+            let record = Record {
+                task: task.to_string(),
+                source: root,
+                path: dest,
+                branch,
+                kind: "git".to_string(),
+                base: base_commit,
+                subdir,
+                created_at,
+            };
+            let mut records = load_records(home)?;
+            records.push(record.clone());
+            if let Err(e) = save_records(home, &records) {
+                // Rollback: jangan tinggalkan worktree tanpa metadata.
+                let _ = git(
+                    &record.source,
+                    &[
+                        "worktree",
+                        "remove",
+                        "--force",
+                        &record.path.to_string_lossy(),
+                    ],
+                );
+                let _ = git(&record.source, &["branch", "-D", &record.branch]);
+                return Err(e);
+            }
+            println!(
+                "worktree created: task={} kind=git path={} branch={} base={} source={}",
+                record.task,
+                record.path.display(),
+                record.branch,
+                &record.base[..record.base.len().min(12)],
+                record.source.display()
+            );
+            Ok(record)
+        }
+        None => {
+            if base_ref.is_some() {
+                return Err(CliError::runtime(
+                    "--base only applies to a git repo; this --cwd is not one (snapshot has no base commit)",
+                ));
+            }
+            let dest = home_canon.join("snapshots").join(task);
+            refuse_nested(&cwd, &dest)?;
+            if dest.exists() {
+                return Err(CliError::runtime(format!(
+                    "{} already exists but has no metadata record; refusing to adopt it (move it aside first)",
+                    dest.display()
+                )));
+            }
+            let walk = walk_snapshot(&cwd, SNAPSHOT_MAX_FILES)?;
+            let total: u64 = walk.files.iter().map(|(_, s)| *s).sum();
+            if total > SNAPSHOT_MAX_BYTES {
+                return Err(CliError::runtime(format!(
+                    "snapshot: {} bytes in {} file(s) exceeds cap {} bytes (excluding {}); refusing before copying anything",
+                    total,
+                    walk.files.len(),
+                    SNAPSHOT_MAX_BYTES,
+                    SNAPSHOT_EXCLUDED.join(", ")
+                )));
+            }
+            let copy = (|| -> CliResult<Vec<(String, String, u64)>> {
+                std::fs::create_dir_all(&dest)
+                    .map_err(|e| io_err(&format!("create {}", dest.display()), e))?;
+                for dir in &walk.dirs {
+                    std::fs::create_dir_all(dest.join(dir))
+                        .map_err(|e| io_err(&format!("create {}", dest.join(dir).display()), e))?;
+                }
+                let mut manifest = Vec::new();
+                for (rel, size) in &walk.files {
+                    let from = cwd.join(rel);
+                    let to = dest.join(rel);
+                    std::fs::copy(&from, &to).map_err(|e| {
+                        io_err(&format!("copy {} -> {}", from.display(), to.display()), e)
+                    })?;
+                    manifest.push((rel.clone(), hash_file(&to)?, *size));
+                }
+                Ok(manifest)
+            })();
+            let manifest = match copy {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&dest);
+                    return Err(e);
+                }
+            };
+            let record = Record {
+                task: task.to_string(),
+                source: cwd,
+                path: dest,
+                branch: String::new(),
+                kind: "snapshot".to_string(),
+                base: String::new(),
+                subdir: String::new(),
+                created_at,
+            };
+            let persist = (|| -> CliResult<()> {
+                save_manifest(home, task, &manifest)?;
+                let mut records = load_records(home)?;
+                records.push(record.clone());
+                save_records(home, &records)
+            })();
+            if let Err(e) = persist {
+                let _ = std::fs::remove_dir_all(&record.path);
+                let _ = std::fs::remove_file(manifest_path(home, task));
+                return Err(e);
+            }
+            println!(
+                "snapshot created: task={} kind=snapshot path={} source={} files={} bytes={} skipped_symlinks={} skipped_other={} excluded={}",
+                record.task,
+                record.path.display(),
+                record.source.display(),
+                walk.files.len(),
+                total,
+                walk.skipped_symlinks,
+                walk.skipped_other,
+                SNAPSHOT_EXCLUDED.join(",")
+            );
+            Ok(record)
+        }
+    }
+}
+
+// ------------------------------------------------------------ plan / ensure (launch)
+
+pub(crate) struct IsolationPlan {
+    pub effective_cwd: PathBuf,
+    pub label: String,
+}
+
+fn effective_path(record: &Record) -> PathBuf {
+    if record.subdir.is_empty() {
+        record.path.clone()
+    } else {
+        record.path.join(&record.subdir)
+    }
+}
+
+fn check_existing_matches(record: &Record, cwd: &Path) -> CliResult<()> {
+    let cwd_canon = cwd
+        .canonicalize()
+        .map_err(|e| io_err(&format!("resolve --cwd {}", cwd.display()), e))?;
+    let matches = match git_repo_of(&cwd_canon)? {
+        Some((root, subdir)) => {
+            record.kind == "git" && record.source == root && record.subdir == subdir
+        }
+        None => record.kind == "snapshot" && record.source == cwd_canon,
+    };
+    if !matches {
+        return Err(CliError::runtime(format!(
+            "task {} already has isolation at {} from source {}; --cwd {} does not match it — merge/remove that isolation first (`locus worktree remove --task {}`)",
+            record.task,
+            record.path.display(),
+            record.source.display(),
+            cwd.display(),
+            record.task
+        )));
+    }
+    if !record.path.is_dir() {
+        return Err(CliError::runtime(format!(
+            "isolation for task {} is recorded at {} but that directory is gone; `locus worktree remove --task {}` to clear the record, then retry",
+            record.task,
+            record.path.display(),
+            record.task
+        )));
+    }
+    Ok(())
+}
+
+/// Rencana isolasi tanpa efek samping (untuk approval summary launch:
+/// path yang ditampilkan harus path yang benar-benar dipakai).
+pub(crate) fn plan_isolation(home: &Path, task: &str, cwd: &Path) -> CliResult<IsolationPlan> {
+    let task = validate_task_id(task)?;
+    let records = load_records(home)?;
+    if let Some(record) = records.iter().find(|r| r.task == task) {
+        check_existing_matches(record, cwd)?;
+        return Ok(IsolationPlan {
+            effective_cwd: effective_path(record),
+            label: format!(
+                "{} {} (existing, task {})",
+                record.kind,
+                record.path.display(),
+                record.task
+            ),
+        });
+    }
+    let cwd_canon = cwd
+        .canonicalize()
+        .map_err(|e| io_err(&format!("resolve --cwd {}", cwd.display()), e))?;
+    // Home mungkin belum ada; path rencana tetap deterministik.
+    let home_abs = if home.is_absolute() {
+        home.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| io_err("determine current directory", e))?
+            .join(home)
+    };
+    match git_repo_of(&cwd_canon)? {
+        Some((root, subdir)) => {
+            let dest = home_abs.join("worktrees").join(&task);
+            refuse_nested(&root, &dest)?;
+            let effective = if subdir.is_empty() {
+                dest.clone()
+            } else {
+                dest.join(&subdir)
+            };
+            Ok(IsolationPlan {
+                effective_cwd: effective,
+                label: format!(
+                    "git worktree {} branch locus/{task} (created after approval)",
+                    dest.display()
+                ),
+            })
+        }
+        None => {
+            let dest = home_abs.join("snapshots").join(&task);
+            refuse_nested(&cwd_canon, &dest)?;
+            Ok(IsolationPlan {
+                effective_cwd: dest.clone(),
+                label: format!(
+                    "snapshot {} (created after approval; non-git source)",
+                    dest.display()
+                ),
+            })
+        }
+    }
+}
+
+/// Buat-atau-pakai-ulang isolasi task. Dipanggil launch SETELAH
+/// approval lolos, sebelum spawn.
+pub(crate) fn ensure_isolation(home: &Path, task: &str, cwd: &Path) -> CliResult<PathBuf> {
+    let task = validate_task_id(task)?;
+    let _lock = acquire_home_lock(home)?;
+    let records = load_records(home)?;
+    if let Some(record) = records.iter().find(|r| r.task == task) {
+        check_existing_matches(record, cwd)?;
+        println!(
+            "isolation reused: task={} kind={} path={}",
+            record.task,
+            record.kind,
+            record.path.display()
+        );
+        return Ok(effective_path(record));
+    }
+    let record = create_inner(home, &task, cwd, None)?;
+    Ok(effective_path(&record))
+}
+
+// ------------------------------------------------------------ status / list
+
+fn status_line(home: &Path, record: &Record) -> String {
+    if !record.path.is_dir() {
+        return format!(
+            "{} {} path={} branch={} MISSING (recorded path is gone) source={}",
+            record.task,
+            record.kind,
+            record.path.display(),
+            if record.branch.is_empty() {
+                "-"
+            } else {
+                &record.branch
+            },
+            record.source.display()
+        );
+    }
+    let (dirty, ahead) = if record.kind == "git" {
+        let dirty = git_dirty_files(&record.path)
+            .map(|f| f.len().to_string())
+            .unwrap_or_else(|_| "unavailable".to_string());
+        let ahead = git_ahead(&record.path, &record.base)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unavailable".to_string());
+        (dirty, ahead)
+    } else {
+        let dirty = (|| -> CliResult<usize> {
+            let orig = load_manifest(home, &record.task)?;
+            let current = snapshot_hashes(&record.path)?;
+            Ok(snapshot_changed(&orig, &current).len())
+        })()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|_| "unavailable".to_string());
+        (dirty, "n/a".to_string())
+    };
+    format!(
+        "{} {} path={} branch={} dirty={} ahead={} base={} source={}",
+        record.task,
+        record.kind,
+        record.path.display(),
+        if record.branch.is_empty() {
+            "-"
+        } else {
+            &record.branch
+        },
+        dirty,
+        ahead,
+        if record.base.is_empty() {
+            "-".to_string()
+        } else {
+            record.base[..record.base.len().min(12)].to_string()
+        },
+        record.source.display()
+    )
+}
+
+// ------------------------------------------------------------ merge
+
+fn merge_git(home: &Path, record: &Record, approve: bool) -> CliResult<()> {
+    if !record.path.is_dir() || !record.source.is_dir() {
+        return Err(CliError::runtime(format!(
+            "worktree {} or source {} is gone; cannot merge",
+            record.path.display(),
+            record.source.display()
+        )));
+    }
+    let wt_branch = git_ok(
+        &record.path,
+        &["branch", "--show-current"],
+        "worktree branch",
+    )?;
+    let source_branch = git_ok(
+        &record.source,
+        &["branch", "--show-current"],
+        "source branch",
+    )?;
+    let ahead = git_ahead(&record.path, &record.base).unwrap_or(0);
+    let wt_dirty = git_dirty_files(&record.path)?;
+    let source_dirty = git_dirty_files(&record.source)?;
+    let source_head = git_ok(&record.source, &["rev-parse", "HEAD"], "source HEAD")?;
+    let already = git(
+        &record.source,
+        &["merge-base", "--is-ancestor", &record.branch, "HEAD"],
+    )?
+    .status
+    .success();
+    println!("merge plan: task={} kind=git", record.task);
+    println!(
+        "  from: {} branch {} ({} commit(s) ahead of base {})",
+        record.path.display(),
+        record.branch,
+        ahead,
+        &record.base[..record.base.len().min(12)]
+    );
+    println!(
+        "  into: {} branch {} at {}",
+        record.source.display(),
+        if source_branch.is_empty() {
+            "(detached)"
+        } else {
+            &source_branch
+        },
+        &source_head[..source_head.len().min(12)]
+    );
+    println!(
+        "  dirty: worktree={} source={}",
+        wt_dirty.len(),
+        source_dirty.len()
+    );
+    if !approve && !(already && wt_dirty.is_empty()) {
+        return Err(CliError::runtime(
+            "merge not approved: nothing was merged. Re-run with --approve to merge exactly the plan above",
+        ));
+    }
+    if wt_branch != record.branch {
+        return Err(CliError::runtime(format!(
+            "worktree is on branch {wt_branch:?}, expected {}; refusing to merge the wrong branch",
+            record.branch
+        )));
+    }
+    if source_branch.is_empty() {
+        return Err(CliError::runtime(
+            "source repo is on a detached HEAD; check out a branch there first",
+        ));
+    }
+    if !wt_dirty.is_empty() {
+        return Err(CliError::runtime(format!(
+            "worktree has {} uncommitted file(s) (first: {}); commit them in the worktree first — merge only carries commits",
+            wt_dirty.len(),
+            clean(wt_dirty[0].trim())
+        )));
+    }
+    if !source_dirty.is_empty() {
+        return Err(CliError::runtime(format!(
+            "source repo has {} uncommitted file(s) (first: {}); commit or stash there first",
+            source_dirty.len(),
+            clean(source_dirty[0].trim())
+        )));
+    }
+    if already {
+        println!("  result: branch already merged into source HEAD; nothing to do");
+        return Ok(());
+    }
+    // Deteksi konflik tanpa menyentuh working tree source.
+    let trial = git(
+        &record.source,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "HEAD",
+            &record.branch,
+        ],
+    )?;
+    match trial.status.code() {
+        Some(0) => {}
+        Some(1) => {
+            let stdout = String::from_utf8_lossy(&trial.stdout);
+            let mut lines = stdout.lines();
+            let _tree_oid = lines.next();
+            let conflicts: Vec<&str> = lines.take_while(|l| !l.is_empty()).collect();
+            return Err(CliError::runtime(format!(
+                "merge conflict detected before merging; both trees left untouched. Conflicting file(s): {} — resolve by merging {} into the worktree (or editing there), commit, then retry",
+                if conflicts.is_empty() {
+                    "(see git merge-tree output)".to_string()
+                } else {
+                    conflicts.join(", ")
+                },
+                source_branch
+            )));
+        }
+        _ => {
+            return Err(CliError::runtime(format!(
+                "git merge-tree failed (exit {:?}); refusing to merge without a conflict check: {}",
+                trial.status.code(),
+                clean(String::from_utf8_lossy(&trial.stderr).trim())
+            )));
+        }
+    }
+    let msg = format!("merge {} (locus task {})", record.branch, record.task);
+    let out = git(
+        &record.source,
+        &["merge", "--no-ff", "-m", &msg, &record.branch],
+    )?;
+    if !out.status.success() {
+        // merge-tree bilang bersih tapi merge gagal (mis. identitas
+        // git belum diset): batalkan sisa merge bila ada.
+        let _ = git(&record.source, &["merge", "--abort"]);
+        return Err(CliError::runtime(format!(
+            "git merge failed: {}",
+            clean(
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .trim()
+            )
+        )));
+    }
+    let result = git_ok(&record.source, &["rev-parse", "HEAD"], "resulting commit")?;
+    let mut records = load_records(home)?;
+    if let Some(r) = records.iter_mut().find(|r| r.task == record.task) {
+        r.base = result.clone();
+    }
+    save_records(home, &records).map_err(|e| {
+        CliError::runtime(format!(
+            "merge succeeded ({result}) but updating worktrees.toml failed: {}",
+            e.message
+        ))
+    })?;
+    println!(
+        "merged: task={} branch={} into {} ({}) resulting commit {}",
+        record.task,
+        record.branch,
+        record.source.display(),
+        source_branch,
+        result
+    );
+    Ok(())
+}
+
+fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> {
+    if !record.path.is_dir() || !record.source.is_dir() {
+        return Err(CliError::runtime(format!(
+            "snapshot {} or source {} is gone; cannot merge",
+            record.path.display(),
+            record.source.display()
+        )));
+    }
+    let orig = load_manifest(home, &record.task)?;
+    let current = snapshot_hashes(&record.path)?;
+    let changed = snapshot_changed(&orig, &current);
+    // Klasifikasi per file berubah SEBELUM menulis apa pun.
+    let mut copies: Vec<String> = Vec::new();
+    let mut deletes: Vec<String> = Vec::new();
+    let mut conflicts: Vec<String> = Vec::new();
+    for rel in &changed {
+        let in_snapshot = current.get(rel);
+        let source_path = record.source.join(rel);
+        let source_meta = std::fs::symlink_metadata(&source_path).ok();
+        let source_hash = match &source_meta {
+            None => None,
+            Some(m) if m.file_type().is_symlink() || !m.is_file() => {
+                conflicts.push(format!("{rel} (source path is a symlink/non-file)"));
+                continue;
+            }
+            Some(_) => Some(hash_file(&source_path)?),
+        };
+        match (in_snapshot, orig.get(rel), &source_hash) {
+            // Diubah/dibuat di snapshot.
+            (Some(snap_hash), orig_hash, src) => {
+                if src.as_ref() == Some(snap_hash) {
+                    // Source sudah sama persis: tidak ada yang perlu.
+                } else if src.as_ref() == orig_hash {
+                    copies.push(rel.clone());
+                } else {
+                    conflicts.push(rel.clone());
+                }
+            }
+            // Dihapus di snapshot.
+            (None, Some(orig_hash), src) => {
+                if src.is_none() {
+                    // Sudah hilang di source juga.
+                } else if src.as_ref() == Some(orig_hash) {
+                    deletes.push(rel.clone());
+                } else {
+                    conflicts.push(rel.clone());
+                }
+            }
+            (None, None, _) => unreachable!("changed implies orig or current"),
+        }
+    }
+    println!("merge plan: task={} kind=snapshot", record.task);
+    println!("  from: {}", record.path.display());
+    println!("  into: {}", record.source.display());
+    println!(
+        "  changed={} copy-back={} delete={} conflict={}",
+        changed.len(),
+        copies.len(),
+        deletes.len(),
+        conflicts.len()
+    );
+    for rel in &copies {
+        println!("  copy: {rel}");
+    }
+    for rel in &deletes {
+        println!("  delete: {rel}");
+    }
+    if !approve && !changed.is_empty() {
+        return Err(CliError::runtime(
+            "merge not approved: nothing was copied back. Re-run with --approve to apply exactly the plan above",
+        ));
+    }
+    if !conflicts.is_empty() {
+        return Err(CliError::runtime(format!(
+            "snapshot merge conflict: changed in both source and snapshot (or blocked by symlink): {} — both trees left untouched; reconcile manually, then retry",
+            conflicts.join(", ")
+        )));
+    }
+    if changed.is_empty() {
+        println!("  result: snapshot unchanged from originals; nothing to do");
+        return Ok(());
+    }
+    let mut applied: Vec<String> = Vec::new();
+    let apply = (|| -> CliResult<()> {
+        for rel in &copies {
+            let from = record.path.join(rel);
+            let to = record.source.join(rel);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| io_err(&format!("create {}", parent.display()), e))?;
+            }
+            std::fs::copy(&from, &to)
+                .map_err(|e| io_err(&format!("copy {} -> {}", from.display(), to.display()), e))?;
+            applied.push(format!("copy {rel}"));
+        }
+        for rel in &deletes {
+            let to = record.source.join(rel);
+            std::fs::remove_file(&to)
+                .map_err(|e| io_err(&format!("delete {}", to.display()), e))?;
+            applied.push(format!("delete {rel}"));
+            // Pangkas direktori induk yang jadi kosong, berhenti di source.
+            let mut parent = to.parent().map(|p| p.to_path_buf());
+            while let Some(dir) = parent {
+                if dir == record.source || std::fs::remove_dir(&dir).is_err() {
+                    break;
+                }
+                parent = dir.parent().map(|p| p.to_path_buf());
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = apply {
+        return Err(CliError::runtime(format!(
+            "snapshot merge failed partway (applied: {}); manifest not updated: {}",
+            if applied.is_empty() {
+                "none".to_string()
+            } else {
+                applied.join(", ")
+            },
+            e.message
+        )));
+    }
+    // Manifest baru = keadaan snapshot sekarang, supaya merge
+    // berikutnya membandingkan dari titik ini.
+    let walk = walk_snapshot(&record.path, SNAPSHOT_WALK_MAX_FILES)?;
+    let manifest: Vec<(String, String, u64)> = walk
+        .files
+        .iter()
+        .map(|(rel, size)| {
+            (
+                rel.clone(),
+                current.get(rel).cloned().unwrap_or_default(),
+                *size,
+            )
+        })
+        .collect();
+    save_manifest(home, &record.task, &manifest).map_err(|e| {
+        CliError::runtime(format!(
+            "snapshot merge applied ({}) but updating manifest failed: {}",
+            applied.join(", "),
+            e.message
+        ))
+    })?;
+    println!(
+        "merged: task={} snapshot into {} ({} file(s) applied)",
+        record.task,
+        record.source.display(),
+        applied.len()
+    );
+    Ok(())
+}
+
+// ------------------------------------------------------------ remove
+
+fn remove_record(home: &Path, task: &str) -> CliResult<()> {
+    let mut records = load_records(home)?;
+    records.retain(|r| r.task != task);
+    save_records(home, &records)
+}
+
+fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> {
+    if record.kind == "git" {
+        let path_missing = !record.path.is_dir();
+        if !path_missing && !force {
+            let dirty = git_dirty_files(&record.path)?;
+            if !dirty.is_empty() {
+                return Err(CliError::runtime(format!(
+                    "worktree {} has {} uncommitted file(s); refusing to remove (commit/merge first, or --force to discard)",
+                    record.path.display(),
+                    dirty.len()
+                )));
+            }
+        }
+        let source_ok = record.source.is_dir()
+            && git(&record.source, &["rev-parse", "--git-dir"])
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        if source_ok {
+            let merged = git(
+                &record.source,
+                &["merge-base", "--is-ancestor", &record.branch, "HEAD"],
+            )
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+            if !merged && !force {
+                return Err(CliError::runtime(format!(
+                    "branch {} has commits not merged into source HEAD; refusing to remove (merge first, or --force to discard the branch)",
+                    record.branch
+                )));
+            }
+            if path_missing {
+                let _ = git(&record.source, &["worktree", "prune"]);
+            } else {
+                let mut args = vec!["worktree", "remove"];
+                if force {
+                    args.push("--force");
+                }
+                let path_s = record.path.to_string_lossy().into_owned();
+                args.push(&path_s);
+                let out = git(&record.source, &args)?;
+                if !out.status.success() {
+                    return Err(CliError::runtime(format!(
+                        "git worktree remove failed: {}",
+                        clean(String::from_utf8_lossy(&out.stderr).trim())
+                    )));
+                }
+            }
+            let branch_exists = git(
+                &record.source,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{}", record.branch),
+                ],
+            )?
+            .status
+            .success();
+            if branch_exists {
+                let flag = if force { "-D" } else { "-d" };
+                let out = git(&record.source, &["branch", flag, &record.branch])?;
+                if !out.status.success() {
+                    return Err(CliError::runtime(format!(
+                        "worktree removed but deleting branch {} failed: {} (record kept; fix and re-run remove)",
+                        record.branch,
+                        clean(String::from_utf8_lossy(&out.stderr).trim())
+                    )));
+                }
+            }
+        } else if force {
+            if !path_missing {
+                std::fs::remove_dir_all(&record.path)
+                    .map_err(|e| io_err(&format!("remove {}", record.path.display()), e))?;
+            }
+            println!(
+                "warning: source {} unavailable; removed worktree dir and record only (branch {} state unknown)",
+                record.source.display(),
+                record.branch
+            );
+        } else {
+            return Err(CliError::runtime(format!(
+                "source repo {} is unavailable; refusing to remove without it (use --force to delete the worktree dir and record only)",
+                record.source.display()
+            )));
+        }
+    } else {
+        if record.path.is_dir() && !force {
+            let orig = load_manifest(home, &record.task)?;
+            let current = snapshot_hashes(&record.path)?;
+            let changed = snapshot_changed(&orig, &current);
+            if !changed.is_empty() {
+                return Err(CliError::runtime(format!(
+                    "snapshot {} has {} changed file(s) not merged back; refusing to remove (merge first, or --force to discard)",
+                    record.path.display(),
+                    changed.len()
+                )));
+            }
+        }
+        if record.path.is_dir() {
+            std::fs::remove_dir_all(&record.path)
+                .map_err(|e| io_err(&format!("remove {}", record.path.display()), e))?;
+        }
+        let _ = std::fs::remove_file(manifest_path(home, &record.task));
+    }
+    remove_record(home, &record.task)?;
+    println!(
+        "removed: task={} kind={} path={}{}",
+        record.task,
+        record.kind,
+        record.path.display(),
+        if force { " (forced)" } else { "" }
+    );
+    Ok(())
+}
+
+// ------------------------------------------------------------ CLI
+
+const WORKTREE_HELP: &str = "\
+usage:
+  locus worktree create --task ID --cwd DIR [--base REF]
+  locus worktree list
+  locus worktree status --task ID
+  locus worktree merge --task ID --approve
+  locus worktree remove --task ID [--force]
+
+Per-task same-repo isolation (CORE-X1): parallel workers never share
+a cwd. Git repo -> `git worktree add` at <home>/worktrees/<task> on
+branch locus/<task> from --base (default HEAD); a dirty source repo
+is refused (commit/stash first — the worktree only holds the base
+commit). Non-git dir -> bounded snapshot copy at
+<home>/snapshots/<task> (excludes .git, target, node_modules at any
+depth; symlinks skipped, never followed; cap 5000 files / 256 MiB,
+refused before copying). Metadata in <home>/worktrees.toml.
+Task ids: [A-Za-z0-9._-], max 64, no \"..\" (they become paths).
+
+merge requires --approve (without it: plan printed, refused).
+Git: conflicts are detected with `git merge-tree` before merging —
+on conflict both trees stay untouched and conflicting files are
+listed; dirty worktree/source is refused; success is a --no-ff merge
+commit into the source's current branch. Snapshot: changed files
+copy back only where the source is unchanged from the original;
+changed on both sides = conflict, refused before writing.
+remove refuses dirty/unmerged isolation unless --force discards it.
+Do not remove isolation while its worker is still running.";
+
+fn required_task(args: &Args) -> CliResult<String> {
+    match args.flag("task") {
+        Some(id) => validate_task_id(id),
+        None => Err(CliError::usage("--task ID is required")),
+    }
+}
+
+pub(crate) fn cmd_worktree(home: &Path, rest: &[String]) -> CliResult<()> {
+    let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
+    let tail: Vec<String> = rest.iter().skip(1).cloned().collect();
+    match sub {
+        "" | "--help" | "-h" | "help" => {
+            println!("{WORKTREE_HELP}");
+            Ok(())
+        }
+        "create" => {
+            let args = parse_args(&tail, &["task", "cwd", "base"], &[])?;
+            if args.help() {
+                println!("{WORKTREE_HELP}");
+                return Ok(());
+            }
+            if !args.positionals.is_empty() {
+                return Err(CliError::usage(
+                    "worktree create takes no positional arguments",
+                ));
+            }
+            let task = required_task(&args)?;
+            let cwd = args
+                .flag("cwd")
+                .ok_or_else(|| CliError::usage("worktree create requires --cwd DIR"))?;
+            let _lock = acquire_home_lock(home)?;
+            let records = load_records(home)?;
+            if let Some(existing) = records.iter().find(|r| r.task == task) {
+                return Err(CliError::runtime(format!(
+                    "task {task} already has isolation at {} (kind {}); `locus launch --isolate` reuses it, `locus worktree remove --task {task}` clears it",
+                    existing.path.display(),
+                    existing.kind
+                )));
+            }
+            create_inner(home, &task, Path::new(cwd), args.flag("base"))?;
+            Ok(())
+        }
+        "list" => {
+            let args = parse_args(&tail, &[], &[])?;
+            if args.help() {
+                println!("{WORKTREE_HELP}");
+                return Ok(());
+            }
+            if !args.positionals.is_empty() {
+                return Err(CliError::usage("worktree list takes no arguments"));
+            }
+            let records = load_records(home)?;
+            if records.is_empty() {
+                println!("no worktree isolation recorded");
+            }
+            for record in &records {
+                println!("{}", status_line(home, record));
+            }
+            Ok(())
+        }
+        "status" => {
+            let args = parse_args(&tail, &["task"], &[])?;
+            if args.help() {
+                println!("{WORKTREE_HELP}");
+                return Ok(());
+            }
+            if !args.positionals.is_empty() {
+                return Err(CliError::usage(
+                    "worktree status takes no positional arguments",
+                ));
+            }
+            let task = required_task(&args)?;
+            let records = load_records(home)?;
+            let record = find_record(&records, &task)?;
+            println!("{}", status_line(home, record));
+            println!("  created_at: {}", record.created_at);
+            if !record.subdir.is_empty() {
+                println!("  subdir: {}", record.subdir);
+            }
+            Ok(())
+        }
+        "merge" => {
+            let args = parse_args(&tail, &["task"], &["approve"])?;
+            if args.help() {
+                println!("{WORKTREE_HELP}");
+                return Ok(());
+            }
+            if !args.positionals.is_empty() {
+                return Err(CliError::usage(
+                    "worktree merge takes no positional arguments",
+                ));
+            }
+            let task = required_task(&args)?;
+            let _lock = acquire_home_lock(home)?;
+            let records = load_records(home)?;
+            let record = find_record(&records, &task)?.clone();
+            if record.kind == "git" {
+                merge_git(home, &record, args.has("approve"))
+            } else {
+                merge_snapshot(home, &record, args.has("approve"))
+            }
+        }
+        "remove" => {
+            let args = parse_args(&tail, &["task"], &["force"])?;
+            if args.help() {
+                println!("{WORKTREE_HELP}");
+                return Ok(());
+            }
+            if !args.positionals.is_empty() {
+                return Err(CliError::usage(
+                    "worktree remove takes no positional arguments",
+                ));
+            }
+            let task = required_task(&args)?;
+            let _lock = acquire_home_lock(home)?;
+            let records = load_records(home)?;
+            let record = find_record(&records, &task)?.clone();
+            remove_isolation(home, &record, args.has("force"))
+        }
+        other => Err(CliError::usage(format!(
+            "unknown worktree subcommand {other:?}\n\n{WORKTREE_HELP}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_id_sanitization_rejects_traversal() {
+        for good in ["t-1", "task_2", "a.b-c", "A9"] {
+            assert!(validate_task_id(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "../evil",
+            "..",
+            ".",
+            "a/b",
+            "a\\b",
+            "/abs",
+            "-x",
+            ".hidden",
+            "a..b",
+            "a.",
+            "a.lock",
+            "",
+            "sp ace",
+            "semi;colon",
+        ] {
+            assert!(validate_task_id(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(validate_task_id(&"x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
