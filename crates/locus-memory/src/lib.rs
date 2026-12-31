@@ -1003,6 +1003,33 @@ impl MemoryStore {
                     "source has no `entries` table; not a locus-memory backup".into(),
                 ));
             }
+            // A table merely named `entries` is not a locus-memory DB:
+            // require every column the store reads, before touching the
+            // live file. (QA-MEM-03: a fake-schema source used to pass,
+            // replace the live DB, then fail init_schema, destroying it.)
+            let mut stmt = check
+                .prepare("PRAGMA table_info(entries)")
+                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|e| MemoryError::IntegrityCheckFailed(e.to_string()))?;
+            const REQUIRED: &[&str] = &[
+                "id", "namespace", "agent_id", "kind", "title", "body", "source",
+                "provenance", "trust", "pinned", "flagged", "created_at", "updated_at",
+            ];
+            let missing: Vec<&str> = REQUIRED
+                .iter()
+                .filter(|c| !cols.iter().any(|x| x == *c))
+                .copied()
+                .collect();
+            if !missing.is_empty() {
+                return Err(MemoryError::IntegrityCheckFailed(format!(
+                    "source `entries` table is missing columns {missing:?}; \
+                     not a locus-memory backup"
+                )));
+            }
         }
 
         // Close current connection, swap files, reopen.
@@ -1013,10 +1040,13 @@ impl MemoryStore {
             let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
             let _ = std::fs::remove_file(sidecar);
         }
-        let copy_result = std::fs::copy(src, &dest);
-        // Reopen whatever is at dest now (restored, or the original if
-        // the copy failed before truncating — copy truncates on open, so
-        // on failure we still reopen to leave the store usable).
+        // Copy to a sibling temp file, then rename over dest: a failed
+        // copy never truncates the live database.
+        let tmp = temp_sibling(&dest);
+        let copy_result = std::fs::copy(src, &tmp).and_then(|_| std::fs::rename(&tmp, &dest));
+        if copy_result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
         let conn = Connection::open(&dest)?;
         self.conn = conn;
         self.configure(true)?;
@@ -1746,6 +1776,29 @@ mod tests {
             ));
             assert!(!dest.exists(), "no fake encrypted file may be produced");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_fake_schema_rejected_and_live_db_intact() {
+        // QA-MEM-03: a valid SQLite file whose `entries` table has the
+        // wrong schema must be rejected before the live DB is touched.
+        let dir = temp_dir("fake-schema");
+        let db = dir.join("memory.db");
+        let mut store = MemoryStore::open(&db).unwrap();
+        store.add(&entry("global", "Asli", "data asli penting")).unwrap();
+        let fake = dir.join("fake.db");
+        {
+            let conn = Connection::open(&fake).unwrap();
+            conn.execute_batch("CREATE TABLE entries (x TEXT)").unwrap();
+        }
+        assert!(matches!(
+            store.restore_from(&fake),
+            Err(MemoryError::IntegrityCheckFailed(_))
+        ));
+        assert_eq!(store.count(None).unwrap(), 1, "live DB must survive");
+        assert_eq!(store.search("asli", &["global"], 10).unwrap().len(), 1);
+        store.integrity_check().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
