@@ -22,6 +22,11 @@ Herdr mods in `app/mods/` (readers). It is not a Herdr format.
   `schema_version`.
 - No secrets in this file: no API keys, tokens, or credentials. Mods are
   trusted unsandboxed code, but state.json is plain text on disk.
+- `github` is an **additive** field in `schema_version` 1 (added
+  2026-12-31): per the unknown-fields rule above, existing mods ignore
+  it, and no field was renamed or removed, so no version bump. Its
+  data comes from the `<home>/github.json` cache written by
+  `locus github`; writing state.json never touches the network.
 
 ## Fields
 
@@ -35,6 +40,7 @@ Herdr mods in `app/mods/` (readers). It is not a Herdr format.
 | `tasks` | array, optional | See below |
 | `inbox` | array, optional | Decision items, see below |
 | `usage` | object, optional | Aggregate numbers, see below |
+| `github` | object, optional | Cached PR/issue snapshot, see below. Absent (older CLI) = unavailable |
 
 ### `agents[]`
 
@@ -89,6 +95,48 @@ in Summary/Statusbar.
 | `cost_usd` | number | |
 | `period` | string, optional | e.g. `"2026-12-31"` or `"session"` — label for the numbers above |
 
+### `github` (cached snapshot — read the status before the lists)
+
+Written by `locus github` (real `gh` CLI JSON: open PRs/issues only,
+default limit 20) into `<home>/github.json`, then embedded verbatim
+here on every state write. `locus state` and other mutations never
+fetch; they embed the last cache, so this section can be older than
+`updated_at` — judge its age by `fetched_at`/`attempted_at`, not by
+the state file's freshness.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | string | `ok` \| `unavailable` (no cache yet, `gh` missing, timeout, corrupt cache) \| `unauthenticated` (`gh` exit 4 / not logged in) \| `no_repo` (no repo context and no `--repo`) \| `network` \| `error` (other `gh`/parse failure) |
+| `repo` | string or `null` | As passed via `--repo` (`owner/name` or `host/owner/name`); `null` = `gh` resolved it from the working directory, unknown to LOCUS |
+| `prs` / `issues` | array or `null` | `null` = unknown/unavailable. `[]` = fetched and really empty. Never render `null` as 0 items |
+| `fetched_at` | string ISO 8601 or `null` | When the included lists were fetched; `null` = never fetched |
+| `attempted_at` | string ISO 8601 or `null` | Last refresh attempt; `null` = never attempted |
+| `detail` | string or `null` | Human-readable failure detail (includes `gh`'s stderr); `null` on `ok` |
+
+Failure semantics: if a refresh fails for both lists, the last-known
+lists for the **same repo** are carried over with their original
+`fetched_at` under the failure `status` — mods may show them only
+labeled last-known/unavailable with that timestamp, never as current,
+and must not present their counts as current. If only one list
+fails, the fresh list is kept, the failed one is `null`, `status` is
+the failure classification, and `detail` says which list failed.
+Data for a different repo is never carried over.
+
+`prs[]` / `issues[]` items (unknown values are `null`, never omitted
+or invented):
+
+| Field | Type | Notes |
+|---|---|---|
+| `number` | number | PR/issue number |
+| `title` | string | |
+| `state` | string or `null` | As reported by `gh`, e.g. `"OPEN"` |
+| `author` | string or `null` | GitHub login |
+| `url` | string or `null` | |
+| `updated_at` | string or `null` | ISO 8601 as reported by `gh` (`updatedAt`) |
+| `is_draft` | boolean or `null` | PRs only; `null` for issues/not reported |
+| `review_decision` | string or `null` | PRs only, e.g. `"APPROVED"`; `null` = no decision recorded/not reported |
+| `labels` | array of string or `null` | Issues only; `[]` = fetched, none; `null` for PRs/not reported |
+
 ## EXAMPLE (illustrative values only — not live data)
 
 ```json
@@ -127,6 +175,17 @@ in Summary/Statusbar.
     "tokens_input": 10000,
     "tokens_output": 2345,
     "period": "EXAMPLE period"
+  },
+  "github": {
+    "status": "ok",
+    "repo": "EXAMPLE-owner/EXAMPLE-repo",
+    "prs": [
+      { "number": 12, "title": "EXAMPLE PR title", "state": "OPEN", "author": "EXAMPLE-author", "url": "https://github.com/EXAMPLE-owner/EXAMPLE-repo/pull/12", "updated_at": "2026-12-31T01:02:03Z", "is_draft": false, "review_decision": null, "labels": null }
+    ],
+    "issues": [],
+    "fetched_at": "2026-12-31T03:00:00+00:00",
+    "attempted_at": "2026-12-31T03:00:00+00:00",
+    "detail": null
   }
 }
 ```

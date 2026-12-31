@@ -9,8 +9,11 @@
 //! `tasks.toml` / `inbox.toml` (`[[tasks]]` / `[[inbox]]` tables; tasks
 //! load through `locus_core::TaskQueue` so cap + duplicate rules hold),
 //! and `state.json` (Herdr mods snapshot, schema_version 1, atomic
-//! tmp+rename after every mutation). Token/cost fields are omitted
-//! (= unavailable) until an engine reports them; never fabricated.
+//! tmp+rename after every mutation). `github.json` caches the last
+//! `locus github` snapshot (real `gh` CLI data or a classified
+//! failure); `state.json` embeds that cache and never touches the
+//! network itself. Token/cost fields are omitted (= unavailable)
+//! until an engine reports them; never fabricated.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -164,6 +167,12 @@ impl Json {
     fn as_num(&self) -> Option<f64> {
         match self {
             Json::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -419,6 +428,104 @@ fn load_config(home: &Path) -> CliResult<(Config, String)> {
     let cfg = Config::from_toml_str(&text)
         .map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))?;
     Ok((cfg, path.display().to_string()))
+}
+
+/// Interprocess lock for mutating commands (task/inbox/memory/state).
+/// Without it, concurrent `locus task add` processes read-modify-write
+/// tasks.toml and silently lose updates (wave2 hardening: 20 parallel
+/// adds -> 9 tasks). Lock file `<home>/.locus.lock` created with
+/// create_new (atomic on POSIX+Windows); held only for the command's
+/// duration (all locked commands are short; `github`/`launch` are
+/// deliberately NOT locked — they can run long, and their writes are
+/// atomic tmp+rename). A lock older than 30s is treated as stale
+/// (holder crashed/killed) and broken; waiters give up after 10s with
+/// a clear error rather than corrupting state.
+struct HomeLock {
+    path: PathBuf,
+}
+
+impl Drop for HomeLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_home_lock(home: &Path) -> CliResult<HomeLock> {
+    std::fs::create_dir_all(home)
+        .map_err(|e| io_err(&format!("create {}", home.display()), e))?;
+    let path = home.join(".locus.lock");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(HomeLock { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Holder killed (crash test does kill -9): if the pid
+                // in the lock file is dead, break immediately instead
+                // of waiting out the stale window. Linux: /proc;
+                // Windows: tasklist (only on contention); other OSes
+                // fall back to the mtime stale check below.
+                let holder_dead = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .map(|pid| {
+                        #[cfg(target_os = "linux")]
+                        {
+                            !Path::new(&format!("/proc/{pid}")).exists()
+                        }
+                        #[cfg(windows)]
+                        {
+                            std::process::Command::new("tasklist")
+                                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                                .output()
+                                .map(|o| {
+                                    !String::from_utf8_lossy(&o.stdout)
+                                        .contains(&pid.to_string())
+                                })
+                                .unwrap_or(false)
+                        }
+                        #[cfg(not(any(target_os = "linux", windows)))]
+                        {
+                            let _ = pid;
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if holder_dead {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                let stale = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .map(|mtime| {
+                        SystemTime::now()
+                            .duration_since(mtime)
+                            .map(|age| age > Duration::from_secs(30))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(CliError::runtime(format!(
+                        "another locus process holds {} (waited 10s);                          if none is running, remove the lock file",
+                        path.display()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(io_err(&format!("create {}", path.display()), e)),
+        }
+    }
 }
 
 fn atomic_write(path: &Path, contents: &str) -> CliResult<()> {
@@ -707,6 +814,7 @@ fn render_state(
     tasks: &[TaskRecord],
     inbox: &[InboxRecord],
     mem: Option<&(usize, BTreeMap<String, usize>)>,
+    github: &GithubSnapshot,
     updated_at_unix: i64,
 ) -> String {
     let mut out = String::from("{\n");
@@ -811,10 +919,13 @@ fn render_state(
     }
     out.push_str("],\n");
     out.push_str(&format!(
-        "  \"usage\": {{\"workers_active\": {}, \"workers_limit\": {}, \"period\": \"session\"}}\n",
+        "  \"usage\": {{\"workers_active\": {}, \"workers_limit\": {}, \"period\": \"session\"}},\n",
         active_workers(cfg, tasks),
         cfg.max_concurrent_workers
     ));
+    // Additive in schema_version 1 (mods ignore unknown fields; see
+    // herdr/STATE-SCHEMA.md). Cached snapshot only — no network here.
+    out.push_str(&format!("  \"github\": {}\n", render_github_json(github, "  ")));
     out.push_str("}\n");
     out
 }
@@ -824,7 +935,8 @@ fn write_state(home: &Path, cfg: &Config) -> CliResult<String> {
     let tasks = load_tasks(home, cfg)?;
     let inbox = load_inbox(home)?;
     let mem = memory_counts(home, cfg);
-    let text = render_state(cfg, &tasks, &inbox, mem.as_ref(), now_unix());
+    let github = read_github_cache(home);
+    let text = render_state(cfg, &tasks, &inbox, mem.as_ref(), &github, now_unix());
     atomic_write(&home.join("state.json"), &text)?;
     Ok(text)
 }
@@ -1729,73 +1841,629 @@ fn cmd_summary(home: &Path, args: &Args) -> CliResult<()> {
 
 // ---------------------------------------------------------------- commands: github / launch / state
 
+// ---------------------------------------------------------------- github
+//
+// Real data only, via the `gh` CLI's JSON output (field names verified
+// against `gh pr list --help` / `gh issue list --help`, gh 2.102.0).
+// locus never handles tokens: gh uses its own auth. `locus github`
+// writes the snapshot to `<home>/github.json` (atomically) and
+// best-effort refreshes state.json; `write_state` only embeds that
+// cache, so state rendering never blocks on the network.
+//
+// Snapshot semantics (see herdr/STATE-SCHEMA.md): `prs`/`issues` are
+// `null` when unknown and `[]` only when gh really returned an empty
+// list. On a failed refresh where BOTH lists fail for the same repo,
+// the last-known lists are carried over with their original
+// `fetched_at` and the failure `status`/`detail`/`attempted_at`, so
+// readers must label them last-known, never current.
+
+const GH_TIMEOUT_SECS: u64 = 15;
+const GH_PR_FIELDS: &str = "number,title,state,author,url,updatedAt,isDraft,reviewDecision";
+const GH_ISSUE_FIELDS: &str = "number,title,state,author,url,updatedAt,labels";
+
+#[derive(Debug, Clone, PartialEq)]
+struct GhItem {
+    number: i64,
+    title: String,
+    state: Option<String>,
+    author: Option<String>,
+    url: Option<String>,
+    updated_at: Option<String>,
+    /// PRs only; `None` for issues or when gh did not report it.
+    is_draft: Option<bool>,
+    /// PRs only; `None` = no review decision recorded / not reported.
+    review_decision: Option<String>,
+    /// Issues only; `None` = not fetched/reported, `Some([])` = none.
+    labels: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct GithubSnapshot {
+    /// ok | unavailable | unauthenticated | no_repo | network | error
+    status: String,
+    /// As passed via --repo; `None` = gh resolved it (unknown here).
+    repo: Option<String>,
+    prs: Option<Vec<GhItem>>,
+    issues: Option<Vec<GhItem>>,
+    /// When the included lists were fetched; `None` = never.
+    fetched_at: Option<String>,
+    /// When the last refresh was attempted; `None` = never.
+    attempted_at: Option<String>,
+    detail: Option<String>,
+}
+impl GithubSnapshot {
+    fn unavailable(detail: &str) -> Self {
+        GithubSnapshot {
+            status: "unavailable".into(),
+            repo: None,
+            prs: None,
+            issues: None,
+            fetched_at: None,
+            attempted_at: None,
+            detail: Some(detail.to_string()),
+        }
+    }
+}
+
+fn non_empty_str(v: Option<&Json>) -> Option<String> {
+    v.and_then(|j| j.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Parse `gh pr/issue list --json ...` output. `author`/`labels` are
+/// objects (`{"login": ...}` / `[{"name": ...}]`) in gh's JSON; bare
+/// strings are also accepted so a shape change degrades to data, not
+/// a crash. Missing optional fields stay `None` (= unavailable).
+fn parse_gh_items(text: &str, is_pr: bool) -> Result<Vec<GhItem>, String> {
+    let json = parse_json(text.trim())
+        .ok_or_else(|| "gh output was not valid JSON".to_string())?;
+    let arr = json
+        .as_arr()
+        .ok_or_else(|| "gh output was not a JSON array".to_string())?;
+    let mut items = Vec::new();
+    for entry in arr {
+        let number = entry
+            .get("number")
+            .and_then(|n| n.as_num())
+            .filter(|n| n.fract() == 0.0)
+            .ok_or_else(|| "gh item missing integer `number`".to_string())? as i64;
+        let title = non_empty_str(entry.get("title"))
+            .ok_or_else(|| format!("gh item #{number} missing `title`"))?;
+        let author = match entry.get("author") {
+            Some(Json::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(obj @ Json::Obj(_)) => non_empty_str(obj.get("login")),
+            _ => None,
+        };
+        let labels = if is_pr {
+            None
+        } else {
+            match entry.get("labels") {
+                Some(Json::Arr(list)) => Some(
+                    list.iter()
+                        .filter_map(|l| match l {
+                            Json::Str(s) if !s.trim().is_empty() => {
+                                Some(s.trim().to_string())
+                            }
+                            obj @ Json::Obj(_) => non_empty_str(obj.get("name")),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            }
+        };
+        items.push(GhItem {
+            number,
+            title,
+            state: non_empty_str(entry.get("state")),
+            author,
+            url: non_empty_str(entry.get("url")),
+            updated_at: non_empty_str(entry.get("updatedAt")),
+            is_draft: if is_pr {
+                entry.get("isDraft").and_then(|v| v.as_bool())
+            } else {
+                None
+            },
+            review_decision: if is_pr {
+                non_empty_str(entry.get("reviewDecision"))
+            } else {
+                None
+            },
+            labels,
+        });
+    }
+    Ok(items)
+}
+
+/// Classify a failed gh run. Exit code 4 = authentication required
+/// (`gh help exit-codes`). The unauthenticated stderr below was
+/// captured verbatim in the dev VM (gh 2.102.0, no login, public
+/// repo): "To get started with GitHub CLI, please run:  gh auth
+/// login / Alternatively, populate the GH_TOKEN ...". No-repo and
+/// network patterns are gh's known message shapes; they cannot be
+/// exercised unauthenticated (auth check fires first), so they are
+/// matched defensively and the raw stderr is always shown too.
+fn classify_gh_failure(
+    stderr: &str,
+    status_code: Option<i32>,
+    timed_out: bool,
+) -> (&'static str, String) {
+    if timed_out {
+        return (
+            "unavailable",
+            format!("gh timed out after {GH_TIMEOUT_SECS}s"),
+        );
+    }
+    let err = stderr.to_lowercase();
+    let has = |pats: &[&str]| pats.iter().any(|p| err.contains(p));
+    if status_code == Some(4)
+        || has(&[
+            "gh auth login",
+            "not logged into",
+            "authentication required",
+            "requires authentication",
+            "bad credentials",
+            "http 401",
+        ])
+    {
+        (
+            "unauthenticated",
+            "gh is not authenticated — run `gh auth login` (locus never handles tokens)"
+                .to_string(),
+        )
+    } else if has(&[
+        "no git remotes found",
+        "failed to determine base repo",
+        "not a git repository",
+        "none of the git remotes",
+        "could not determine",
+    ]) {
+        (
+            "no_repo",
+            "no GitHub repository context — run inside a git repo with a GitHub \
+             remote, or pass --repo owner/name"
+                .to_string(),
+        )
+    } else if has(&[
+        "dial tcp",
+        "no such host",
+        "connection refused",
+        "connection reset",
+        "network is unreachable",
+        "i/o timeout",
+        "tls handshake",
+        "temporary failure in name resolution",
+        "server misbehaving",
+    ]) {
+        ("network", "network failure reaching GitHub via gh".to_string())
+    } else {
+        ("error", "gh query failed".to_string())
+    }
+}
+
+fn validate_repo(repo: &str) -> bool {
+    // gh accepts [HOST/]OWNER/REPO.
+    let parts: Vec<&str> = repo.split('/').collect();
+    (parts.len() == 2 || parts.len() == 3)
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && !p.starts_with('-')
+                && !p.starts_with('.')
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+}
+
+fn parse_limit(raw: Option<&str>) -> CliResult<usize> {
+    match raw {
+        None => Ok(20),
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=100).contains(&n) => Ok(n),
+            _ => Err(CliError::usage(format!(
+                "invalid --limit {v:?} (expected 1..=100)"
+            ))),
+        },
+    }
+}
+
+enum GhFetch {
+    Ok(Vec<GhItem>),
+    Failed { status: &'static str, message: String, stderr: Option<String> },
+}
+
+fn fetch_gh_list(kind: &str, repo: Option<&str>, limit: usize) -> GhFetch {
+    let fields = if kind == "pr" { GH_PR_FIELDS } else { GH_ISSUE_FIELDS };
+    let mut argv: Vec<String> = vec![
+        kind.into(),
+        "list".into(),
+        "--json".into(),
+        fields.into(),
+        "--limit".into(),
+        limit.to_string(),
+    ];
+    if let Some(repo) = repo {
+        argv.push("--repo".into());
+        argv.push(repo.to_string());
+    }
+    let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    let opts = RunOptions {
+        timeout: Duration::from_secs(GH_TIMEOUT_SECS),
+        max_output_bytes: 1024 * 1024,
+    };
+    match run_program("gh", &refs, &opts) {
+        Ok(out) if out.success() => {
+            if out.stdout_truncated {
+                return GhFetch::Failed {
+                    status: "error",
+                    message: "gh output exceeded capture cap — lower --limit".into(),
+                    stderr: None,
+                };
+            }
+            match parse_gh_items(&out.stdout_lossy(), kind == "pr") {
+                Ok(items) => GhFetch::Ok(items),
+                Err(e) => GhFetch::Failed {
+                    status: "error",
+                    message: format!("could not parse gh {kind} list output: {e}"),
+                    stderr: None,
+                },
+            }
+        }
+        Ok(out) => {
+            let stderr = out.stderr_lossy();
+            let (status, message) =
+                classify_gh_failure(&stderr, out.status_code, out.timed_out);
+            let stderr = stderr.trim().to_string();
+            GhFetch::Failed {
+                status,
+                message,
+                stderr: if stderr.is_empty() { None } else { Some(stderr) },
+            }
+        }
+        Err(e) => GhFetch::Failed {
+            status: "unavailable",
+            message: format!("could not run gh: {e}"),
+            stderr: None,
+        },
+    }
+}
+
+fn render_gh_items(items: &[GhItem], is_pr: bool) -> String {
+    if items.is_empty() {
+        return if is_pr {
+            "(none — no open pull requests)".to_string()
+        } else {
+            "(none — no open issues)".to_string()
+        };
+    }
+    let mut lines = Vec::new();
+    for item in items {
+        let mut tags = vec![item
+            .state
+            .clone()
+            .unwrap_or_else(|| "state unavailable".to_string())];
+        if item.is_draft == Some(true) {
+            tags.push("draft".to_string());
+        }
+        if let Some(decision) = &item.review_decision {
+            tags.push(format!("review: {decision}"));
+        }
+        let mut line = format!("#{} [{}] {}", item.number, tags.join(", "), item.title);
+        match &item.author {
+            Some(author) => line.push_str(&format!(" — @{author}")),
+            None => line.push_str(" — author unavailable"),
+        }
+        if !is_pr {
+            match &item.labels {
+                Some(labels) if !labels.is_empty() => {
+                    line.push_str(&format!(", labels: {}", labels.join(", ")))
+                }
+                Some(_) => {}
+                None => line.push_str(", labels unavailable"),
+            }
+        }
+        if let Some(updated) = &item.updated_at {
+            line.push_str(&format!(", updated {updated}"));
+        }
+        lines.push(line);
+        if let Some(url) = &item.url {
+            lines.push(format!("    {url}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn opt_json_str(v: &Option<String>) -> String {
+    match v {
+        Some(s) => json_str(s),
+        None => "null".to_string(),
+    }
+}
+
+fn gh_item_json(item: &GhItem) -> String {
+    let labels = match &item.labels {
+        None => "null".to_string(),
+        Some(list) => format!(
+            "[{}]",
+            list.iter().map(|l| json_str(l)).collect::<Vec<_>>().join(", ")
+        ),
+    };
+    format!(
+        "{{\"number\": {}, \"title\": {}, \"state\": {}, \"author\": {}, \"url\": {}, \
+         \"updated_at\": {}, \"is_draft\": {}, \"review_decision\": {}, \"labels\": {}}}",
+        item.number,
+        json_str(&item.title),
+        opt_json_str(&item.state),
+        opt_json_str(&item.author),
+        opt_json_str(&item.url),
+        opt_json_str(&item.updated_at),
+        match item.is_draft {
+            Some(b) => b.to_string(),
+            None => "null".to_string(),
+        },
+        opt_json_str(&item.review_decision),
+        labels,
+    )
+}
+
+fn gh_list_json(list: &Option<Vec<GhItem>>, indent: &str) -> String {
+    match list {
+        None => "null".to_string(),
+        Some(items) if items.is_empty() => "[]".to_string(),
+        Some(items) => {
+            let inner: Vec<String> = items
+                .iter()
+                .map(|i| format!("{indent}    {}", gh_item_json(i)))
+                .collect();
+            format!("[\n{}\n{indent}  ]", inner.join(",\n"))
+        }
+    }
+}
+
+/// Render the snapshot object. `indent` is the indentation of the
+/// closing brace ("" for github.json, "  " inside state.json).
+fn render_github_json(snap: &GithubSnapshot, indent: &str) -> String {
+    format!(
+        "{{\n\
+         {indent}  \"status\": {},\n\
+         {indent}  \"repo\": {},\n\
+         {indent}  \"prs\": {},\n\
+         {indent}  \"issues\": {},\n\
+         {indent}  \"fetched_at\": {},\n\
+         {indent}  \"attempted_at\": {},\n\
+         {indent}  \"detail\": {}\n\
+         {indent}}}",
+        json_str(&snap.status),
+        opt_json_str(&snap.repo),
+        gh_list_json(&snap.prs, indent),
+        gh_list_json(&snap.issues, indent),
+        opt_json_str(&snap.fetched_at),
+        opt_json_str(&snap.attempted_at),
+        opt_json_str(&snap.detail),
+    )
+}
+
+fn gh_item_from_cache(entry: &Json) -> Option<GhItem> {
+    let number = entry.get("number")?.as_num().filter(|n| n.fract() == 0.0)? as i64;
+    Some(GhItem {
+        number,
+        title: non_empty_str(entry.get("title"))?,
+        state: non_empty_str(entry.get("state")),
+        author: non_empty_str(entry.get("author")),
+        url: non_empty_str(entry.get("url")),
+        updated_at: non_empty_str(entry.get("updated_at")),
+        is_draft: entry.get("is_draft").and_then(|v| v.as_bool()),
+        review_decision: non_empty_str(entry.get("review_decision")),
+        labels: match entry.get("labels") {
+            Some(Json::Arr(list)) => Some(
+                list.iter().filter_map(|l| non_empty_str(Some(l))).collect(),
+            ),
+            _ => None,
+        },
+    })
+}
+
+fn parse_github_snapshot(json: &Json) -> Option<GithubSnapshot> {
+    let list = |key: &str| -> Option<Option<Vec<GhItem>>> {
+        match json.get(key) {
+            None | Some(Json::Null) => Some(None),
+            Some(Json::Arr(entries)) => entries
+                .iter()
+                .map(gh_item_from_cache)
+                .collect::<Option<Vec<_>>>()
+                .map(Some),
+            Some(_) => None,
+        }
+    };
+    Some(GithubSnapshot {
+        status: non_empty_str(json.get("status"))?,
+        repo: non_empty_str(json.get("repo")),
+        prs: list("prs")?,
+        issues: list("issues")?,
+        fetched_at: non_empty_str(json.get("fetched_at")),
+        attempted_at: non_empty_str(json.get("attempted_at")),
+        detail: non_empty_str(json.get("detail")),
+    })
+}
+
+/// Last cached snapshot from `<home>/github.json`. Local file only —
+/// never the network. Missing/corrupt cache is an honest
+/// `unavailable` snapshot with null lists, not an error.
+fn read_github_cache(home: &Path) -> GithubSnapshot {
+    let path = home.join("github.json");
+    if !path.exists() {
+        return GithubSnapshot::unavailable(
+            "no cached GitHub snapshot — run `locus github`",
+        );
+    }
+    let parsed = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| parse_json(&text))
+        .and_then(|json| parse_github_snapshot(&json));
+    parsed.unwrap_or_else(|| {
+        GithubSnapshot::unavailable(
+            "github.json cache unreadable/corrupt — run `locus github` to refresh",
+        )
+    })
+}
+
+/// Snapshot for a refresh where nothing fresh was fetched. Carries
+/// last-known lists over only when they are for the same repo, so
+/// readers can show them labeled with their original `fetched_at`
+/// under the failure status — never as current data.
+fn github_failure_snapshot(
+    old: &GithubSnapshot,
+    repo: Option<&str>,
+    status: &str,
+    detail: String,
+    attempted_at: String,
+) -> GithubSnapshot {
+    let carry = old.repo.as_deref() == repo && (old.prs.is_some() || old.issues.is_some());
+    GithubSnapshot {
+        status: status.to_string(),
+        repo: repo.map(|r| r.to_string()),
+        prs: if carry { old.prs.clone() } else { None },
+        issues: if carry { old.issues.clone() } else { None },
+        fetched_at: if carry { old.fetched_at.clone() } else { None },
+        attempted_at: Some(attempted_at),
+        detail: Some(detail),
+    }
+}
+
+/// Persist the snapshot cache, then best-effort refresh state.json so
+/// mods see it without waiting for the next mutation. A state refresh
+/// failure is reported but does not mask the github result.
+fn persist_github_snapshot(home: &Path, snap: &GithubSnapshot) -> CliResult<()> {
+    ensure_home(home)?;
+    atomic_write(&home.join("github.json"), &format!("{}\n", render_github_json(snap, "")))?;
+    match load_config(home).and_then(|(cfg, _)| write_state(home, &cfg)) {
+        Ok(_) => {}
+        Err(e) => println!("note: state.json not refreshed: {}", e.message),
+    }
+    Ok(())
+}
+
+fn failure_detail(kind: &str, message: &str, stderr: &Option<String>) -> String {
+    match stderr {
+        Some(err) => {
+            let collapsed = err.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("{kind} list: {message} (gh: {collapsed})")
+        }
+        None => format!("{kind} list: {message}"),
+    }
+}
+
 fn cmd_github(home: &Path, args: &Args) -> CliResult<()> {
-    let _ = home;
     if args.help() {
-        println!("usage: locus github [--repo owner/name]\n\nList PRs and issues via the `gh` CLI (bounded, 15s timeout).\nNo token handling: gh uses its own auth.");
+        println!("usage: locus github [--repo owner/name] [--limit N]\n\nList open PRs and issues via the `gh` CLI JSON output (15s timeout\nper list, default limit 20, max 100) and cache the snapshot in\ngithub.json for state.json/mods. No token handling: gh uses its\nown auth (`gh auth login`). Exit 1 when gh is missing,\nunauthenticated, has no repo context, or the query fails.");
         return Ok(());
     }
     if !args.positionals.is_empty() {
         return Err(CliError::usage("github takes no positional arguments"));
     }
-    if let Some(repo) = args.flag("repo") {
-        let ok = repo.split_once('/').is_some_and(|(o, n)| {
-            !o.is_empty()
-                && !n.is_empty()
-                && !repo.contains(char::is_whitespace)
-                && !repo.starts_with('-')
-        });
-        if !ok {
-            return Err(CliError::usage(format!("invalid --repo {repo:?} (expected owner/name)")));
+    let repo = args.flag("repo");
+    if let Some(repo) = repo {
+        if !validate_repo(repo) {
+            return Err(CliError::usage(format!(
+                "invalid --repo {repo:?} (expected owner/name or host/owner/name)"
+            )));
         }
+    }
+    let limit = parse_limit(args.flag("limit"))?;
+    let attempted_at = iso8601_utc(now_unix());
+    let old = read_github_cache(home);
+    match repo {
+        Some(repo) => println!("repo: {repo}"),
+        None => println!("repo: (resolved by gh from current directory)"),
     }
     if which("gh").is_none() {
         println!("github: unavailable (`gh` not on PATH)");
         println!("install hint: https://cli.github.com/ then `gh auth login`");
-        return Err(CliError::runtime("gh unavailable"));
+        let snap = github_failure_snapshot(
+            &old,
+            repo,
+            "unavailable",
+            "`gh` not on PATH — install https://cli.github.com/ then `gh auth login`"
+                .to_string(),
+            attempted_at,
+        );
+        persist_github_snapshot(home, &snap)?;
+        return Err(CliError::runtime("gh unavailable (status: unavailable)"));
     }
-    let opts = RunOptions { timeout: Duration::from_secs(15), max_output_bytes: 256 * 1024 };
-    let mut failed = false;
-    for (label, kind) in [("pull requests", "pr"), ("issues", "issue")] {
-        let mut argv: Vec<String> = vec![
-            kind.into(),
-            "list".into(),
-            "--json".into(),
-            "number,title,state,author".into(),
-            "--limit".into(),
-            "20".into(),
-        ];
-        if let Some(repo) = args.flag("repo") {
-            argv.push("--repo".into());
-            argv.push(repo.to_string());
-        }
-        let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    let prs = fetch_gh_list("pr", repo, limit);
+    let issues = fetch_gh_list("issue", repo, limit);
+    for (label, is_pr, fetch) in [
+        ("pull requests", true, &prs),
+        ("issues", false, &issues),
+    ] {
         println!("== {label} ==");
-        match run_program("gh", &refs, &opts) {
-            Ok(out) if out.success() => {
-                let text = out.stdout_lossy();
-                let text = text.trim();
-                println!("{}", if text.is_empty() || text == "[]" { "(none)" } else { text });
-            }
-            Ok(out) => {
-                failed = true;
-                let err = out.stderr_lossy();
-                println!(
-                    "unavailable: gh {kind} list failed{}: {}",
-                    if out.timed_out { " (timed out)" } else { "" },
-                    err.trim()
-                );
-            }
-            Err(e) => {
-                failed = true;
-                println!("unavailable: could not run gh: {e}");
+        match fetch {
+            GhFetch::Ok(items) => println!("{}", render_gh_items(items, is_pr)),
+            GhFetch::Failed { message, stderr, .. } => {
+                println!("unavailable: {message}");
+                if let Some(err) = stderr {
+                    for line in err.lines() {
+                        println!("  gh: {line}");
+                    }
+                }
             }
         }
     }
-    if failed {
-        Err(CliError::runtime("github query failed (see above)"))
-    } else {
+    let snap = match (prs, issues) {
+        (GhFetch::Ok(prs), GhFetch::Ok(issues)) => GithubSnapshot {
+            status: "ok".into(),
+            repo: repo.map(|r| r.to_string()),
+            prs: Some(prs),
+            issues: Some(issues),
+            fetched_at: Some(attempted_at.clone()),
+            attempted_at: Some(attempted_at),
+            detail: None,
+        },
+        // Partial success: fresh list is kept, the failed one is null
+        // (unknown now) rather than silently mixing in stale data.
+        (GhFetch::Ok(prs), GhFetch::Failed { status, message, stderr }) => GithubSnapshot {
+            status: status.into(),
+            repo: repo.map(|r| r.to_string()),
+            prs: Some(prs),
+            issues: None,
+            fetched_at: Some(attempted_at.clone()),
+            attempted_at: Some(attempted_at),
+            detail: Some(failure_detail("issue", &message, &stderr)),
+        },
+        (GhFetch::Failed { status, message, stderr }, GhFetch::Ok(issues)) => {
+            GithubSnapshot {
+                status: status.into(),
+                repo: repo.map(|r| r.to_string()),
+                prs: None,
+                issues: Some(issues),
+                fetched_at: Some(attempted_at.clone()),
+                attempted_at: Some(attempted_at),
+                detail: Some(failure_detail("pr", &message, &stderr)),
+            }
+        }
+        (
+            GhFetch::Failed { status, message: pr_msg, stderr: pr_err },
+            GhFetch::Failed { message: issue_msg, stderr: issue_err, .. },
+        ) => github_failure_snapshot(
+            &old,
+            repo,
+            status,
+            format!(
+                "{}; {}",
+                failure_detail("pr", &pr_msg, &pr_err),
+                failure_detail("issue", &issue_msg, &issue_err)
+            ),
+            attempted_at,
+        ),
+    };
+    let status = snap.status.clone();
+    persist_github_snapshot(home, &snap)?;
+    if status == "ok" {
         Ok(())
+    } else {
+        Err(CliError::runtime(format!(
+            "github query failed (status: {status}; see above)"
+        )))
     }
 }
 
@@ -2013,7 +2681,7 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
 
 fn cmd_state(home: &Path, args: &Args) -> CliResult<()> {
     if args.help() {
-        println!("usage: locus state\n\nRewrite state.json from config + tasks + inbox + memory counts.");
+        println!("usage: locus state\n\nRewrite state.json from config + tasks + inbox + memory counts\n+ cached github snapshot (github.json). Never touches the network;\nrun `locus github` to refresh GitHub data.");
         return Ok(());
     }
     if !args.positionals.is_empty() {
@@ -2047,7 +2715,7 @@ commands:
   memory add|search|export-core|backup|restore|consolidate
   board | kanban        task views grouped by state
   summary               real counts; tokens unavailable
-  github [--repo o/n]   PRs/issues via gh
+  github [--repo o/n] [--limit N]  open PRs/issues via gh (refreshes cache)
   launch [--agent ID] [--headless --prompt P]
   state                 rewrite state.json snapshot
   version
@@ -2070,6 +2738,15 @@ fn run(argv: &[String]) -> CliResult<()> {
     }
     let cmd = rest.first().map(|s| s.as_str()).unwrap_or("");
     let tail: Vec<String> = rest.iter().skip(1).cloned().collect();
+    // Serialize short mutating commands across processes (see HomeLock).
+    // --help variants are read-only and must not block on the lock.
+    let _home_lock = if matches!(cmd, "task" | "inbox" | "memory" | "state")
+        && !tail.iter().any(|a| a == "--help" || a == "-h")
+    {
+        Some(acquire_home_lock(&resolve_home(explicit_home.as_deref())?)?)
+    } else {
+        None
+    };
     match cmd {
         "" | "--help" | "-h" | "help" => {
             if cmd == "help" && !tail.is_empty() {
@@ -2102,7 +2779,7 @@ fn run(argv: &[String]) -> CliResult<()> {
         "board" => cmd_board(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &[], &[])?, false),
         "kanban" => cmd_board(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &[], &[])?, true),
         "summary" => cmd_summary(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &[], &[])?),
-        "github" => cmd_github(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &["repo"], &[])?),
+        "github" => cmd_github(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &["repo", "limit"], &[])?),
         "launch" => cmd_launch(
             &resolve_home(explicit_home.as_deref())?,
             &parse_args(&tail, &["agent", "prompt", "timeout"], &["headless"])?,
@@ -2224,7 +2901,14 @@ mod tests {
     #[test]
     fn state_json_schema_fields() {
         let cfg = Config::default_locus();
-        let text = render_state(&cfg, &[], &[], None, 1_700_000_000);
+        let text = render_state(
+            &cfg,
+            &[],
+            &[],
+            None,
+            &GithubSnapshot::unavailable("no cached GitHub snapshot"),
+            1_700_000_000,
+        );
         let json = parse_json(&text).expect("state.json must be valid JSON");
         assert_eq!(json.get("schema_version").unwrap().as_num(), Some(1.0));
         assert_eq!(
@@ -2241,6 +2925,12 @@ mod tests {
         // No fabricated metrics.
         assert!(usage.get("tokens_total").is_none());
         assert!(usage.get("cost_usd").is_none());
+        // Additive github section: unavailable, lists null (not []).
+        let github = json.get("github").unwrap();
+        assert_eq!(github.get("status").unwrap().as_str(), Some("unavailable"));
+        assert_eq!(github.get("prs"), Some(&Json::Null));
+        assert_eq!(github.get("issues"), Some(&Json::Null));
+        assert_eq!(github.get("fetched_at"), Some(&Json::Null));
     }
 
     #[test]
@@ -2259,5 +2949,193 @@ mod tests {
         );
         // Every require_for_* = true gate is present (10 sensitive kinds).
         assert_eq!(cfg.approvals.require_approval.len(), 10);
+    }
+
+    // Fixtures are SYNTHETIC: gh in the dev VM is unauthenticated
+    // (exit 4, even for a public repo), so no real capture exists.
+    // Field names/shapes follow `gh pr/issue list --help` (2.102.0);
+    // author/labels use gh's object form, which the parser also
+    // accepts as bare strings.
+    const PR_FIXTURE: &str = r#"[
+      {"number": 12, "title": "Fix \"quoted\" title", "state": "OPEN",
+       "author": {"login": "octocat", "name": "The Octocat"},
+       "url": "https://github.com/owner/name/pull/12",
+       "updatedAt": "2026-12-31T01:02:03Z", "isDraft": true,
+       "reviewDecision": "APPROVED"},
+      {"number": 9, "title": "WIP", "state": "OPEN", "author": null,
+       "url": "https://github.com/owner/name/pull/9",
+       "updatedAt": "2026-12-30T00:00:00Z", "isDraft": false,
+       "reviewDecision": ""}
+    ]"#;
+    const ISSUE_FIXTURE: &str = r#"[
+      {"number": 3, "title": "Bug report", "state": "OPEN",
+       "author": {"login": "hubot"},
+       "url": "https://github.com/owner/name/issues/3",
+       "updatedAt": "2026-12-31T04:05:06Z",
+       "labels": [{"name": "bug"}, {"name": "help wanted"}]},
+      {"number": 4, "title": "No labels", "state": "OPEN",
+       "author": "someone", "url": null, "updatedAt": null, "labels": []}
+    ]"#;
+
+    #[test]
+    fn gh_parse_pr_and_issue_fixtures() {
+        let prs = parse_gh_items(PR_FIXTURE, true).unwrap();
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].number, 12);
+        assert_eq!(prs[0].title, "Fix \"quoted\" title");
+        assert_eq!(prs[0].author.as_deref(), Some("octocat"));
+        assert_eq!(prs[0].is_draft, Some(true));
+        assert_eq!(prs[0].review_decision.as_deref(), Some("APPROVED"));
+        assert_eq!(prs[0].labels, None); // not fetched for PRs
+        assert_eq!(prs[1].author, None);
+        assert_eq!(prs[1].is_draft, Some(false));
+        assert_eq!(prs[1].review_decision, None); // "" = no decision
+
+        let issues = parse_gh_items(ISSUE_FIXTURE, false).unwrap();
+        assert_eq!(
+            issues[0].labels,
+            Some(vec!["bug".to_string(), "help wanted".to_string()])
+        );
+        assert_eq!(issues[0].is_draft, None);
+        assert_eq!(issues[1].author.as_deref(), Some("someone"));
+        assert_eq!(issues[1].url, None);
+        assert_eq!(issues[1].labels, Some(vec![])); // fetched, none
+
+        // Empty list is valid data, distinct from unavailable.
+        assert_eq!(parse_gh_items("[]", true).unwrap(), vec![]);
+        // Malformed output is an error, never fabricated items.
+        assert!(parse_gh_items("not json", true).is_err());
+        assert!(parse_gh_items(r#"{"number": 1}"#, true).is_err());
+        assert!(parse_gh_items(r#"[{"title": "no number"}]"#, true).is_err());
+        assert!(parse_gh_items(r#"[{"number": 1}]"#, false).is_err());
+    }
+
+    #[test]
+    fn gh_render_items_and_empty() {
+        let prs = parse_gh_items(PR_FIXTURE, true).unwrap();
+        let text = render_gh_items(&prs, true);
+        assert!(text.contains("#12 [OPEN, draft, review: APPROVED]"), "{text}");
+        assert!(text.contains("— @octocat, updated 2026-12-31T01:02:03Z"), "{text}");
+        assert!(text.contains("    https://github.com/owner/name/pull/12"), "{text}");
+        assert!(text.contains("#9 [OPEN] WIP — author unavailable"), "{text}");
+        let issues = parse_gh_items(ISSUE_FIXTURE, false).unwrap();
+        let text = render_gh_items(&issues, false);
+        assert!(text.contains("labels: bug, help wanted"), "{text}");
+        assert_eq!(render_gh_items(&[], true), "(none — no open pull requests)");
+        assert_eq!(render_gh_items(&[], false), "(none — no open issues)");
+    }
+
+    #[test]
+    fn gh_failure_classification() {
+        // Exact stderr captured in the dev VM (gh 2.102.0, exit 4).
+        let unauth = "To get started with GitHub CLI, please run:  gh auth login\n\
+                      Alternatively, populate the GH_TOKEN environment variable \
+                      with a GitHub API authentication token.";
+        assert_eq!(classify_gh_failure(unauth, Some(4), false).0, "unauthenticated");
+        // Exit 4 alone (gh help exit-codes) also means auth required.
+        assert_eq!(classify_gh_failure("", Some(4), false).0, "unauthenticated");
+        assert_eq!(
+            classify_gh_failure("failed to determine base repo: no git remotes found", Some(1), false).0,
+            "no_repo"
+        );
+        assert_eq!(
+            classify_gh_failure("dial tcp: lookup api.github.com: no such host", Some(1), false).0,
+            "network"
+        );
+        assert_eq!(classify_gh_failure("", None, true).0, "unavailable");
+        assert_eq!(
+            classify_gh_failure("HTTP 404: Not Found", Some(1), false).0,
+            "error"
+        );
+    }
+
+    #[test]
+    fn gh_snapshot_json_roundtrip_and_null_vs_empty() {
+        let snap = GithubSnapshot {
+            status: "ok".into(),
+            repo: Some("owner/name".into()),
+            prs: Some(parse_gh_items(PR_FIXTURE, true).unwrap()),
+            issues: Some(vec![]),
+            fetched_at: Some("2026-12-31T03:00:00+00:00".into()),
+            attempted_at: Some("2026-12-31T03:00:00+00:00".into()),
+            detail: None,
+        };
+        let text = render_github_json(&snap, "");
+        let json = parse_json(&text).expect("github snapshot must be valid JSON");
+        assert_eq!(json.get("issues"), Some(&Json::Arr(vec![])));
+        assert_eq!(parse_github_snapshot(&json), Some(snap));
+
+        let unavailable = GithubSnapshot::unavailable("no cached GitHub snapshot");
+        let json = parse_json(&render_github_json(&unavailable, "  ")).unwrap();
+        assert_eq!(json.get("prs"), Some(&Json::Null));
+        assert_eq!(json.get("repo"), Some(&Json::Null));
+        assert_eq!(parse_github_snapshot(&json), Some(unavailable));
+    }
+
+    #[test]
+    fn gh_failure_snapshot_carries_last_known_same_repo_only() {
+        let old = GithubSnapshot {
+            status: "ok".into(),
+            repo: Some("owner/name".into()),
+            prs: Some(parse_gh_items(PR_FIXTURE, true).unwrap()),
+            issues: Some(vec![]),
+            fetched_at: Some("2026-12-31T03:00:00+00:00".into()),
+            attempted_at: Some("2026-12-31T03:00:00+00:00".into()),
+            detail: None,
+        };
+        let failed = github_failure_snapshot(
+            &old,
+            Some("owner/name"),
+            "network",
+            "pr list: network failure".into(),
+            "2026-12-31T04:00:00+00:00".into(),
+        );
+        assert_eq!(failed.status, "network");
+        assert_eq!(failed.prs, old.prs); // last-known, labeled by status
+        assert_eq!(failed.fetched_at.as_deref(), Some("2026-12-31T03:00:00+00:00"));
+        assert_eq!(failed.attempted_at.as_deref(), Some("2026-12-31T04:00:00+00:00"));
+
+        // Different repo: never carry another repo's data over.
+        let other = github_failure_snapshot(
+            &old,
+            Some("other/repo"),
+            "network",
+            "x".into(),
+            "2026-12-31T04:00:00+00:00".into(),
+        );
+        assert_eq!(other.prs, None);
+        assert_eq!(other.fetched_at, None);
+    }
+
+    #[test]
+    fn gh_cache_missing_and_corrupt_are_unavailable() {
+        let home = temp_home("github-cache");
+        let snap = read_github_cache(&home);
+        assert_eq!(snap.status, "unavailable");
+        assert_eq!(snap.prs, None);
+        std::fs::write(home.join("github.json"), "{corrupt").unwrap();
+        let snap = read_github_cache(&home);
+        assert_eq!(snap.status, "unavailable");
+        assert!(snap.detail.unwrap().contains("corrupt"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn gh_repo_and_limit_validation() {
+        assert!(validate_repo("owner/name"));
+        assert!(validate_repo("github.com/owner/name"));
+        assert!(validate_repo("daffa-aditya-p/locus"));
+        assert!(!validate_repo("owner"));
+        assert!(!validate_repo("owner/"));
+        assert!(!validate_repo("/name"));
+        assert!(!validate_repo("owner/name/extra/parts"));
+        assert!(!validate_repo("-owner/name"));
+        assert!(!validate_repo("owner/na me"));
+        assert_eq!(parse_limit(None).unwrap(), 20);
+        assert_eq!(parse_limit(Some("1")).unwrap(), 1);
+        assert_eq!(parse_limit(Some("100")).unwrap(), 100);
+        assert_eq!(parse_limit(Some("0")).unwrap_err().code, 2);
+        assert_eq!(parse_limit(Some("101")).unwrap_err().code, 2);
+        assert_eq!(parse_limit(Some("many")).unwrap_err().code, 2);
     }
 }
