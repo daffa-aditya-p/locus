@@ -712,7 +712,10 @@ fn snapshot_merge_dir_replaced_by_symlink_refused() {
     std::os::unix::fs::symlink(&outside, src.join("sub")).unwrap();
 
     let out = run(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
-    assert!(!out.status.success(), "merge lewat symlink pengganti diterima");
+    assert!(
+        !out.status.success(),
+        "merge lewat symlink pengganti diterima"
+    );
     assert_eq!(
         std::fs::read_to_string(outside.join("f.txt")).unwrap(),
         "asli\n",
@@ -742,7 +745,10 @@ fn snapshot_merge_delete_through_symlinked_parent_refused() {
     std::os::unix::fs::symlink(&outside, src.join("sub")).unwrap();
 
     let out = run(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
-    assert!(!out.status.success(), "delete lewat symlink parent diterima");
+    assert!(
+        !out.status.success(),
+        "delete lewat symlink parent diterima"
+    );
     assert!(outside.join("f.txt").exists(), "file luar terhapus merge");
 }
 
@@ -778,7 +784,10 @@ fn snapshot_merge_hardlinked_source_does_not_touch_victim() {
 fn edit_metadata(home: &Path, from: &str, to: &str) {
     let path = home.join("worktrees.toml");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains(from), "metadata tidak berisi {from:?}: {text}");
+    assert!(
+        text.contains(from),
+        "metadata tidak berisi {from:?}: {text}"
+    );
     std::fs::write(&path, text.replacen(from, to, 1)).unwrap();
 }
 
@@ -928,7 +937,10 @@ fn snapshot_mode_only_change_counted_and_merged() {
     std::fs::set_permissions(snap.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let status = ok(&home, &["worktree", "status", "--task", "t-1"]);
-    assert!(status.contains("dirty=1"), "mode-only tidak terlihat: {status}");
+    assert!(
+        status.contains("dirty=1"),
+        "mode-only tidak terlihat: {status}"
+    );
     let remove = run(&home, &["worktree", "remove", "--task", "t-1"]);
     assert!(!remove.status.success(), "remove membuang mode-only senyap");
 

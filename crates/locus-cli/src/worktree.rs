@@ -268,9 +268,7 @@ fn load_records(home: &Path) -> CliResult<Vec<Record>> {
 /// dibuat `create`, branch wajib `locus/<task>`, dan field lain
 /// wajib berbentuk seperti yang ditulis create.
 fn validate_record(home: &Path, record: &Record) -> Result<(), String> {
-    let home_base = home
-        .canonicalize()
-        .unwrap_or_else(|_| home.to_path_buf());
+    let home_base = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     let expected = home_base
         .join(if record.kind == "git" {
             "worktrees"
@@ -534,6 +532,7 @@ impl Sha256 {
     }
 }
 
+#[cfg(test)]
 fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -698,13 +697,18 @@ struct Manifest {
     dirs: Option<Vec<String>>,
 }
 
+/// (rel path, sha256, ukuran, mode) satu entri manifest.
+type ManifestEntry = (String, String, u64, Option<u32>);
+
 fn save_manifest(
     home: &Path,
     task: &str,
-    files: &[(String, String, u64, Option<u32>)],
+    files: &[ManifestEntry],
     dirs: &[String],
 ) -> CliResult<()> {
-    let mut out = String::from("# LOCUS snapshot originals (path + sha256 + size + mode + dirs)\nversion = 2\n");
+    let mut out = String::from(
+        "# LOCUS snapshot originals (path + sha256 + size + mode + dirs)\nversion = 2\n",
+    );
     for (rel, hash, size, mode) in files {
         out.push_str("\n[[files]]\n");
         out.push_str(&format!("path = {}\n", toml_quote(rel)));
@@ -1000,8 +1004,12 @@ fn copy_via_temp_rename(from: &Path, dest_dir: &Path, file_name: &str) -> CliRes
             .map_err(|e| io_err(&format!("sync {}", tmp.display()), e))?;
         drop(dst);
         let dest = dest_dir.join(file_name);
-        std::fs::rename(&tmp, &dest)
-            .map_err(|e| io_err(&format!("rename {} -> {}", tmp.display(), dest.display()), e))
+        std::fs::rename(&tmp, &dest).map_err(|e| {
+            io_err(
+                &format!("rename {} -> {}", tmp.display(), dest.display()),
+                e,
+            )
+        })
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -1175,7 +1183,7 @@ fn create_inner(home: &Path, task: &str, cwd: &Path, base_ref: Option<&str>) -> 
                     SNAPSHOT_EXCLUDED.join(", ")
                 )));
             }
-            let copy = (|| -> CliResult<Vec<(String, String, u64, Option<u32>)>> {
+            let copy = (|| -> CliResult<Vec<ManifestEntry>> {
                 std::fs::create_dir_all(&dest)
                     .map_err(|e| io_err(&format!("create {}", dest.display()), e))?;
                 for dir in &walk.dirs {
@@ -1782,9 +1790,7 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
                 Some((p, f)) => (p, f),
                 None => ("", rel.as_str()),
             };
-            if symlinked_parent(&record.path, rel).is_some()
-                || is_symlink(&record.path.join(rel))
-            {
+            if symlinked_parent(&record.path, rel).is_some() || is_symlink(&record.path.join(rel)) {
                 return Err(CliError::runtime(format!(
                     "{rel}: snapshot path became a symlink; refusing"
                 )));
@@ -1850,7 +1856,7 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
     // Manifest baru = keadaan snapshot sekarang, supaya merge
     // berikutnya membandingkan dari titik ini.
     let walk = walk_snapshot(&record.path, SNAPSHOT_WALK_MAX_FILES)?;
-    let manifest: Vec<(String, String, u64, Option<u32>)> = walk
+    let manifest: Vec<ManifestEntry> = walk
         .files
         .iter()
         .map(|(rel, size)| {
@@ -1931,8 +1937,7 @@ fn remove_isolation(home: &Path, record: &Record, force: bool) -> CliResult<()> 
                 )
                 .map(|out| {
                     out.lines().any(|l| {
-                        l.strip_prefix("worktree ")
-                            == Some(record.path.to_string_lossy().as_ref())
+                        l.strip_prefix("worktree ") == Some(record.path.to_string_lossy().as_ref())
                     })
                 })
                 .unwrap_or(false)
@@ -2205,7 +2210,16 @@ mod tests {
 
     #[test]
     fn task_id_sanitization_rejects_traversal() {
-        for good in ["t-1", "task_2", "a.b-c", "A9", "COM0", "COM10", "console", "auxiliary"] {
+        for good in [
+            "t-1",
+            "task_2",
+            "a.b-c",
+            "A9",
+            "COM0",
+            "COM10",
+            "console",
+            "auxiliary",
+        ] {
             assert!(validate_task_id(good).is_ok(), "{good}");
         }
         for bad in [
@@ -2246,10 +2260,7 @@ mod tests {
         // blok SHA-256 (64 byte): hasil streaming wajib sama dengan
         // hash sekali jalan.
         let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
-        let path = std::env::temp_dir().join(format!(
-            "locus-hash-test-{}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("locus-hash-test-{}", std::process::id()));
         std::fs::write(&path, &data).unwrap();
         let streamed = hash_file(&path).unwrap();
         let _ = std::fs::remove_file(&path);
