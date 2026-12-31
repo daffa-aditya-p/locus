@@ -18,8 +18,14 @@ fn spec(program: &str, args: Vec<String>) -> CommandSpec {
 /// setelah spawn; di-clamp ke MAX_RUN_TIMEOUT dan proses selesai normal.
 #[test]
 fn rev06_huge_timeout_via_api_does_not_panic() {
+    // sh tidak ada di PATH windows-latest; cmd /C setara untuk echo.
+    let (prog, args) = if cfg!(windows) {
+        ("cmd", vec!["/C".into(), "echo halo".into()])
+    } else {
+        ("sh", vec!["-c".into(), "echo halo".into()])
+    };
     let out = run_command_spec(
-        &spec("sh", vec!["-c".into(), "echo halo".into()]),
+        &spec(prog, args),
         &RunOptions {
             timeout: Duration::from_secs(u64::MAX),
             max_output_bytes: 1024,
