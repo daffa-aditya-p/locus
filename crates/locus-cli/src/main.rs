@@ -1816,6 +1816,60 @@ fn open_memory(home: &Path) -> CliResult<MemoryStore> {
         .map_err(|e| CliError::runtime(format!("memory.db: {e}")))
 }
 
+/// Read-only open: `None` when memory.db does not exist yet, without
+/// creating home/db as a side effect of a query (QA-AG-05).
+fn open_memory_existing(home: &Path) -> CliResult<Option<MemoryStore>> {
+    let db = home.join("memory.db");
+    if !db.exists() {
+        return Ok(None);
+    }
+    MemoryStore::open(&db)
+        .map(Some)
+        .map_err(|e| CliError::runtime(format!("memory.db: {e}")))
+}
+
+/// Validate + normalize a namespace against the roster (QA-AG-04:
+/// `agent:nobody`, bare `nobody`, and `bogus:thing` used to be
+/// silently created, polluting namespaces no agent can ever read).
+fn validated_namespace(home: &Path, ns_raw: &str) -> CliResult<String> {
+    let (cfg, _) = load_config(home)?;
+    let ns = ns_raw.trim();
+    let roster = cfg
+        .agents
+        .iter()
+        .map(|a| a.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ns == "shared" || ns == "global" {
+        return Ok(ns.to_string());
+    }
+    if let Some(id) = ns.strip_prefix("agent:") {
+        if cfg.agent(id).is_some() {
+            return Ok(ns.to_string());
+        }
+        return Err(CliError::runtime(format!(
+            "unknown agent {id:?} in namespace {ns:?} (roster: {roster})"
+        )));
+    }
+    if let Some(name) = ns.strip_prefix("workspace:") {
+        if !name.trim().is_empty() {
+            return Ok(ns.to_string());
+        }
+        return Err(CliError::usage("workspace namespace requires a name: workspace:<name>"));
+    }
+    if ns.contains(':') {
+        return Err(CliError::usage(format!(
+            "invalid namespace {ns:?} (shared | global | agent:<id> | workspace:<name>)"
+        )));
+    }
+    if cfg.agent(ns).is_some() {
+        return Ok(locus_memory::agent_namespace(ns));
+    }
+    Err(CliError::runtime(format!(
+        "unknown agent {ns:?} (bare namespace means agent:<id>; roster: {roster})"
+    )))
+}
+
 fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
     match sub {
@@ -1838,7 +1892,7 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             let title = args.flag("title").filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| CliError::usage("memory add requires --title T"))?;
             let body = args.flag("body").ok_or_else(|| CliError::usage("memory add requires --body B"))?;
-            let ns = normalize_namespace(ns_raw);
+            let ns = validated_namespace(home, ns_raw)?;
             let store = open_memory(home)?;
             let mut entry = NewEntry::new(&ns, title, body, "cli", "locus-cli memory add", Trust::User)
                 .pinned(args.has("pinned"));
@@ -1897,7 +1951,10 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                     v
                 }
             };
-            let store = open_memory(home)?;
+            let Some(store) = open_memory_existing(home)? else {
+                println!("no matches");
+                return Ok(());
+            };
             let refs: Vec<&str> = namespaces.iter().map(|s| s.as_str()).collect();
             let hits = store.search(&query, &refs, limit)
                 .map_err(|e| CliError::runtime(format!("memory search: {e}")))?;
@@ -1926,7 +1983,18 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                 return Ok(());
             }
             let agent = &one_positional(&args, "memory export-core")?;
-            let store = open_memory(home)?;
+            let (cfg, _) = load_config(home)?;
+            if cfg.agent(agent).is_none() {
+                return Err(CliError::runtime(format!(
+                    "unknown agent {agent:?} (roster: {})",
+                    cfg.agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>().join(", ")
+                )));
+            }
+            let Some(store) = open_memory_existing(home)? else {
+                return Err(CliError::runtime(
+                    "memory.db unavailable (not initialized — run `locus init`)",
+                ));
+            };
             let md = store.export_core_markdown(agent)
                 .map_err(|e| CliError::runtime(format!("memory export-core: {e}")))?;
             print!("{md}");
@@ -1942,7 +2010,11 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                 return Ok(());
             }
             let path = &one_positional(&args, "memory backup")?;
-            let store = open_memory(home)?;
+            let Some(store) = open_memory_existing(home)? else {
+                return Err(CliError::runtime(
+                    "memory.db unavailable (not initialized — run `locus init`)",
+                ));
+            };
             store.backup_to(path).map_err(|e| CliError::runtime(format!("memory backup: {e}")))?;
             println!("memory backup written: {path}");
             Ok(())
@@ -1975,7 +2047,7 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             }
             let ns_raw = args.flag("namespace")
                 .ok_or_else(|| CliError::usage("memory consolidate requires --namespace NS"))?;
-            let ns = normalize_namespace(ns_raw);
+            let ns = validated_namespace(home, ns_raw)?;
             let store = open_memory(home)?;
             let report = store.consolidate(&ns)
                 .map_err(|e| CliError::runtime(format!("memory consolidate: {e}")))?;
@@ -2996,9 +3068,20 @@ fn run(argv: &[String]) -> CliResult<()> {
     let tail: Vec<String> = rest.iter().skip(1).cloned().collect();
     // Serialize short mutating commands across processes (see HomeLock).
     // --help variants are read-only and must not block on the lock.
-    let _home_lock = if matches!(cmd, "task" | "inbox" | "memory" | "state")
-        && !tail.iter().any(|a| a == "--help" || a == "-h")
-    {
+    // Only mutating subcommands take the lock (acquiring it creates
+    // the home dir, so read-only queries like `memory search` before
+    // `init` must not create anything — QA-AG-05).
+    let mutating = match cmd {
+        "task" => matches!(tail.first().map(|s| s.as_str()), Some("add" | "done" | "cancel")),
+        "inbox" => matches!(tail.first().map(|s| s.as_str()), Some("add" | "resolve")),
+        "memory" => matches!(
+            tail.first().map(|s| s.as_str()),
+            Some("add" | "restore" | "consolidate")
+        ),
+        "state" => true,
+        _ => false,
+    };
+    let _home_lock = if mutating && !tail.iter().any(|a| a == "--help" || a == "-h") {
         Some(acquire_home_lock(&resolve_home(explicit_home.as_deref())?)?)
     } else {
         None
