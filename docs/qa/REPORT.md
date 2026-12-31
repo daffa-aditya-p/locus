@@ -81,9 +81,31 @@ P3s recorded in BUGS.md (duplicate-start manual edit, --help lock
 skip, search --all-namespaces scope, config typo silence, watchdog
 pid-reuse window, backup rename fallback race, no dir fsync).
 
+## Round 3 (2026-12-31, base 2ba6e2e)
+
+6 parallel fixers in isolated worktrees, integrated by cherry-pick
+(13 commits incl. merge fix), suite 206→271 passed 0 failed 1 ignored,
+clippy 0. Closed: QA-AG-11 verifier gate (`locus verify`: claimed
+files must be git-changed, declared test command rerun by verifier
+under --approve, fake claim/files/output/test-report rejected in real
+git fixtures; `task done` needs latest PASS or marked
+--force-unverified); CORE-X1 same-repo isolation (per-task worktree /
+bounded snapshot, merge-back --approve with conflict pre-check,
+`launch --isolate`); memory budgets wired into headless launch
+(2048/4096 enforced on rendered block, provenance, redaction,
+namespace scope, --no-memory; export-core budget too); Windows lock
+stale-claim race (atomic rename claim + ownership token) and PATHEXT
+(env order, .com, .cmd/.bat shim spawn) — Windows compile still
+awaits CI, no target in VM; PERF-02 parallel probe (doctor hang
+30.06→5.11s, launch --timeout is probe+run total 15→5.09s, github
+30→15.02s); QA-MEM-11 two-phase FTS search (100k common-word p50
+109.3→96-103ms same corpus; exact-bm25 floor ~90-96ms, schema
+unchanged after detail=column etc. measured worse). BLOCKED items
+unchanged: authenticated engines, Herdr visual, gh success, laptop
+numbers. Independent review of round 3 follows integration.
+
 ## Blockers / next
 
 Authenticated engine + gh, Herdr GUI, laptop measurements, Windows
-machine. Design decisions: verifier gate for task done, same-repo
-worktree isolation, memory retrieve wiring into launch, age CLI,
-inbox sender. Laptop checklist in LIMITATIONS.md.
+machine. Design decisions: age CLI, inbox sender. (Verifier gate, worktree
+isolation, memory launch wiring done round 3.) Laptop checklist in LIMITATIONS.md.

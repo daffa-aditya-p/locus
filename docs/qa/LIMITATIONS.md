@@ -1,17 +1,20 @@
 # QA limitations — not proven (2026-12-31)
 - No authenticated engine (codex unauth 401 loop; agy/opencode absent;
   gh unauth). Worker fixture work BLOCKED; mocks fault-injection only.
-- No autonomous Michie; false done-summary accepted (no verifier).
-- Same-repo workers share cwd, no worktree/snapshot isolation.
-- Memory budgets not wired into launch prompt (retrieve_for unused by CLI).
+- No autonomous Michie. Verifier gate checks evidence consistency
+  (files changed, test rerun), not semantic correctness; a worker can
+  change the wrong file and declare a weak test.
+- Worktree merge needs git >=2.38 (merge-tree) + configured identity;
+  snapshot caps 5k files/256MiB, non-UTF8 paths refused.
+- Memory injection headless-only; interactive launch injects nothing.
 - Herdr visual/keyboard BLOCKED headless; screenshot unimplemented.
-- Windows/macOS CI-only; Windows lock race, PATHEXT, no PDEATHSIG
-  equivalent; new CI jobs not yet run on GitHub.
+- Windows/macOS CI-only; lock race/PATHEXT fixed round3 but Windows
+  compile unproven until CI; no PDEATHSIG equivalent.
 - CLI principal=user: --approve/--yes are self-asserted flags, not
   per-agent authentication; malicious process as user can pass them.
 - Pre-redaction memory DBs may hold plaintext secrets; rotate.
 - VM numbers upper bounds; laptop idle target unmeasured; common-word
-  FTS 162ms@100k, sequential probe timeouts, add fsync floor OPEN.
+  FTS ~96-103ms@100k at exact-bm25 floor, add fsync floor OPEN.
 - age backup API-only (no CLI); inbox no sender; FTS keyword only
   (no fuzzy/phrase/supersede); interactive engine no controlling tty;
   mock-probe test flake under parallel load (pre-existing).

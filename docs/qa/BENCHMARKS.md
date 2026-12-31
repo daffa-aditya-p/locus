@@ -19,5 +19,9 @@ insert ~590-658/s single, add_batch 10,779/s; DB 632B/entry@100k
 
 Core: 2000 chain insert 97.5s->0.19s; property 12k ops; flood 10k
 ordered; lifecycle 1000 cycles dormant 0 slots.
-Timeouts OPEN: doctor hang 30.1s, github 30.0s, launch --timeout 5
-took 15.0s (probe outside timeout).
+Timeouts round3 FIXED: parallel probe_all, per-engine total budget,
+launch --timeout = probe+run. Measured fake-hang: doctor 30.06→5.11s,
+launch --timeout 5: 15→5.09s, github 30→15.02s.
+FTS round3: two-phase search; same-corpus 100k common-word p50
+109.3→96-103ms (old-SQL A/B in-process 101-110ms), retrieve_for
+109.7→96-103ms; exact bm25 floor ~90-96ms over 90k matches.

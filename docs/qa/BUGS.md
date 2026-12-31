@@ -46,8 +46,12 @@ completion resurrection (explicit Task.completed, breaking struct
 literal API), insert bypass, duplicate-open, cubic insert
 97.5s→0.19s@2000, coordinator normalization, message 64KiB cap,
 dep validation/token saturating. Property 12k ops pass;
-multi-process 50/50. CORE-X1 same-repo isolation FAILED/OPEN
-(no worktree/snapshot). Over-cap tasks.toml brick FIXED self-repair.
+multi-process 50/50. CORE-X1 same-repo isolation FIXED round3: per-task git worktree
+(branch locus/<task>, merge-back --approve with merge-tree conflict
+pre-check, source untouched on conflict) or bounded snapshot fallback
+for non-git dirs (5k files/256MiB cap, SHA-256 manifest, two-sided
+conflict refusal); `launch --isolate` (requires --task, created only
+after approval). Over-cap tasks.toml brick FIXED self-repair.
 
 ## Memory
 | ID | Sev | Bug | Status |
@@ -56,7 +60,7 @@ multi-process 50/50. CORE-X1 same-repo isolation FAILED/OPEN
 | QA-MEM-02/REV-02 | P1 | secrets plaintext; redaction missed AWS_/OPENAI_ env, JSON, URL userinfo, JWT, Basic, sk_live, ASIA, unicode İ/K index bug | FIXED rewritten ASCII-scan redaction, raw-DB test 20 formats; old DBs not scrubbed |
 | QA-MEM-03 | P1 | fake-schema restore destroyed live DB | FIXED validate+temp-rename |
 | QA-MEM-04..10 | P2/P3 | silent truncation, consolidate trust, external pin, import partial, ns mismatch, emoji tokens, long query token | FIXED |
-| QA-MEM-11 | P2 | insert 590/s; common-word 100k p50 162ms | PARTIAL add_batch 10779/s; bm25 latency OPEN |
+| QA-MEM-11 | P2 | insert 590/s; common-word 100k p50 162ms | PARTIAL add_batch 10779/s; round3 two-phase search (rank ids, snippet only top-k) + cache/mmap pragmas: 109→96-103ms p50 same-corpus A/B, exact-bm25 floor ~90-96ms over 90k matches; detail=column/covering-index/UNINDEXED measured worse, schema unchanged. Below floor needs approximate ranking (rejected) |
 | QA-MEM-12/14 | P3 | phrase=OR, no fuzzy, contradiction older wins, giant entry skipped | OPEN/PARTIAL design |
 | QA-MEM-13 | P3 | by-id no namespace check | FIXED *_in API, old API trusted-only documented |
 
@@ -71,8 +75,13 @@ FIXED; cancel token + parser error caps FIXED. Real codex unauth:
 QA-HER-01 schema999/future-ts FIXED; 02 inspector wrong agent FIXED;
 03-07 install/measure/shellcheck FIXED; 08/09 CI assets job, SHA pins,
 cache split, persist-credentials false, space/unicode smoke FIXED
-(not yet run on GitHub); 10 docs FIXED. OPEN: Windows lock stale-claim
-race P1, PATHEXT gaps, mods hardcode ~/.locus. Herdr real headless
+(not yet run on GitHub); 10 docs FIXED. Round3: Windows lock stale-claim race FIXED (atomic rename claim +
+ownership token, content+mtime verify, restore on mismatch; drop
+removes only own token incl. worker slots), PATHEXT FIXED (env order
+parsed, .com, spawn resolves .cmd/.bat shims; empty PATH entry not
+cwd, deliberate). Not yet compile-proven on Windows (no target in VM;
+CI is the proof). OPEN: mods hardcode ~/.locus; memory find_age still
+hardcoded ext list. Herdr real headless
 VERIFIED; screenshot BLOCKED.
 
 ## Reliability / performance
@@ -80,13 +89,14 @@ REL-01 restore atomic FIXED; 03 restore overwrite FIXED; 04 backup
 0-byte brick FIXED; 06 read-only PARTIAL (memory search/export still
 exit 1, no read-only open); 07/08 doctor/config honesty FIXED;
 09/10 state-dir/tmp FIXED, fsync PARTIAL; 11 age CLI OPEN;
-PERF-01 quadratic task FIXED O(n); PERF-02 sequential 30s timeouts
-OPEN; PERF-03 memory open 21.6→2.2ms PARTIAL fsync floor.
+PERF-01 quadratic task FIXED O(n); PERF-02 sequential 30s timeouts FIXED round3 (probe_all parallel,
+per-engine total budget, launch --timeout = probe+run total, github
+pr/issue parallel; doctor hang 30.1→5.1s measured); PERF-03 memory open 21.6→2.2ms PARTIAL fsync floor.
 
 ## Reviewer P3 debt (OPEN)
 REV-08 duplicate-open manual edit startable; core pub-field fake
 completed; REV-09 --help substring lock skip, init/github unlocked;
 REV-10 --all-namespaces misses workspace:*/removed agents, config
-typo keys silent, budget config not wired to export-core;
+typo keys silent; budget config wired to export-core + launch round3;
 REV-11 watchdog pid-reuse window, close() to OPEN_MAX;
 REV-12 backup rename fallback race, atomic_write no dir fsync.
