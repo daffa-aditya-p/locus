@@ -1574,6 +1574,7 @@ fn render_state(
     mem: Option<&(usize, BTreeMap<String, usize>)>,
     github: &GithubSnapshot,
     updated_at_unix: i64,
+    live_agents: &[String],
 ) -> String {
     let mut out = String::from("{\n");
     out.push_str("  \"schema_version\": 1,\n");
@@ -1593,7 +1594,15 @@ fn render_state(
         let current = tasks.iter().find(|r| {
             r.task.assignee.as_deref() == Some(a.id.as_str()) && r.task.state.is_active()
         });
-        let status = if current.is_some() { "working" } else { "idle" };
+        // "working" only for a live launch slot; a manually started
+        // task with no process is "assigned", never fake-working.
+        let status = if live_agents.iter().any(|id| id == &a.id) {
+            "working"
+        } else if current.is_some() {
+            "assigned"
+        } else {
+            "idle"
+        };
         out.push_str("\n    {");
         out.push_str(&format!("\"id\": {}, ", json_str(&a.id)));
         out.push_str(&format!("\"name\": {}, ", json_str(&a.display_label())));
@@ -1721,7 +1730,8 @@ fn write_state_with(
     };
     let mem = memory_counts(home, cfg);
     let github = read_github_cache(home);
-    let text = render_state(cfg, tasks, inbox, mem.as_ref(), &github, now_unix());
+    let live = live_worker_agents(home, cfg.max_concurrent_workers);
+    let text = render_state(cfg, tasks, inbox, mem.as_ref(), &github, now_unix(), &live);
     atomic_write(&home.join("state.json"), &text)?;
     Ok(text)
 }
@@ -2844,7 +2854,7 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
     match sub {
         "" | "--help" | "-h" | "help" => {
-            println!("usage:\n  locus memory add --namespace NS --title T --body B [--pinned --yes]\n  locus memory search <query> (--agent ID | --all-namespaces) [--limit N]\n  locus memory export-core <agent>\n  locus memory backup <path>\n  locus memory restore <path> --yes\n  locus memory consolidate --namespace NS\n\nNamespaces: shared | global | agent:<id> | workspace:<name>;\na bare name means agent:<name>. CLI entries: source=\"cli\", trust=user.\nSearch never reads every namespace implicitly: pass --agent for\none agent (+shared/global) or --all-namespaces explicitly.\n--pinned promotes into core memory and needs --yes. Restore\noverwrites memory.db, needs --yes, and first writes an automatic\nsafety backup (memory-pre-restore-*.db) next to it.");
+            println!("usage:\n  locus memory add --namespace NS --title T --body B [--pinned --yes]\n  locus memory search <query> (--agent ID | --all-namespaces) [--limit N]\n  locus memory export-core <agent>\n  locus memory backup <path> [--recipient age1...]\n  locus memory restore <path> --yes [--identity AGE-KEY-FILE]\n  locus memory delete <id> --yes\n  locus memory consolidate --namespace NS\n\nNamespaces: shared | global | agent:<id> | workspace:<name>;\na bare name means agent:<name>. CLI entries: source=\"cli\", trust=user.\nSearch never reads every namespace implicitly: pass --agent for\none agent (+shared/global) or --all-namespaces explicitly.\n--pinned promotes into core memory and needs --yes. Restore\noverwrites memory.db, needs --yes, and first writes an automatic\nsafety backup (memory-pre-restore-*.db) next to it.");
             Ok(())
         }
         "add" => {
@@ -2995,9 +3005,9 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "backup" => {
-            let args = parse_args(&rest[1..], &[], &[])?;
+            let args = parse_args(&rest[1..], &["recipient"], &[])?;
             if args.help() {
-                println!("usage: locus memory backup <path>  (destination must not exist)");
+                println!("usage: locus memory backup <path> [--recipient age1...]\n\nDestination must not exist. With --recipient, the backup is\nage-encrypted to that recipient (needs the `age` binary);\nwithout it, a plain SQLite backup is written.");
                 return Ok(());
             }
             let path = &one_positional(&args, "memory backup")?;
@@ -3006,14 +3016,59 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
                     "memory.db unavailable (not initialized — run `locus init`)",
                 ));
             };
-            store.backup_to(path).map_err(|e| CliError::runtime(format!("memory backup: {e}")))?;
-            println!("memory backup written: {path}");
+            match args.flag("recipient") {
+                Some(recipient) => {
+                    store
+                        .backup_encrypted_to_recipient(path, recipient)
+                        .map_err(|e| CliError::runtime(format!("memory backup: {e}")))?;
+                    println!("memory backup written (age-encrypted): {path}");
+                }
+                None => {
+                    store.backup_to(path).map_err(|e| CliError::runtime(format!("memory backup: {e}")))?;
+                    println!("memory backup written: {path}");
+                }
+            }
+            Ok(())
+        }
+        "delete" => {
+            let args = parse_args(&rest[1..], &[], &["yes"])?;
+            if args.help() {
+                println!("usage: locus memory delete <id> --yes\n\nDelete one entry by id (ids are shown by `memory search`).\nWithout --yes, prints the entry and deletes nothing.");
+                return Ok(());
+            }
+            let raw = one_positional(&args, "memory delete")?;
+            let id: i64 = raw.parse().map_err(|_| {
+                CliError::usage(format!("memory delete: id must be an integer, got {raw:?}"))
+            })?;
+            let Some(store) = open_memory_existing(home)? else {
+                return Err(CliError::runtime(
+                    "memory.db unavailable (not initialized — run `locus init`)",
+                ));
+            };
+            let entry = store
+                .get(id)
+                .map_err(|e| CliError::runtime(format!("memory delete: {e}")))?
+                .ok_or_else(|| CliError::runtime(format!("memory entry #{id} not found")))?;
+            if !args.has("yes") {
+                println!(
+                    "would delete #{} [{}] {:?}; re-run with --yes",
+                    entry.id, entry.namespace, entry.title
+                );
+                return Err(CliError::runtime("delete not confirmed: nothing was changed"));
+            }
+            let deleted = store
+                .delete(id)
+                .map_err(|e| CliError::runtime(format!("memory delete: {e}")))?;
+            drop(store);
+            let (cfg, _) = load_config(home)?;
+            write_state_best_effort(home, &cfg, None, None);
+            println!("memory entry #{id} deleted: {deleted}");
             Ok(())
         }
         "restore" => {
-            let args = parse_args(&rest[1..], &[], &["yes"])?;
+            let args = parse_args(&rest[1..], &["identity"], &["yes"])?;
             if args.help() {
-                println!("usage: locus memory restore <path> --yes\n\nReplace memory.db with the backup at <path>. Without --yes,\nprints what would be overwritten and changes nothing. With\n--yes, an automatic safety backup of the current database is\nwritten first (memory-pre-restore-<unix>-<pid>.db in the LOCUS\nhome); if that backup fails, the restore does not happen.");
+                println!("usage: locus memory restore <path> --yes [--identity AGE-KEY-FILE]\n\nReplace memory.db with the backup at <path>. Without --yes,\nprints what would be overwritten and changes nothing. With\n--yes, an automatic safety backup of the current database is\nwritten first (memory-pre-restore-<unix>-<pid>.db in the LOCUS\nhome); if that backup fails, the restore does not happen.");
                 return Ok(());
             }
             let path = one_positional(&args, "memory restore")?;
@@ -3076,8 +3131,14 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             } else {
                 None
             };
-            store.restore_from(&path)
-                .map_err(|e| CliError::runtime(format!("memory restore: {e}")))?;
+            match args.flag("identity") {
+                Some(identity) => store
+                    .restore_encrypted_with_identity(&path, identity)
+                    .map_err(|e| CliError::runtime(format!("memory restore: {e}")))?,
+                None => store
+                    .restore_from(&path)
+                    .map_err(|e| CliError::runtime(format!("memory restore: {e}")))?,
+            }
             let count = store.count(None).unwrap_or(0);
             drop(store);
             let (cfg, _) = load_config(home)?;
@@ -3116,7 +3177,7 @@ fn cmd_memory(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         other => Err(CliError::usage(format!(
-            "unknown memory subcommand {other:?} (add|search|export-core|backup|restore|consolidate)"
+            "unknown memory subcommand {other:?} (add|search|export-core|backup|restore|delete|consolidate)"
         ))),
     }
 }
@@ -4641,7 +4702,7 @@ commands:
   task add|list|start|done|cancel
   verify <task-id> --claim S [--files a,b] [--test-cmd CMD --approve]
   inbox list|add|resolve
-  memory add|search|export-core|backup|restore|consolidate
+  memory add|search|export-core|backup|restore|delete|consolidate
   board | kanban        task views grouped by state
   summary               real counts; tokens unavailable
   github [--repo o/n] [--limit N]  open PRs/issues via gh (refreshes cache)
@@ -4693,7 +4754,7 @@ fn run(argv: &[String]) -> CliResult<()> {
         "inbox" => matches!(tail.first().map(|s| s.as_str()), Some("add" | "resolve")),
         "memory" => matches!(
             tail.first().map(|s| s.as_str()),
-            Some("add" | "restore" | "consolidate")
+            Some("add" | "restore" | "consolidate" | "delete")
         ),
         "state" => true,
         "agents" => tail.first().map(|s| s.as_str()) == Some("rename"),
@@ -5155,6 +5216,7 @@ mod tests {
             None,
             &GithubSnapshot::unavailable("no cached GitHub snapshot"),
             1_700_000_000,
+            &[],
         );
         let json = parse_json(&text).expect("state.json must be valid JSON");
         assert_eq!(json.get("schema_version").unwrap().as_num(), Some(1.0));
