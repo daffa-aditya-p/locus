@@ -50,6 +50,7 @@ mod unix_probe_cli {
             .arg(home)
             .args(args)
             .env_remove("LOCUS_HOME")
+            .env_remove("LOCUS_EXTERNAL_API_ENDPOINT")
             .env("HOME", home)
             .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
             .stdin(Stdio::null())
@@ -77,6 +78,9 @@ mod unix_probe_cli {
         let text = combined(&out);
         assert!(text.contains("engine agy"), "{text}");
         assert!(text.contains("engine opencode"), "{text}");
+        // Binary hang bukan "installed" sehat: capability UNKNOWN.
+        assert!(text.contains("present, capabilities unknown"), "{text}");
+        assert!(!text.contains("installed, version"), "{text}");
         assert!(
             wall < Duration::from_secs(10),
             "doctor with 3 hanging engines took {wall:?} (sequential was 30s)"

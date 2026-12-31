@@ -2177,7 +2177,14 @@ fn cmd_doctor(home: &Path, args: &Args) -> CliResult<()> {
         DEFAULT_PROBE_TIMEOUT,
     );
     for ((label, _), (_, caps)) in engine_labels.iter().zip(probed.iter()) {
-        if caps.installed {
+        if caps.installed && !caps.capabilities_known {
+            // Binary ada tapi --help gagal/timeout/kosong: jangan
+            // labeli "installed" seolah sehat, capability UNKNOWN.
+            println!(
+                "engine {label:<9} present, capabilities unknown (version {}; --help failed, timed out, or empty — see notes)",
+                caps.version.as_deref().unwrap_or("unavailable")
+            );
+        } else if caps.installed {
             println!(
                 "engine {label:<9} installed, version {}, headless {}, json {}, resume {}, mcp {}, sandbox {}",
                 caps.version.as_deref().unwrap_or("unavailable"),
