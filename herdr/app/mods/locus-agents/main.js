@@ -1,145 +1,189 @@
-// LOCUS locus-agents mod for Herdr app (verified against herdr-app 0.1.21:
-// `herdr-app check` passes on a copy; see docs/research/herdr-wave2.md §9).
-// Rendering/clicks in a real window are NOT verified (headless VM).
-// Data rule: LOCUS state comes only from ~/.locus/state.json (see
-// herdr/STATE-SCHEMA.md), re-read every 3 s. Missing/null renders
-// "unavailable" — never 0, idle, or empty-but-healthy. State older than
-// 120 s is labelled STALE with its timestamp. No invented metrics.
-// Fixed LOCUS roster + status from state.json; an agent absent from state
-// is "unavailable", never assumed idle. Extra agents in state are appended
-// so nothing live is hidden. Clicking a row selects that agent for the
-// inspector via shared("locus.selected_agent").
-import { View, div } from "gpui-kit";
+// LOCUS agents sidebar (left, 240). Hierarchy: Coordinator on top, then
+// the fixed worker roster Sweet/Suro/Alexandra/Dipan, then any extra
+// agents present in state. A roster agent absent from state still shows
+// as "status unavailable" — never hidden, never assumed idle/dormant.
+// Selection lives in shared("locus.selected_agent") so the inspector
+// follows; arrow keys move it when this panel holds the keyboard.
+// Approval badges come from `locus approval list` (wantApprovals) or
+// pending approval inbox items, whichever reports more for that agent
+// (the two can describe the same request, so they are not summed).
+import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { checking, home, readTextFile, setShared, terminals, theme } from "herdr";
+import { checking, nextCommand, setShared, terminals } from "herdr";
+import {
+  StateView, agentsOf, badge, feedbackLine, num, panelHeader,
+  pendingInbox, sectionLabel, selectedAgentId, statusBadge, statusDot,
+} from "./shared.js";
 
-const STALE_AFTER_MS = 120000;
-const REFRESH_MS = 3000;
+const WORKERS = [
+  { id: "sweet", name: "Sweet" },
+  { id: "suro", name: "Suro" },
+  { id: "alexandra", name: "Alexandra" },
+  { id: "dipan", name: "Dipan" },
+];
 
-function val(v) {
-  if (v === null || v === undefined || v === "") return "unavailable";
-  return String(v);
-}
-
-function num(v) {
-  return typeof v === "number" && isFinite(v) ? v : null;
-}
-
-function arr(v) {
-  return Array.isArray(v) ? v : null;
-}
-
-// One-line honesty banner: fresh / STALE+timestamp / unavailable. Never blank.
-function banner(cache) {
-  if (cache.status === "loading") {
-    return "LOCUS state: loading (no live data shown yet)";
+// Ordered roster rows: {id, name, agent|null}. Coordinator name comes
+// from state as-is; only the fallback label is "Coordinator".
+function rosterRows(state) {
+  const list = (agentsOf(state) || [])
+    .filter((a) => a && typeof a === "object" && (a.id || a.name));
+  const byId = new Map();
+  for (const a of list) {
+    if (a.id) byId.set(String(a.id).toLowerCase(), a);
   }
-  if (cache.status === "unsupported") {
-    return "LOCUS state unsupported schema_version " + val(cache.schemaVersion) +
-      " (mods understand 1; no live data shown)";
-  }
-  if (cache.status !== "ok" || !cache.state) {
-    return "LOCUS state unavailable (~/.locus/state.json unreadable; no live data shown)";
-  }
-  const ts = typeof cache.state.updated_at === "string"
-    ? cache.state.updated_at : "unknown time";
-  const t = Date.parse(ts);
-  if (!isFinite(t) || Math.abs(Date.now() - t) > STALE_AFTER_MS) {
-    return "STALE LOCUS state from " + ts + " (not live)";
-  }
-  return "LOCUS state updated " + ts;
-}
-
-// Base view: owns the state.json cache for this copy. Module scope stays
-// free of instance state/host calls (shared across copies, per Herdr guide).
-class StateView extends View {
-  init(_props, cx) {
-    this.cache = { status: "loading", state: null };
-    // init() runs for real during `herdr-app check`; don't start timers or
-    // read the user's state file there.
-    if (checking()) {
-      this.cache = { status: "unavailable", state: null };
-      return;
-    }
-    cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
-    this.refresh(cx);
-  }
-
-  refresh(cx) {
-    cx.spawn(async (cx) => {
-      let next = { status: "unavailable", state: null };
-      try {
-        const raw = await readTextFile(home() + "/.locus/state.json");
-        if (raw !== null) {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            // schema_version is required (STATE-SCHEMA.md); a future
-            // breaking version must not render as if it were v1.
-            next = parsed.schema_version === 1
-              ? { status: "ok", state: parsed }
-              : { status: "unsupported", state: null,
-                  schemaVersion: parsed.schema_version };
-          }
-        }
-      } catch (e) {
-        next = { status: "unavailable", state: null };
-      }
-      this.cache = next;
-      cx.notify();
+  const coordinator = byId.get("coordinator") || null;
+  const rows = [{
+    id: "coordinator",
+    name: coordinator && coordinator.name
+      ? String(coordinator.name) : "Coordinator",
+    agent: coordinator,
+  }];
+  for (const w of WORKERS) {
+    const agent = byId.get(w.id) || null;
+    rows.push({
+      id: w.id,
+      name: agent && agent.name ? String(agent.name) : w.name,
+      agent,
     });
   }
-}
-
-function statusColor(t, status) {
-  if (status === "working") return t.working;
-  if (status === "blocked") return t.blocked;
-  if (status === "done") return t.done;
-  if (status === "idle") return t.idle;
-  return t.unknown;
+  const known = new Set(["coordinator", ...WORKERS.map((w) => w.id)]);
+  for (const a of list) {
+    const id = String(a.id || a.name);
+    if (known.has(id.toLowerCase())) continue;
+    rows.push({ id, name: String(a.name || a.id), agent: a, extra: true });
+  }
+  return rows;
 }
 
 export default class LocusAgents extends StateView {
-  agentRow(t, name, agent) {
-    const id = agent && (agent.id || agent.name) ? String(agent.id || agent.name) : name;
-    const row = h_flex().id("agent-" + id).gap(8).items_center().p(4).rounded(4)
-      .hover((s) => s.bg(t.raised))
-      .on_click(() => setShared("locus.selected_agent", id))
-      .child(div().size(8).rounded(4)
-        .bg(statusColor(t, agent ? agent.status : null)))
-      .child(div().font_semibold().text_color(t.foreground).child(name))
-      .child(div().text_color(t.muted)
-        .child(agent ? val(agent.status) : "status unavailable"));
-    const task = agent && (agent.current_task_title || agent.current_task_id);
-    if (task) {
-      row.child(div().flex_1().truncate().text_color(t.dim).child(val(task)));
+  init(props, cx) {
+    this.wantApprovals = true; // before super.init: first poll included
+    this.focus = cx.focus_handle();
+    super.init(props, cx);
+    if (!checking()) {
+      // pane.go sends "focus" to a focusable mod; take the keyboard so
+      // on_key_down (arrow-key selection) actually receives events.
+      cx.spawn(async (cx) => {
+        for (;;) {
+          const command = await nextCommand();
+          if (command === "focus" && this.focus) this.focus.focus();
+          cx.notify();
+        }
+      });
     }
-    return row;
   }
 
-  render(cx) {
-    const t = theme();
-    const agents = this.cache.state ? arr(this.cache.state.agents) : null;
-    const rows = [];
-    // Roster comes only from state.json (config-derived): no names
-    // are hardcoded here, so renames/role changes just render.
-    if (!agents) {
-      rows.push(div().text_size(11).text_color(t.muted)
-        .child("roster unavailable (no state.json)"));
-    } else {
-      for (const a of agents) {
-        if (a && typeof a === "object") {
-          rows.push(this.agentRow(t, val(a.name || a.id), a));
-        }
-      }
+  approvalCount(agentId) {
+    const id = String(agentId).toLowerCase();
+    let fromCli = 0;
+    if (Array.isArray(this.approvals)) {
+      fromCli = this.approvals.filter(
+        (a) => a && String(a.agent).toLowerCase() === id).length;
     }
-    // Real terminal count from Herdr itself (live, not from state.json).
-    rows.push(div().text_size(11).text_color(t.muted)
-      .child("Herdr terminals: " + terminals().length));
-    rows.push(div().text_size(11).text_color(t.dim)
-      .child("Click an agent to show it in the inspector."));
-    return v_flex().size_full().bg(t.surface).p(10).gap(4).text_size(13)
-      .child(div().font_semibold().text_color(t.foreground).child("Agents"))
-      .child(div().text_size(11).text_color(t.muted).child(banner(this.cache)))
-      .child(v_flex().flex_1().gap(2).overflow_y_scrollbar().children(rows));
+    let fromInbox = 0;
+    const pending = pendingInbox(this.cache.state);
+    if (pending) {
+      fromInbox = pending.filter((i) => i.kind === "approval" &&
+        String(i.agent_id || "").toLowerCase() === id).length;
+    }
+    return Math.max(fromCli, fromInbox);
+  }
+
+  select(id) {
+    setShared("locus.selected_agent", id);
+    if (this.focus) this.focus.focus();
+  }
+
+  moveSelection(delta, cx) {
+    const rows = rosterRows(this.cache.state);
+    if (rows.length === 0) return;
+    const current = selectedAgentId(this.cache.state);
+    let index = rows.findIndex(
+      (r) => current && r.id.toLowerCase() === String(current).toLowerCase());
+    if (index < 0) index = delta > 0 ? 0 : rows.length - 1;
+    else index = Math.min(rows.length - 1, Math.max(0, index + delta));
+    this.select(rows[index].id);
+    cx.stop_propagation();
+    cx.notify();
+  }
+
+  agentRow(t, row, selected) {
+    const agent = row.agent;
+    const approvals = this.approvalCount(row.id);
+    const subtitle = !agent
+      ? "status unavailable"
+      : agent.current_task_title || agent.role || "unavailable";
+    const line1 = h_flex().items_center().gap(8)
+      .child(statusDot(t, agent ? agent.status : null))
+      .child(div().flex_1().min_w(0).truncate().text_size(13)
+        .font_semibold().text_color(t.fg).child(row.name));
+    if (approvals > 0) {
+      line1.child(badge(t, "approval " + approvals, t.approval));
+    }
+    line1.child(statusBadge(t, agent ? agent.status : null));
+    return v_flex().id("agent-" + row.id).gap(2).px(8).py(6).rounded(4)
+      .bg(selected ? t.selection : t.panel)
+      .border_l(2).border_color(selected ? t.accent : t.panel)
+      .cursor_pointer()
+      .hover((s) => s.bg(selected ? t.selection : t.hover))
+      .accessibility_label(row.name + (selected ? ", selected" : ""))
+      .on_click(() => this.select(row.id))
+      .child(line1)
+      .child(div().pl(16).truncate().text_size(11).text_color(t.mutedText)
+        .child(String(subtitle)));
+  }
+
+  footer(t) {
+    const state = this.cache.state;
+    const usage = state && state.usage && typeof state.usage === "object"
+      ? state.usage : null;
+    const active = usage ? num(usage.workers_active) : null;
+    const limit = usage ? num(usage.workers_limit) : null;
+    let workers = "workers " +
+      (active === null ? "unavailable" : active) + "/" +
+      (limit === null ? "unavailable" : limit);
+    if (usage && usage.period) workers += " · " + usage.period;
+    let live = "Herdr terminals live: unavailable";
+    try {
+      live = "Herdr terminals live: " + terminals().length;
+    } catch (e) { /* keep unavailable */ }
+    return v_flex().gap(4)
+      .child(div().h(1).bg(t.border))
+      .child(div().text_size(11).text_color(t.secondary).child(workers))
+      .child(div().text_size(11).text_color(t.mutedText).child(live));
+  }
+
+  render(_cx) {
+    const t = this.t();
+    const state = this.cache.state;
+    const rows = rosterRows(state);
+    const selected = selectedAgentId(state);
+    const isSelected = (row) => !!selected &&
+      row.id.toLowerCase() === String(selected).toLowerCase();
+
+    const body = v_flex().flex_1().min_h(0).gap(4).overflow_y_scrollbar()
+      .child(this.agentRow(t, rows[0], isSelected(rows[0])))
+      .child(div().h(1).my(4).bg(t.border))
+      .child(sectionLabel(t, "Workers"));
+    let extrasLabelled = false;
+    for (const row of rows.slice(1)) {
+      if (row.extra && !extrasLabelled) {
+        extrasLabelled = true;
+        body.child(div().h(1).my(4).bg(t.border))
+          .child(sectionLabel(t, "Other agents"));
+      }
+      body.child(this.agentRow(t, row, isSelected(row)));
+    }
+
+    const root = v_flex().size_full().bg(t.panel).p(12).gap(8)
+      .track_focus(this.focus)
+      .on_key_down((event, cx) => {
+        if (event.key === "down") this.moveSelection(1, cx);
+        else if (event.key === "up") this.moveSelection(-1, cx);
+      })
+      .child(panelHeader(t, "Agents", this.cache));
+    const feedback = feedbackLine(t, this.feedback);
+    if (feedback) root.child(feedback);
+    return root.child(body).child(this.footer(t));
   }
 }
