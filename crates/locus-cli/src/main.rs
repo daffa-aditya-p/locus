@@ -2105,6 +2105,31 @@ fn cmd_doctor(home: &Path, args: &Args) -> CliResult<()> {
                     cfg.memory.core_tokens,
                     cfg.memory.retrieved_tokens
                 );
+                // Known-but-unwired keys must not fail silently:
+                // warn that editing them changes nothing yet.
+                if let Ok(text) = std::fs::read_to_string(&config_path) {
+                    let unwired = [
+                        "root =", "pkl_root", "timezone", "allow_sub_workers",
+                        "shared_namespace", "[mcp]", "on_demand", "servers_file",
+                        "profile =",
+                    ];
+                    let found: Vec<&str> = unwired
+                        .iter()
+                        .filter(|k| {
+                            text.lines().any(|l| {
+                                let l = l.trim();
+                                !l.starts_with('#') && l.starts_with(**k)
+                            })
+                        })
+                        .copied()
+                        .collect();
+                    if !found.is_empty() {
+                        println!(
+                            "            warning: config keys present but NOT wired (no effect): {}",
+                            found.join(", ")
+                        );
+                    }
+                }
                 doctor_cfg = cfg;
             }
             Err(e) => {

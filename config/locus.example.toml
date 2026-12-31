@@ -9,6 +9,9 @@
 # Secrets never appear here — reference environment variables by name.
 
 [workspace]
+# NOTE: root/pkl_root/language/timezone are NOT wired yet (doctor warns);
+# they document intent only. Wired keys: max_concurrent_workers, memory
+# budgets, approval flags, and the [[agents]] roster fields.
 # Root that agents work under. Task workspaces/worktrees are created inside.
 root = "~/workspace/locus-work"
 # Isolated PKL internship workspace (see skills/pkl-workspace).
@@ -20,7 +23,7 @@ timezone = "Asia/Jakarta"
 [concurrency]
 # Hard cap on workers running at the same time. Coordinator queues the rest.
 max_concurrent_workers = 2
-# Workers may not spawn sub-workers unless a plan explicitly allows it.
+# Workers may not spawn sub-workers (policy; allow_sub_workers NOT wired).
 allow_sub_workers = false
 
 [memory]
@@ -30,7 +33,7 @@ allow_sub_workers = false
 # core_tokens/retrieved_tokens keys win if both are present.
 coordinator_budget_tokens = 4096
 worker_budget_tokens = 2048
-# Namespace holding cross-agent facts; only the coordinator writes it.
+# Namespace holding cross-agent facts (shared_namespace NOT wired; "shared" is fixed).
 shared_namespace = "shared"
 
 [approval]
@@ -52,12 +55,15 @@ require_for_permission_change = true
 require_for_spending = true
 
 [mcp]
+# NOT wired: no MCP server is spawned by locus yet (see docs/qa matrix).
 # Servers spawn per task and are torn down after; never permanent.
 on_demand = true
 # Definitions and allowlists live in mcp/servers.example.toml.
 servers_file = "mcp/servers.example.toml"
 
 # --- agents ---------------------------------------------------------------
+# profile = is NOT wired (identity comes from specialty/personality/skills
+# below, injected at headless launch); it documents the matching profile.
 # model = "" means "engine default" (profile model: null). Set a model only
 # after verifying it exists on your install/account.
 # engine: agy | codex | opencode | api. Note the unresolved agy
