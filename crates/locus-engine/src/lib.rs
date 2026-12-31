@@ -39,8 +39,8 @@ pub use process::{
     RunOptions, DEFAULT_PATHEXT, MAX_RUN_TIMEOUT,
 };
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EngineKind {
@@ -227,9 +227,19 @@ pub fn adapter_for(kind: EngineKind) -> Box<dyn EngineAdapter> {
 
 // ---------------------------------------------------------------- probe
 
+/// Default TOTAL probe budget per engine (QA-PERF-02): `--version`
+/// and `--help` share this one deadline, they do not each get it.
+/// Before this, a hanging binary cost 2x the timeout per engine and
+/// doctor probing 3 engines sequentially cost 30s.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 struct ProbeConfig {
     binary_override: Option<PathBuf>,
+    /// Total budget for the whole probe (both subcommands), not a
+    /// per-subcommand timeout. Kill/collect slack in
+    /// [`process::run_command_spec`] (SIGTERM grace etc.) can add a
+    /// few hundred ms past the budget for a TERM-ignoring binary.
     timeout: Duration,
 }
 
@@ -237,7 +247,7 @@ impl Default for ProbeConfig {
     fn default() -> Self {
         Self {
             binary_override: None,
-            timeout: Duration::from_secs(5),
+            timeout: DEFAULT_PROBE_TIMEOUT,
         }
     }
 }
@@ -304,21 +314,49 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
             }
         ));
     };
-    let opts = RunOptions {
-        timeout: cfg.timeout,
-        max_output_bytes: 64 * 1024,
-    };
     let prog = path.to_string_lossy().into_owned();
     // Only --version / --help. Never the agent, never login/models/doctor.
-    let version_out = run_program(&prog, &["--version"], &opts);
-    let help_out = run_program(&prog, &["--help"], &opts);
+    // QA-PERF-02: one deadline for both subcommands. `--version` gets
+    // at most half the budget so a version hang cannot starve
+    // `--help` (capabilities matter more than the version string);
+    // `--help` gets whatever remains. A zero budget spawns nothing.
+    let deadline = Instant::now().checked_add(cfg.timeout);
+    let remaining = |deadline: Option<Instant>| {
+        deadline.map_or(cfg.timeout, |d| d.saturating_duration_since(Instant::now()))
+    };
+    let run_probe_cmd = |arg: &str, timeout: Duration| {
+        run_program(
+            &prog,
+            &[arg],
+            &RunOptions {
+                timeout,
+                max_output_bytes: 64 * 1024,
+            },
+        )
+    };
+    let version_budget = remaining(deadline).min(cfg.timeout / 2);
+    let version_out = if version_budget.is_zero() {
+        None
+    } else {
+        Some(run_probe_cmd("--version", version_budget))
+    };
+    let help_budget = remaining(deadline);
+    let help_out = if help_budget.is_zero() {
+        None
+    } else {
+        Some(run_probe_cmd("--help", help_budget))
+    };
 
     let mut notes = vec![format!("binary: {}", path.display())];
     // Output dari run yang gagal/timeout tidak dipercaya: binary rusak
     // atau bukan engine sama sekali bisa mencetak token apa pun lalu
     // exit non-zero, dan itu bukan bukti capability.
     let version = match &version_out {
-        Ok(o) if o.success() => {
+        None => {
+            notes.push("--version skipped: probe budget exhausted; version UNKNOWN".into());
+            None
+        }
+        Some(Ok(o)) if o.success() => {
             let text = format!("{}{}", o.stdout_lossy(), o.stderr_lossy());
             let line = sanitize_version_line(text.lines().next().unwrap_or(""));
             if line.is_empty() {
@@ -328,7 +366,7 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
                 Some(line)
             }
         }
-        Ok(o) => {
+        Some(Ok(o)) => {
             notes.push(format!(
                 "--version exited {:?}{}; version UNKNOWN",
                 o.status_code,
@@ -336,16 +374,20 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
             ));
             None
         }
-        Err(e) => {
+        Some(Err(e)) => {
             notes.push(format!("--version failed to run: {e}"));
             None
         }
     };
     let help = match &help_out {
-        Ok(o) if o.success() => {
+        None => {
+            notes.push("--help skipped: probe budget exhausted; capabilities UNKNOWN".into());
+            String::new()
+        }
+        Some(Ok(o)) if o.success() => {
             format!("{}{}", o.stdout_lossy(), o.stderr_lossy()).to_lowercase()
         }
-        Ok(o) => {
+        Some(Ok(o)) => {
             notes.push(format!(
                 "--help exited {:?}{}; capabilities UNKNOWN",
                 o.status_code,
@@ -353,7 +395,7 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
             ));
             String::new()
         }
-        Err(e) => {
+        Some(Err(e)) => {
             notes.push(format!("--help failed to run: {e}; capabilities UNKNOWN"));
             String::new()
         }
@@ -432,6 +474,74 @@ fn probe_binary(kind: EngineKind, name: &str, cfg: &ProbeConfig) -> Capabilities
     caps
 }
 
+
+/// Probe one kind with an explicit config (shared by adapters and
+/// [`probe_all`]). ExternalApi has no binary: its probe is an env
+/// presence check, instant, and ignores timeout/override.
+fn probe_kind(kind: EngineKind, cfg: &ProbeConfig) -> Capabilities {
+    match kind {
+        EngineKind::Agy => probe_binary(kind, "agy", cfg),
+        EngineKind::Codex => probe_binary(kind, "codex", cfg),
+        EngineKind::OpenCode => probe_binary(kind, "opencode", cfg),
+        EngineKind::ExternalApi => ExternalApiAdapter::new().probe(),
+    }
+}
+
+/// Probe several engines IN PARALLEL (QA-PERF-02), one scoped thread
+/// per engine, each bounded by `per_engine_timeout` as a total
+/// budget across its `--version`/`--help` subcommands. Wall time is
+/// ~the slowest engine, not the sum: 3 hanging engines at the 5s
+/// default cost ~5s, not 30s. Result order matches `kinds` order
+/// (duplicates allowed, probed independently). A probe thread that
+/// panics yields unavailable + a note instead of taking the caller
+/// down. Binaries are located via PATH/fallback locations, exactly
+/// like [`EngineAdapter::probe`].
+pub fn probe_all(
+    kinds: &[EngineKind],
+    per_engine_timeout: Duration,
+) -> Vec<(EngineKind, Capabilities)> {
+    let entries: Vec<(EngineKind, Option<PathBuf>)> =
+        kinds.iter().map(|k| (*k, None)).collect();
+    probe_all_with_binaries(&entries, per_engine_timeout)
+}
+
+/// [`probe_all`] with an optional explicit binary path per engine
+/// (`None` = PATH lookup), for non-PATH installs and tests with
+/// fake binaries. Same parallelism, budget, and ordering contract.
+pub fn probe_all_with_binaries(
+    entries: &[(EngineKind, Option<PathBuf>)],
+    per_engine_timeout: Duration,
+) -> Vec<(EngineKind, Capabilities)> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = entries
+            .iter()
+            .map(|(kind, binary_override)| {
+                let cfg = ProbeConfig {
+                    binary_override: binary_override.clone(),
+                    timeout: per_engine_timeout,
+                };
+                let kind = *kind;
+                scope.spawn(move || (kind, probe_kind(kind, &cfg)))
+            })
+            .collect();
+        // Join in input order; the probes already ran concurrently,
+        // so this preserves order without serializing the work.
+        handles
+            .into_iter()
+            .zip(entries.iter())
+            .map(|(handle, (kind, _))| {
+                handle.join().unwrap_or_else(|_| {
+                    (
+                        *kind,
+                        Capabilities::not_installed(
+                            "probe thread panicked; capabilities UNKNOWN".into(),
+                        ),
+                    )
+                })
+            })
+            .collect()
+    })
+}
 
 /// Token utuh di help text, bukan substring: "run" di "runtime" dan
 /// "-s" di "--settings" bukan bukti capability.
@@ -523,6 +633,8 @@ impl AgyAdapter {
         self.cfg.binary_override = Some(path.into());
         self
     }
+    /// Total probe budget across `--version` + `--help`
+    /// (QA-PERF-02), not per subcommand.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.cfg.timeout = timeout;
         self
@@ -645,6 +757,8 @@ impl CodexAdapter {
         self.cfg.binary_override = Some(path.into());
         self
     }
+    /// Total probe budget across `--version` + `--help`
+    /// (QA-PERF-02), not per subcommand.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.cfg.timeout = timeout;
         self
@@ -795,6 +909,8 @@ impl OpenCodeAdapter {
         self.cfg.binary_override = Some(path.into());
         self
     }
+    /// Total probe budget across `--version` + `--help`
+    /// (QA-PERF-02), not per subcommand.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.cfg.timeout = timeout;
         self
