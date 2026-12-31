@@ -46,7 +46,7 @@ pub use config::{
     DEFAULT_MAX_MESSAGES_PER_TASK, DEFAULT_RETRIEVED_TOKENS,
 };
 pub use lifecycle::{LifecycleError, LifecycleState};
-pub use messaging::{Message, MessageBus, MessageError, SHARED};
+pub use messaging::{Message, MessageBus, MessageError, MAX_MESSAGE_BODY_BYTES, SHARED};
 pub use task::{
     normalize_title, Checkpoint, DeadlockReport, Handoff, Priority, QueueError, Task, TaskQueue,
 };

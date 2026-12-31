@@ -11,6 +11,12 @@ use std::fmt;
 /// Recipient name for messages visible to every agent.
 pub const SHARED: &str = "shared";
 
+/// Hard cap on one message body. The per-task cap bounds message
+/// count, but task-less messages are uncapped and a single unbounded
+/// body (a runaway agent pasting a whole file/log) would otherwise be
+/// stored verbatim in the in-memory log.
+pub const MAX_MESSAGE_BODY_BYTES: usize = 64 * 1024;
+
 /// One logged message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -58,6 +64,9 @@ impl std::error::Error for MessageError {}
 #[derive(Debug, Clone)]
 pub struct MessageBus {
     messages: Vec<Message>,
+    /// Per-task message counts, so the runaway cap check is O(1)
+    /// instead of rescanning the whole log on every send.
+    task_counts: std::collections::HashMap<String, usize>,
     coordinator_id: String,
     max_messages_per_task: usize,
     next_seq: u64,
@@ -69,6 +78,7 @@ impl MessageBus {
     pub fn new(coordinator_id: impl Into<String>, max_messages_per_task: usize) -> Self {
         MessageBus {
             messages: Vec::new(),
+            task_counts: std::collections::HashMap::new(),
             coordinator_id: coordinator_id.into(),
             max_messages_per_task,
             next_seq: 1,
@@ -121,13 +131,16 @@ impl MessageBus {
         task_id: Option<&str>,
         body: impl Into<String>,
     ) -> Result<Message, MessageError> {
-        let from = from.into();
-        let to = to.into();
+        // Addresses are stored trimmed: " sweet " must reach sweet's
+        // inbox and " michie " must not dodge coordinator visibility
+        // accounting by being a different string.
+        let from = from.into().trim().to_string();
+        let to = to.into().trim().to_string();
         let body = body.into();
-        if from.trim().is_empty() {
+        if from.is_empty() {
             return Err(MessageError::InvalidMessage("sender must not be empty".into()));
         }
-        if to.trim().is_empty() {
+        if to.is_empty() {
             return Err(MessageError::InvalidMessage(
                 "recipient must not be empty".into(),
             ));
@@ -135,12 +148,14 @@ impl MessageBus {
         if body.trim().is_empty() {
             return Err(MessageError::InvalidMessage("body must not be empty".into()));
         }
+        if body.len() > MAX_MESSAGE_BODY_BYTES {
+            return Err(MessageError::InvalidMessage(format!(
+                "body too large: {} bytes, max {MAX_MESSAGE_BODY_BYTES}",
+                body.len()
+            )));
+        }
         if let Some(task_id) = task_id {
-            let count = self
-                .messages
-                .iter()
-                .filter(|m| m.task_id.as_deref() == Some(task_id))
-                .count();
+            let count = self.task_counts.get(task_id).copied().unwrap_or(0);
             if count >= self.max_messages_per_task {
                 return Err(MessageError::RateLimit {
                     task_id: task_id.to_string(),
@@ -158,6 +173,9 @@ impl MessageBus {
             body,
             seq,
         };
+        if let Some(task_id) = &message.task_id {
+            *self.task_counts.entry(task_id.clone()).or_insert(0) += 1;
+        }
         self.messages.push(message.clone());
         Ok(message)
     }
@@ -189,7 +207,7 @@ impl MessageBus {
 
     /// How many messages are logged against one task.
     pub fn count_for_task(&self, task_id: &str) -> usize {
-        self.for_task(task_id).len()
+        self.task_counts.get(task_id).copied().unwrap_or(0)
     }
 }
 

@@ -21,7 +21,11 @@ pub fn estimate_tokens_total<'a, I>(texts: I) -> usize
 where
     I: IntoIterator<Item = &'a str>,
 {
-    texts.into_iter().map(estimate_tokens).sum()
+    // Saturating: a budget check must never wrap/panic on absurd input.
+    texts
+        .into_iter()
+        .map(estimate_tokens)
+        .fold(0usize, usize::saturating_add)
 }
 
 /// Whether `text` fits inside a token `budget` (by estimate).
