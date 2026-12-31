@@ -28,10 +28,14 @@ pub mod process;
 
 pub use codex_events::{
     codex_run_succeeded, parse_codex_jsonl, summarize_codex_output, CodexRunSummary, CodexUsage,
+    MAX_ERROR_MESSAGES, MAX_ERROR_MESSAGE_BYTES,
 };
 pub use fallback::{AttemptOutcome, Checkpoint, FallbackChain, FallbackOutcome};
 pub use mcp::{render_mcp_config, McpRenderError, McpServer, McpTransport};
-pub use process::{process_exists, run_command_spec, run_program, spawn_command_spec, ProcessOutput, RunOptions};
+pub use process::{
+    kill_process_group, process_exists, run_command_spec, run_command_spec_with_cancel, run_program,
+    spawn_command_spec, CancelToken, ProcessOutput, RunOptions,
+};
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

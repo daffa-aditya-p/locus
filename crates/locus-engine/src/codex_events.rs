@@ -62,8 +62,13 @@ pub struct CodexRunSummary {
     /// cumulative-vs-per-turn semantics; see module docs).
     pub usage: Option<CodexUsage>,
     /// Messages from top-level `error` events, `error` items, and
-    /// `turn.failed`, in stream order (first two VERIFIED).
+    /// `turn.failed`, in stream order (first two VERIFIED). Bounded:
+    /// at most [`MAX_ERROR_MESSAGES`] kept, each truncated to
+    /// [`MAX_ERROR_MESSAGE_BYTES`] bytes, so a hostile/broken stream
+    /// cannot grow memory without limit.
     pub errors: Vec<String>,
+    /// Error messages dropped because `errors` was already full.
+    pub errors_dropped: usize,
     /// A `turn.failed` event was seen.
     pub turn_failed: bool,
     /// Lines that parsed as a JSON object with a string `type`.
@@ -73,6 +78,23 @@ pub struct CodexRunSummary {
     /// Non-blank lines that were not a JSON object with a string
     /// `type` (bad JSON, JSON scalar/array, missing/non-string type).
     pub malformed_lines: usize,
+}
+
+/// Cap on retained error messages in [`CodexRunSummary`].
+pub const MAX_ERROR_MESSAGES: usize = 100;
+/// Per-message byte cap (truncated on a char boundary).
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
+
+fn push_error(summary: &mut CodexRunSummary, msg: &str) {
+    if summary.errors.len() >= MAX_ERROR_MESSAGES {
+        summary.errors_dropped += 1;
+        return;
+    }
+    let mut end = msg.len().min(MAX_ERROR_MESSAGE_BYTES);
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    summary.errors.push(msg[..end].to_string());
 }
 
 /// Parse a whole `codex exec --json` stdout capture (JSONL).
@@ -145,12 +167,12 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexRunSummary {
                     })
                     .or_else(|| event.get("message").and_then(Json::as_str));
                 if let Some(msg) = msg {
-                    summary.errors.push(msg.to_string());
+                    push_error(&mut summary, msg);
                 }
             }
             "error" => {
                 if let Some(msg) = event.get("message").and_then(Json::as_str) {
-                    summary.errors.push(msg.to_string());
+                    push_error(&mut summary, msg);
                 }
             }
             "item.started" | "item.updated" | "item.completed" => {
@@ -172,7 +194,7 @@ pub fn parse_codex_jsonl(stdout: &str) -> CodexRunSummary {
                     }
                     Some("error") if kind == "item.completed" => {
                         if let Some(msg) = item.get("message").and_then(Json::as_str) {
-                            summary.errors.push(msg.to_string());
+                            push_error(&mut summary, msg);
                         }
                     }
                     // reasoning / command_execution / file_change /

@@ -15,6 +15,7 @@
 //!    group (engine + grandchildren) and exits. It closes inherited fds
 //!    so it never holds the output pipes open. The watchdog lives only
 //!    as long as the worker — it is not a dormant process.
+//!
 //! Windows has neither mechanism here: parent death can orphan the
 //! child there (best-effort, documented; a Job Object would be needed).
 //! Note PDEATHSIG fires on death of the *spawning thread*, so spawn
