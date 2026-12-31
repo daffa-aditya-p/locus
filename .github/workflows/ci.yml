@@ -229,7 +229,9 @@ jobs:
         shell: bash
         run: |
           set -eu
-          for f in herdr/app/mods/*/main.js; do
+          sh scripts/sync-herdr-shared.sh --check
+          for f in herdr/app/mods/*/main.js herdr/app/mods/*/shared.js \
+              herdr/app/shared/locus-ui.js; do
             cp "$f" /tmp/mod-check.mjs
             node --check /tmp/mod-check.mjs
             echo "node --check ok: $f"
@@ -237,12 +239,14 @@ jobs:
           python3 - <<'PYEOF'
           import glob, json
           for f in ["herdr/app/layouts/locus.json"] + sorted(
-              glob.glob("herdr/app/mods/*/mod.json")):
+              glob.glob("herdr/app/mods/*/mod.json")) + sorted(
+              glob.glob("herdr/app/themes/*.json")):
               with open(f, encoding="utf-8") as fh:
                   json.load(fh)
               print("json ok:", f)
           PYEOF
           sh -n scripts/install.sh
+          sh -n scripts/sync-herdr-shared.sh
           sh -n scripts/measure.sh
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck --severity=warning scripts/install.sh scripts/measure.sh
