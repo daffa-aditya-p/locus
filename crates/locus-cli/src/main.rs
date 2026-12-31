@@ -20,17 +20,16 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use locus_core::{
     parse_toml, ActionKind, ApprovalGrant, ApprovalPolicy, Checkpoint, Config,
     normalize_title, Decision, LifecycleState, Priority, Task, TomlValue,
 };
 use locus_engine::{
-    adapter_for, run_command_spec, run_command_spec_interactive, run_program, AttemptOutcome,
-    Checkpoint as EngineCheckpoint,
-    EngineKind, FallbackChain, FallbackOutcome, HeadlessOpts, LaunchParams, RunOptions,
-    SandboxPreference,
+    adapter_for, probe_all, run_command_spec, run_command_spec_interactive, run_program,
+    AttemptOutcome, Checkpoint as EngineCheckpoint, EngineKind, FallbackChain, FallbackOutcome,
+    HeadlessOpts, LaunchParams, RunOptions, SandboxPreference, DEFAULT_PROBE_TIMEOUT,
 };
 use locus_memory::{MemoryStore, NewEntry, Trust};
 
@@ -1761,7 +1760,7 @@ fn engine_kind(name: &str) -> Option<EngineKind> {
 
 fn cmd_doctor(home: &Path, args: &Args) -> CliResult<()> {
     if args.help() {
-        println!("usage: locus doctor\n\nProbe config, tasks/inbox, memory DB, engine CLIs (agy/codex/\nopencode/api), Herdr stack (herdr/herdr-app/hc), age, and gh.\nMissing = unavailable, never assumed. Exit 1 if config, tasks,\ninbox, or memory DB is broken (BROKEN lines).");
+        println!("usage: locus doctor\n\nProbe config, tasks/inbox, memory DB, engine CLIs (agy/codex/\nopencode/api, probed in parallel with a 5s total budget each),\nHerdr stack (herdr/herdr-app/hc), age, and gh.\nMissing = unavailable, never assumed. Exit 1 if config, tasks,\ninbox, or memory DB is broken (BROKEN lines).");
         return Ok(());
     }
     if !args.positionals.is_empty() {
@@ -1854,14 +1853,20 @@ fn cmd_doctor(home: &Path, args: &Args) -> CliResult<()> {
             }
         }
     }
-    // engines
-    for (label, kind) in [
+    // engines: probed in parallel (QA-PERF-02), each with one
+    // total budget across --version/--help. Sequential probing of
+    // 3 hanging engines used to cost 30s; now ~one budget (5s).
+    let engine_labels = [
         ("agy", EngineKind::Agy),
         ("codex", EngineKind::Codex),
         ("opencode", EngineKind::OpenCode),
         ("api", EngineKind::ExternalApi),
-    ] {
-        let caps = adapter_for(kind).probe();
+    ];
+    let probed = probe_all(
+        &engine_labels.map(|(_, kind)| kind),
+        DEFAULT_PROBE_TIMEOUT,
+    );
+    for ((label, _), (_, caps)) in engine_labels.iter().zip(probed.iter()) {
         if caps.installed {
             println!(
                 "engine {label:<9} installed, version {}, headless {}, json {}, resume {}, mcp {}, sandbox {}",
@@ -3379,7 +3384,7 @@ fn failure_detail(kind: &str, message: &str, stderr: &Option<String>) -> String 
 
 fn cmd_github(home: &Path, args: &Args) -> CliResult<()> {
     if args.help() {
-        println!("usage: locus github [--repo owner/name] [--limit N]\n\nList open PRs and issues via the `gh` CLI JSON output (15s timeout\nper list, default limit 20, max 100) and cache the snapshot in\ngithub.json for state.json/mods. No token handling: gh uses its\nown auth (`gh auth login`). Exit 1 when gh is missing,\nunauthenticated, has no repo context, or the query fails.");
+        println!("usage: locus github [--repo owner/name] [--limit N]\n\nList open PRs and issues via the `gh` CLI JSON output (15s timeout\nper list, fetched in parallel, default limit 20, max 100) and cache the snapshot in\ngithub.json for state.json/mods. No token handling: gh uses its\nown auth (`gh auth login`). Exit 1 when gh is missing,\nunauthenticated, has no repo context, or the query fails.");
         return Ok(());
     }
     if !args.positionals.is_empty() {
@@ -3414,8 +3419,24 @@ fn cmd_github(home: &Path, args: &Args) -> CliResult<()> {
         persist_github_snapshot(home, &snap)?;
         return Err(CliError::runtime("gh unavailable (status: unavailable)"));
     }
-    let prs = fetch_gh_list("pr", repo, limit);
-    let issues = fetch_gh_list("issue", repo, limit);
+    // QA-PERF-02: PR and issue lists are independent; fetch in
+    // parallel so a hanging gh costs one 15s timeout, not two.
+    let (prs, issues) = std::thread::scope(|scope| {
+        let prs = scope.spawn(|| fetch_gh_list("pr", repo, limit));
+        let issues = scope.spawn(|| fetch_gh_list("issue", repo, limit));
+        (
+            prs.join().unwrap_or(GhFetch::Failed {
+                status: "error",
+                message: "gh pr list thread panicked".to_string(),
+                stderr: None,
+            }),
+            issues.join().unwrap_or(GhFetch::Failed {
+                status: "error",
+                message: "gh issue list thread panicked".to_string(),
+                stderr: None,
+            }),
+        )
+    });
     for (label, is_pr, fetch) in [
         ("pull requests", true, &prs),
         ("issues", false, &issues),
@@ -3660,7 +3681,7 @@ impl CliSandbox {
 
 fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
     if args.help() {
-        println!("usage: locus launch [--agent ID] [--approve] [--cwd DIR] [--sandbox read-only|workspace-write] [--task ID] [--headless --prompt P] [--timeout SECS]\n\nLaunch an agent (default: coordinator) on its engine chain,\ntrying fallbacks when a binary is missing. Interactive inherits\nstdio; headless runs with a timeout via the fallback chain.\nDangerously-skip-permissions flags are never added.\n\nApproval (QA-SEC-07): spawning an autonomous agent process is a\nsensitive action, so EVERY launch (worker and coordinator alike;\nApprovalPolicy has no coordinator exemption, only the worker cap\ndoes) needs explicit `--approve`. Without it, locus prints the\nexact agent/engine-chain/cwd/sandbox that would run and exits 1\nwithout spawning anything. With it, a single-use ApprovalGrant\nbound to agent + engine chain + cwd + sandbox is minted via\nApprovalPolicy and consumed immediately before spawn. A policy or\nper-agent deny of privileged_command blocks launch even with\n--approve (config can add gates, never remove the hard floor).\n\n--cwd defaults to the current directory and must exist.\n--sandbox defaults to workspace-write (codex `-s workspace-write`,\nagy `--sandbox`); opencode has no OS sandbox and says so.\n--task ID binds the launch to an existing task: dependencies must\nbe done, assignee (if set) must match the agent, and the task is\nmarked in_progress (cap-2 enforced) just before spawn; it stays\nin_progress until `task done`/`task cancel`, even if every engine\nturns out unavailable.");
+        println!("usage: locus launch [--agent ID] [--approve] [--cwd DIR] [--sandbox read-only|workspace-write] [--task ID] [--headless --prompt P] [--timeout SECS]\n\nLaunch an agent (default: coordinator) on its engine chain,\ntrying fallbacks when a binary is missing. Interactive inherits\nstdio; headless runs via the fallback chain. The whole engine\nchain is probed in parallel first (5s budget per engine); for\nheadless, --timeout is the TOTAL budget for probe + run, and\nthe probe share is capped at half of it so the run keeps the\nrest. Interactive probing is capped at 5s per engine.\nDangerously-skip-permissions flags are never added.\n\nApproval (QA-SEC-07): spawning an autonomous agent process is a\nsensitive action, so EVERY launch (worker and coordinator alike;\nApprovalPolicy has no coordinator exemption, only the worker cap\ndoes) needs explicit `--approve`. Without it, locus prints the\nexact agent/engine-chain/cwd/sandbox that would run and exits 1\nwithout spawning anything. With it, a single-use ApprovalGrant\nbound to agent + engine chain + cwd + sandbox is minted via\nApprovalPolicy and consumed immediately before spawn. A policy or\nper-agent deny of privileged_command blocks launch even with\n--approve (config can add gates, never remove the hard floor).\n\n--cwd defaults to the current directory and must exist.\n--sandbox defaults to workspace-write (codex `-s workspace-write`,\nagy `--sandbox`); opencode has no OS sandbox and says so.\n--task ID binds the launch to an existing task: dependencies must\nbe done, assignee (if set) must match the agent, and the task is\nmarked in_progress (cap-2 enforced) just before spawn; it stays\nin_progress until `task done`/`task cancel`, even if every engine\nturns out unavailable.");
         return Ok(());
     }
     if !args.positionals.is_empty() {
@@ -3774,6 +3795,11 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         println!("  cwd:     {}", cwd.display());
         println!("  sandbox: {sandbox_label}");
         println!("  mode:    {}", if headless { "headless" } else { "interactive" });
+        if headless {
+            println!(
+                "  timeout: {timeout_secs}s total (parallel probe + run; probe capped at half)"
+            );
+        }
         if let (Some(id), Some(title)) = (&task_id, &task_title) {
             println!("  task:    {id} {}", clean(title));
         }
@@ -3882,6 +3908,34 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         cwd.display(),
         sandbox.as_str()
     );
+    // QA-PERF-02: probe the whole chain in parallel up front
+    // instead of sequentially inside each fallback attempt (a
+    // hanging binary cost 10s of probe before the run even
+    // started, outside --timeout: `--timeout 5` took 15s).
+    // Fallback selection order is unchanged — caps are looked up
+    // by kind in chain order; probing a fallback that ends up
+    // unused is wasted but bounded by the same parallel budget.
+    // Headless: --timeout bounds probe + run together, probe
+    // share capped at half so the run always keeps >= half.
+    let launch_deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let probe_budget = if headless {
+        DEFAULT_PROBE_TIMEOUT.min(Duration::from_secs(timeout_secs) / 2)
+    } else {
+        DEFAULT_PROBE_TIMEOUT
+    };
+    println!(
+        "probing {} engine(s) in parallel ({}ms budget each{})",
+        kinds.len(),
+        probe_budget.as_millis(),
+        if headless { ", counts toward --timeout" } else { "" }
+    );
+    let probed = probe_all(&kinds, probe_budget);
+    let caps_for = |kind: EngineKind| {
+        probed
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, caps)| caps)
+    };
     if headless {
         let prompt = prompt.unwrap();
         let checkpoint = EngineCheckpoint::new(format!("locus-launch-{}-{}", agent.id, now_unix()))
@@ -3896,8 +3950,8 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                     error: "api engine is a stub (no HTTP client); not spawned".into(),
                 };
             }
-            let caps = adapter.probe();
-            if !caps.installed {
+            let caps = caps_for(kind);
+            if !caps.is_some_and(|c| c.installed) {
                 return AttemptOutcome::FailedBeforeSideEffects {
                     error: format!("{} not installed", kind.as_str()),
                 };
@@ -3921,8 +3975,19 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 println!("note [{}]: {note}", kind.as_str());
             }
             println!("running: {} {}", spec.program, spec.args.join(" "));
+            // Remaining share of the total --timeout budget after
+            // probing (QA-PERF-02); never a fresh full timeout.
+            let remaining = launch_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return AttemptOutcome::FailedBeforeSideEffects {
+                    error: format!(
+                        "{} not started: --timeout {timeout_secs}s exhausted by probing",
+                        kind.as_str()
+                    ),
+                };
+            }
             let run_opts = RunOptions {
-                timeout: Duration::from_secs(timeout_secs),
+                timeout: remaining,
                 max_output_bytes: 1024 * 1024,
             };
             match run_command_spec(&spec, &run_opts) {
@@ -3983,8 +4048,8 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 continue;
             }
             let adapter = adapter_for(*kind);
-            let caps = adapter.probe();
-            if !caps.installed {
+            let caps = caps_for(*kind);
+            if !caps.is_some_and(|c| c.installed) {
                 println!("{}: unavailable (not installed) — trying fallback", kind.as_str());
                 last_error = format!("{} not installed", kind.as_str());
                 continue;
