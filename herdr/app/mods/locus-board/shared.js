@@ -61,9 +61,11 @@ export const THEMES = {
 };
 export const DEFAULT_THEME = "tokyo-night";
 export function themeName(ui) {
+  const known = (n) => typeof n === "string" &&
+    Object.prototype.hasOwnProperty.call(THEMES, n);
   const fromShared = shared("locus.theme");
-  if (fromShared && THEMES[fromShared]) return fromShared;
-  if (ui && THEMES[ui.theme]) return ui.theme;
+  if (known(fromShared)) return fromShared;
+  if (ui && known(ui.theme)) return ui.theme;
   return DEFAULT_THEME;
 }
 export function tokens(ui) {
@@ -153,9 +155,9 @@ export function selectView(name) {
 export function statusMeta(t, status) {
   switch (status) {
     case "working": return { label: "working", color: t.working, glyph: "●" };
-    case "assigned": return { label: "waiting", color: t.waiting, glyph: "●" };
+    case "assigned": return { label: "assigned", color: t.waiting, glyph: "●" };
     case "waiting": return { label: "waiting", color: t.waiting, glyph: "●" };
-    case "blocked": return { label: "approval", color: t.approval, glyph: "!" };
+    case "blocked": return { label: "blocked", color: t.approval, glyph: "!" };
     case "approval": return { label: "approval", color: t.approval, glyph: "!" };
     case "failed": return { label: "failed", color: t.failed, glyph: "×" };
     case "error": return { label: "failed", color: t.failed, glyph: "×" };
@@ -189,11 +191,15 @@ export function sectionLabel(t, text) {
 }
 export function panelHeader(t, title, cache, right) {
   const head = h_flex().items_center().gap(8)
-    .child(div().text_size(13).font_semibold().text_color(t.fg).child(title))
-    .child(div().flex_1())
-    .child(div().text_size(11)
-      .text_color(isStale(cache) ? t.approval : t.mutedText)
+    .child(div().text_size(15).font_semibold().text_color(t.fg).child(title))
+    .child(div().flex_1());
+  // Fresh state is already shown in topbar/statusbar; the header banner
+  // only speaks up when something is wrong (stale/unavailable/loading).
+  const fresh = cache.status === "ok" && cache.state && !isStale(cache);
+  if (!fresh) {
+    head.child(div().text_size(11).text_color(t.approval)
       .child(banner(cache)));
+  }
   if (right) head.child(right);
   return head;
 }
@@ -221,7 +227,7 @@ export function button(t, id, label, opts, onClick) {
 export function chip(t, id, label, active, onClick) {
   return div().id(id).flex_shrink_0().px(8).py(2).rounded(4)
     .bg(active ? t.selection : t.bg).border(1)
-    .border_color(active ? t.borderStrong : t.border)
+    .border_color(active ? t.accent : t.border)
     .text_size(11).font_medium()
     .text_color(active ? t.accentText : t.secondary)
     .cursor_pointer().hover((s) => s.bg(t.hover))
@@ -297,7 +303,15 @@ export class StateView extends View {
   }
 
   refresh(cx) {
+    if (this.refreshing) return; // no overlap: stale results must not
+    this.refreshing = true;      // overwrite newer cache/uiRaw
     cx.spawn(async (cx) => {
+      try { await this.refreshOnce(cx); }
+      finally { this.refreshing = false; }
+    });
+  }
+
+  async refreshOnce(cx) {
       let next = { status: "unavailable", state: null };
       try {
         const raw = await readTextFile(home() + "/.locus/state.json");
@@ -330,8 +344,18 @@ export class StateView extends View {
           this.approvals = null;
         }
       }
+      // Re-apply the persisted theme to the host once per session, so a
+      // restart with ui.json=dracula also re-themes the terminal (the
+      // layout default is Tokyo Night). Shared flag keeps 11 mod copies
+      // from re-running it; app.theme is idempotent.
+      const wanted = this.ui &&
+        Object.prototype.hasOwnProperty.call(THEMES, this.ui.theme || "")
+        ? this.ui.theme : null;
+      if (wanted && shared("locus.theme.applied") !== wanted) {
+        setShared("locus.theme.applied", wanted);
+        run("app.theme", { name: "locus-" + wanted });
+      }
       cx.notify();
-    });
   }
 
   // Persist a UI preference patch to ~/.locus/ui.json (CAS on the raw
@@ -366,7 +390,12 @@ export class StateView extends View {
   // Approval-gated commands are only ever invoked from explicit clicks
   // in the mods, with their exact arguments shown beforehand.
   locus(cx, args, doneText) {
-    if (this.busy) return;
+    if (this.busy) {
+      this.feedback = { ok: false,
+        text: "aksi sebelumnya masih berjalan — tunggu selesai" };
+      cx.notify();
+      return;
+    }
     this.busy = true;
     this.feedback = { ok: true, text: "running locus " + args.join(" ") + "…" };
     cx.notify();
@@ -396,12 +425,15 @@ export class StateView extends View {
 export function parseApprovals(stdout) {
   const out = [];
   for (const line of String(stdout || "").split("\n")) {
-    const m = line.trim().match(
-      /^(req-\S+)\s+kind=(\S+)\s+agent=(\S+)\s+cwd=(\S+)\s+command=(.*)$/);
-    if (m) {
-      out.push({ id: m[1], kind: m[2], agent: m[3], cwd: m[4],
-                 command: m[5] });
-    }
+    const text = line.trim();
+    if (!text || text === "no pending approval requests") continue;
+    const m = text.match(
+      /^(req-\S+)\s+kind=(\S+)\s+agent=(\S+)\s+cwd=(.*?)\s+command=(.*)$/);
+    // An unparsable line means a pending request we cannot show exactly;
+    // report unavailable (null), never a false-empty list.
+    if (!m) return null;
+    out.push({ id: m[1], kind: m[2], agent: m[3], cwd: m[4],
+               command: m[5] });
   }
   return out;
 }

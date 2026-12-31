@@ -134,7 +134,7 @@ export default class LocusInspector extends StateView {
         (active === null ? "unavailable" : active) + "/" +
         (limit === null ? "unavailable" : limit)));
     } else {
-      section.child(bar(t, active, limit, t.accent2));
+      section.child(bar(t, active, limit, t.accent));
     }
     if (usage && usage.period) {
       section.child(kv(t, "period", val(usage.period)));
@@ -144,7 +144,7 @@ export default class LocusInspector extends StateView {
 
   pendingSection(t, agent) {
     const { approvals, inbox } = this.pendingCounts(agent);
-    const section = v_flex().gap(4).child(sectionLabel(t, "Pending"))
+    const section = v_flex().gap(4).child(sectionLabel(t, "Pending (agent ini)"))
       .child(kv(t, "approvals",
         approvals === null ? "unavailable" : String(approvals),
         approvals > 0 ? t.approval : undefined))

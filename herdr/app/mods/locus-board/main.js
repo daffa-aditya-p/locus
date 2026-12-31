@@ -154,7 +154,8 @@ export default class LocusBoard extends StateView {
     }
     root.child(sectionLabel(t, "Tambah task"))
       .child(h_flex().gap(8).items_center()
-        .child(div().flex_1().child(Input.new(this.titleInput)))
+        .child(div().w(420).px(8).py(4).rounded(4).bg(t.bg).border(1)
+          .border_color(t.borderStrong).child(Input.new(this.titleInput)))
         .child(button(t, "add-task", "Tambah",
           { primary: true, disabled: this.busy },
           () => this.addTask(cx))))

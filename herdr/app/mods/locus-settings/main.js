@@ -58,7 +58,7 @@ export default class LocusSettings extends StateView {
     const coord = agents
       ? agents.find((a) => a && a.id === "coordinator") : null;
     if (!coord) return null;
-    const label = coord.display_name || coord.name;
+    const label = coord.name || coord.display_name; // name = display label
     return typeof label === "string" && label ? label : null;
   }
 

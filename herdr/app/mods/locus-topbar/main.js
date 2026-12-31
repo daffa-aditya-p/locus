@@ -21,7 +21,7 @@ export default class LocusTopbar extends StateView {
   workspaceName() {
     try {
       const list = spaces() || [];
-      const active = list.find((s) => s && s.active) || list[0];
+      const active = list.find((s) => s && s.active);
       if (active && typeof active.name === "string" && active.name) {
         return active.name;
       }
@@ -125,7 +125,7 @@ export default class LocusTopbar extends StateView {
       .child(div().flex_shrink_0().text_size(14).font_semibold()
         .text_color(t.fg).child("locus."))
       .child(div().min_w(0).truncate().text_size(12).text_color(t.secondary)
-        .child(this.workspaceName()))
+        .child(this.workspaceName() === "locus" ? "" : this.workspaceName()))
       .child(this.dropdown(t))
       .child(div().flex_1())
       .child(pendingBadge)

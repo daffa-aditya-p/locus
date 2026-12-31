@@ -15,7 +15,7 @@ export default class LocusStatusbar extends StateView {
   workspaceName() {
     try {
       const list = spaces() || [];
-      const active = list.find((s) => s && s.active) || list[0];
+      const active = list.find((s) => s && s.active);
       if (active && typeof active.name === "string" && active.name) {
         return active.name;
       }
@@ -29,7 +29,9 @@ export default class LocusStatusbar extends StateView {
     try {
       const list = terminals();
       if (!Array.isArray(list)) return null;
-      return list.filter((x) => x && x.state === "live").length;
+      return list.some((x) => x && x.state)
+        ? list.filter((x) => x && x.state === "live").length
+        : list.length;
     } catch (e) {
       return null;
     }
@@ -59,7 +61,10 @@ export default class LocusStatusbar extends StateView {
 
     let workers = usage ? num(usage.workers_active) : null;
     if (workers === null && agents) {
-      workers = agents.filter((a) => a && a.status === "working").length;
+      // Fallback mirrors CLI semantics: non-coordinator agents with an
+      // active task (working/assigned).
+      workers = agents.filter((a) => a && a.role !== "coordinator" &&
+        (a.status === "working" || a.status === "assigned")).length;
     }
     const limitFromUsage = usage ? num(usage.workers_limit) : null;
     const limit = limitFromUsage !== null && limitFromUsage > 0
@@ -81,7 +86,10 @@ export default class LocusStatusbar extends StateView {
       .accessibility_label("Workers, open Summary")
       .on_click(() => selectView("Summary"))
       .child(item("workers " +
-        (workers === null ? "unavailable" : workers + "/" + limit),
+        (workers === null ? "unavailable"
+          : workers + "/" + limit +
+            (limitFromUsage === null || limitFromUsage <= 0
+              ? " (default)" : "")),
         workers === null ? t.unknown : t.secondary));
     if (workers !== null) {
       const frac = Math.max(0, Math.min(1, workers / limit));

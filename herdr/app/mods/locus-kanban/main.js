@@ -162,7 +162,7 @@ export default class LocusKanban extends StateView {
     const colEls = columns.map(([key, label]) => {
       const inCol = sortColumn(
         visible.filter((x) => category(x) === key));
-      const col = v_flex().flex_1().gap(4).px(8).py(8).rounded(4)
+      const col = v_flex().flex_1().h_full().gap(4).px(8).py(8).rounded(4)
         .bg(t.panel).border(1).border_color(t.border)
         .child(h_flex().gap(4).items_center()
           .child(div().size(8).rounded_full().bg(stateColor(t, key)))
@@ -178,7 +178,7 @@ export default class LocusKanban extends StateView {
       }
       return col;
     });
-    return root.child(h_flex().flex_1().gap(8).children(colEls));
+    return root.child(h_flex().flex_1().items_start().gap(8).children(colEls));
   }
 
   taskRow(t, cx, task, colKey, i) {

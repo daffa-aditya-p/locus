@@ -74,20 +74,16 @@ export default class LocusAgents extends StateView {
   }
 
   approvalCount(agentId) {
+    // Only real approval requests (locus approval list). Inbox items of
+    // kind=approval are decision records, not grants; counting them here
+    // conflated two sources. null (unavailable) shows no badge; Inbox
+    // and Inspector label that state explicitly.
+    if (!Array.isArray(this.approvals)) return 0;
     const id = String(agentId).toLowerCase();
-    let fromCli = 0;
-    if (Array.isArray(this.approvals)) {
-      fromCli = this.approvals.filter(
-        (a) => a && String(a.agent).toLowerCase() === id).length;
-    }
-    let fromInbox = 0;
-    const pending = pendingInbox(this.cache.state);
-    if (pending) {
-      fromInbox = pending.filter((i) => i.kind === "approval" &&
-        String(i.agent_id || "").toLowerCase() === id).length;
-    }
-    return Math.max(fromCli, fromInbox);
+    return this.approvals.filter(
+      (a) => a && String(a.agent).toLowerCase() === id).length;
   }
+
 
   select(id) {
     setShared("locus.selected_agent", id);
@@ -117,10 +113,16 @@ export default class LocusAgents extends StateView {
       .child(statusDot(t, agent ? agent.status : null))
       .child(div().flex_1().min_w(0).truncate().text_size(13)
         .font_semibold().text_color(t.fg).child(row.name));
-    if (approvals > 0) {
-      line1.child(badge(t, "approval " + approvals, t.approval));
-    }
     line1.child(statusBadge(t, agent ? agent.status : null));
+    // Approval count rides the subtitle line: a second badge on line 1
+    // truncates the agent name at sidebar width (seen in screenshots).
+    const line2 = h_flex().pl(16).gap(6).items_center();
+    if (approvals > 0) {
+      line2.child(div().flex_shrink_0().text_size(11).font_semibold()
+        .text_color(t.approval).child("! approval " + approvals));
+    }
+    line2.child(div().flex_1().min_w(0).truncate().text_size(11)
+      .text_color(t.mutedText).child(String(subtitle)));
     return v_flex().id("agent-" + row.id).gap(2).px(8).py(6).rounded(4)
       .bg(selected ? t.selection : t.panel)
       .border_l(2).border_color(selected ? t.accent : t.panel)
@@ -129,8 +131,7 @@ export default class LocusAgents extends StateView {
       .accessibility_label(row.name + (selected ? ", selected" : ""))
       .on_click(() => this.select(row.id))
       .child(line1)
-      .child(div().pl(16).truncate().text_size(11).text_color(t.mutedText)
-        .child(String(subtitle)));
+      .child(line2);
   }
 
   footer(t) {
@@ -145,7 +146,9 @@ export default class LocusAgents extends StateView {
     if (usage && usage.period) workers += " · " + usage.period;
     let live = "Herdr terminals live: unavailable";
     try {
-      live = "Herdr terminals live: " + terminals().length;
+      const all = terminals();
+      live = "Herdr terminals live: " + (all.some((x) => x && x.state)
+        ? all.filter((x) => x && x.state === "live").length : all.length);
     } catch (e) { /* keep unavailable */ }
     return v_flex().gap(4)
       .child(div().h(1).bg(t.border))

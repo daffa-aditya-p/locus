@@ -44,12 +44,15 @@ export default class LocusSummary extends StateView {
   workersSection(t, state, usage) {
     const agents = objs(agentsOf(state));
     let active = usage ? num(usage.workers_active) : null;
-    let source = "usage.workers_active";
+    let source = "usage state.json";
     if (active === null && agents) {
-      active = agents.filter((a) => a.status === "working").length;
-      source = "agents berstatus working dalam state";
+      active = agents.filter((a) => a.role !== "coordinator" &&
+        (a.status === "working" || a.status === "assigned")).length;
+      source = "agent worker bertask aktif dalam state";
     }
-    const limit = (usage && num(usage.workers_limit)) || 2;
+    const rawLimit = usage ? num(usage.workers_limit) : null;
+    const limit = rawLimit !== null && rawLimit > 0 ? rawLimit : 2;
+    const limitNote = rawLimit !== null && rawLimit > 0 ? "" : " (default)";
     const rows = [sectionLabel(t, "Workers")];
     if (active === null) {
       rows.push(emptyNote(t, "workers unavailable (no state)"));
@@ -58,7 +61,7 @@ export default class LocusSummary extends StateView {
     const fill = Math.round(160 * Math.min(1, active / limit));
     rows.push(h_flex().items_center().gap(8)
       .child(div().text_size(13).font_semibold().text_color(t.fg)
-        .child(active + " / " + limit))
+        .child(active + " / " + limit + limitNote))
       .child(div().w(160).h(6).rounded(4).bg(t.hover)
         .child(div().w(fill).h(6).rounded(4)
           .bg(active > limit ? t.failed : t.accent)))
@@ -82,8 +85,9 @@ export default class LocusSummary extends StateView {
       tasks.filter((x) => x.state === s).length]);
     const other = tasks.filter((x) => !TASK_STATES.includes(x.state)).length;
     if (other > 0) counts.push(["other/unknown", other]);
+    const label = (s) => s.replace(/_/g, " ");
     rows.push(h_flex().flex_wrap().gap(4).children(counts.map(([s, n]) =>
-      chip(t, "task-" + s, s + " " + n, false,
+      chip(t, "task-" + s, label(s) + " " + n, false,
         () => selectView("Board")))));
     rows.push(div().text_size(11).text_color(t.mutedText)
       .child("klik hitungan untuk membuka Board"));
