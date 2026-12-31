@@ -11,7 +11,7 @@
 # is a moving branch that selects the current stable Rust toolchain —
 # that is intentional (we want to know when stable breaks us), but it
 # means CI is NOT bit-reproducible over time. The workspace floor is
-# rust-version = "1.75" in Cargo.toml; CI does not currently test that
+# rust-version = "1.89" in Cargo.toml; CI does not currently test that
 # MSRV, only current stable. Pin to a SHA / fixed toolchain version
 # here if reproducibility ever matters more than early breakage signal.
 

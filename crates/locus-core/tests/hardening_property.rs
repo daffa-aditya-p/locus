@@ -505,62 +505,60 @@ fn queue_random_operations_hold_invariants() {
             let existing: Vec<String> = queue.tasks().iter().map(|t| t.id.clone()).collect();
             // Ok(true) = op succeeded, Ok(false) = op rejected (must be
             // a no-op), Err = test bug.
-            let outcome: Result<bool, String> = (|| {
-                match rng.below(10) {
-                    // Insert (sometimes pre-active, sometimes dependent).
-                    0..=2 => {
-                        next_id += 1;
-                        let id = format!("t{next_id}");
-                        let mut task = Task::new(&id, format!("task {round}-{next_id}"))
-                            .with_priority(*rng.pick(&priorities));
-                        if let Some(a) = rng.pick(&assignees) {
-                            task = task.with_assignee(*a);
-                        }
-                        if !existing.is_empty() && rng.chance(1, 3) {
-                            task = task.with_dependencies(vec![rng.pick(&existing).clone()]);
-                        }
-                        if rng.chance(1, 4) {
-                            task.state = *rng.pick(&LifecycleState::ALL);
-                        }
-                        Ok(queue.insert(task).is_ok())
+            let outcome: Result<bool, String> = match rng.below(10) {
+                // Insert (sometimes pre-active, sometimes dependent).
+                0..=2 => {
+                    next_id += 1;
+                    let id = format!("t{next_id}");
+                    let mut task = Task::new(&id, format!("task {round}-{next_id}"))
+                        .with_priority(*rng.pick(&priorities));
+                    if let Some(a) = rng.pick(&assignees) {
+                        task = task.with_assignee(*a);
                     }
-                    3 if !existing.is_empty() => {
-                        let id = rng.pick(&existing).clone();
-                        Ok(queue.start(&id).is_ok())
+                    if !existing.is_empty() && rng.chance(1, 3) {
+                        task = task.with_dependencies(vec![rng.pick(&existing).clone()]);
                     }
-                    4 if !existing.is_empty() => {
-                        let id = rng.pick(&existing).clone();
-                        let to = *rng.pick(&LifecycleState::ALL);
-                        Ok(queue.transition(&id, to).is_ok())
+                    if rng.chance(1, 4) {
+                        task.state = *rng.pick(&LifecycleState::ALL);
                     }
-                    5 if !existing.is_empty() => {
-                        let id = rng.pick(&existing).clone();
-                        Ok(queue
-                            .complete_and_dormant(&id, Checkpoint::new("done", "test"))
-                            .is_ok())
-                    }
-                    6 if !existing.is_empty() => {
-                        let id = rng.pick(&existing).clone();
-                        match rng.below(4) {
-                            0 => Ok(queue.cancel_and_dormant(&id).is_ok()),
-                            1 => Ok(queue.fail(&id).is_ok()),
-                            2 => Ok(queue.recover(&id).is_ok()),
-                            _ => Ok(queue.requeue(&id).is_ok()),
-                        }
-                    }
-                    7 => Ok(queue.start_next().map(|_| true).unwrap_or(false)),
-                    8 if !existing.is_empty() => {
-                        let id = rng.pick(&existing).clone();
-                        let target = *rng.pick(&assignees);
-                        Ok(queue.assign(&id, target.map(str::to_string)).is_ok())
-                    }
-                    9 if !existing.is_empty() => {
-                        let id = rng.pick(&existing).clone();
-                        Ok(queue.remove(&id).is_some())
-                    }
-                    _ => Ok(true), // no existing task to act on
+                    Ok(queue.insert(task).is_ok())
                 }
-            })();
+                3 if !existing.is_empty() => {
+                    let id = rng.pick(&existing).clone();
+                    Ok(queue.start(&id).is_ok())
+                }
+                4 if !existing.is_empty() => {
+                    let id = rng.pick(&existing).clone();
+                    let to = *rng.pick(&LifecycleState::ALL);
+                    Ok(queue.transition(&id, to).is_ok())
+                }
+                5 if !existing.is_empty() => {
+                    let id = rng.pick(&existing).clone();
+                    Ok(queue
+                        .complete_and_dormant(&id, Checkpoint::new("done", "test"))
+                        .is_ok())
+                }
+                6 if !existing.is_empty() => {
+                    let id = rng.pick(&existing).clone();
+                    match rng.below(4) {
+                        0 => Ok(queue.cancel_and_dormant(&id).is_ok()),
+                        1 => Ok(queue.fail(&id).is_ok()),
+                        2 => Ok(queue.recover(&id).is_ok()),
+                        _ => Ok(queue.requeue(&id).is_ok()),
+                    }
+                }
+                7 => Ok(queue.start_next().map(|_| true).unwrap_or(false)),
+                8 if !existing.is_empty() => {
+                    let id = rng.pick(&existing).clone();
+                    let target = *rng.pick(&assignees);
+                    Ok(queue.assign(&id, target.map(str::to_string)).is_ok())
+                }
+                9 if !existing.is_empty() => {
+                    let id = rng.pick(&existing).clone();
+                    Ok(queue.remove(&id).is_some())
+                }
+                _ => Ok(true), // no existing task to act on
+            };
             let succeeded = outcome.unwrap();
             if !succeeded {
                 assert_eq!(

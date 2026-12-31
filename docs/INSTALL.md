@@ -14,7 +14,7 @@
 | Requirement | Why | Notes |
 |---|---|---|
 | Herdr app + herdr-core (primary stack) | Terminal/workspace runtime, layouts, mods | Or Herdr TUI as the secondary stack. The stacks do **not** share agents/config — pick one. |
-| Rust toolchain (to build from source) | LOCUS is a Rust workspace | Workspace declares `rust-version = "1.75"`, edition 2021 (see `Cargo.toml`). A prebuilt binary is a packaging goal, not available yet. |
+| Rust toolchain (to build from source) | LOCUS is a Rust workspace | Workspace declares `rust-version = "1.89"`, edition 2021 (see `Cargo.toml`). A prebuilt binary is a packaging goal, not available yet. |
 | At least one engine | Workers need a brain | `agy`, `codex`, or `opencode` CLI, or API access. Each has its own install/auth — LOCUS never handles your engine credentials. |
 | Git | Checkpointing worker changes, worktrees | Assumed present; `locus doctor` should verify. |
 

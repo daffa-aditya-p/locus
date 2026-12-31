@@ -7,4 +7,4 @@ rust-version.workspace = true
 
 [dependencies]
 locus-core = { path = "../locus-core" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }

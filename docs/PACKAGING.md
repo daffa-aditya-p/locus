@@ -35,7 +35,7 @@ system SQLite dependency to install.
   `dtolnay/rust-toolchain@stable` is a moving branch that selects
   current stable Rust — intentional, so stable breakage is seen
   early, but it means CI is not bit-reproducible over time. The
-  workspace floor `rust-version = "1.75"` (MSRV) is **not** tested
+  workspace floor `rust-version = "1.89"` (MSRV) is **not** tested
   by CI yet; only current stable is.
 
 ## Release (`.github/workflows/release.yml`)
