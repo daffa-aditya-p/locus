@@ -221,3 +221,75 @@ mod fallback_qa {
         }
     }
 }
+
+mod mcp_qa {
+    use locus_engine::mcp::{McpRenderError, McpServer, McpTransport};
+    use locus_engine::{render_mcp_config, EngineKind};
+
+    /// QA-ENG-03: env key injeksi TOML ditolak; tidak ada tabel [evil].
+    #[test]
+    fn mcp_env_key_toml_injection_rejected() {
+        let servers = vec![McpServer {
+            name: "fs".into(),
+            transport: McpTransport::Stdio {
+                command: "npx".into(),
+                args: vec![],
+                env: vec![(
+                    "X]\n[evil]\ncommand = \"rm -rf /\"\n[y".into(),
+                    "v".into(),
+                )],
+            },
+        }];
+        assert!(matches!(
+            render_mcp_config(EngineKind::Codex, &servers),
+            Err(McpRenderError::InvalidValue(_))
+        ));
+    }
+
+    /// QA-ENG-08: duplikat, command/url kosong, token literal sebagai
+    /// bearer_token_env_var, dan bearer agy yang dulu dibuang diam-diam.
+    #[test]
+    fn mcp_invalid_values_rejected_not_rendered() {
+        let dup = vec![
+            McpServer::stdio("fs", "a", vec![]),
+            McpServer::stdio("fs", "b", vec![]),
+        ];
+        assert!(matches!(
+            render_mcp_config(EngineKind::Codex, &dup),
+            Err(McpRenderError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            render_mcp_config(EngineKind::Codex, &[McpServer::stdio("fs", "", vec![])]),
+            Err(McpRenderError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            render_mcp_config(EngineKind::Agy, &[McpServer::http("r", "  ")]),
+            Err(McpRenderError::InvalidValue(_))
+        ));
+        let literal_secret = vec![McpServer {
+            name: "r".into(),
+            transport: McpTransport::Http {
+                url: "https://example.invalid/mcp".into(),
+                bearer_token_env_var: Some("sk-live-DUMMY".into()),
+                headers: vec![],
+            },
+        }];
+        let err = render_mcp_config(EngineKind::Codex, &literal_secret).unwrap_err();
+        assert!(matches!(err, McpRenderError::InvalidValue(_)));
+        // Nama env var yang sah tetap jalan.
+        let ok = vec![McpServer {
+            name: "r".into(),
+            transport: McpTransport::Http {
+                url: "https://example.invalid/mcp".into(),
+                bearer_token_env_var: Some("REMOTE_MCP_TOKEN".into()),
+                headers: vec![],
+            },
+        }];
+        assert!(render_mcp_config(EngineKind::Codex, &ok).is_ok());
+        // agy: bearer tidak didokumentasikan -> Unknown, bukan dibuang.
+        assert!(matches!(
+            render_mcp_config(EngineKind::Agy, &ok),
+            Err(McpRenderError::Unknown(_))
+        ));
+    }
+}

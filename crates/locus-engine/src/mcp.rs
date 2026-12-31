@@ -73,6 +73,9 @@ pub enum McpRenderError {
     Unknown(String),
     Unsupported(String),
     InvalidName(String),
+    /// Nilai config invalid (command/url kosong, nama env var bukan
+    /// identifier, server duplikat) — ditolak, bukan dirender diam-diam.
+    InvalidValue(String),
 }
 
 impl fmt::Display for McpRenderError {
@@ -81,6 +84,7 @@ impl fmt::Display for McpRenderError {
             McpRenderError::Unknown(m) => write!(f, "UNKNOWN (not in audit): {m}"),
             McpRenderError::Unsupported(m) => write!(f, "unsupported: {m}"),
             McpRenderError::InvalidName(m) => write!(f, "invalid MCP server name: {m:?}"),
+            McpRenderError::InvalidValue(m) => write!(f, "invalid MCP value: {m}"),
         }
     }
 }
@@ -143,7 +147,9 @@ fn toml_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04X}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -151,17 +157,75 @@ fn toml_str(s: &str) -> String {
     out
 }
 
+fn check_env_var_name(name: &str, what: &str) -> Result<(), McpRenderError> {
+    // Nama env var harus identifier; nilai yang bukan identifier
+    // (mis. token literal yang salah tempat) ditolak supaya secret
+    // tidak bocor ke file config hasil render.
+    let mut chars = name.chars();
+    let valid = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(McpRenderError::InvalidValue(format!(
+            "{what} {name:?} is not an env var name (pass the NAME, never a literal token)"
+        )))
+    }
+}
+
+fn check_servers(servers: &[McpServer]) -> Result<(), McpRenderError> {
+    let mut seen: Vec<&str> = Vec::new();
+    for s in servers {
+        check_name(&s.name)?;
+        if seen.contains(&s.name.as_str()) {
+            // Tabel TOML / key JSON duplikat = config invalid.
+            return Err(McpRenderError::InvalidValue(format!(
+                "duplicate MCP server name {:?}",
+                s.name
+            )));
+        }
+        seen.push(&s.name);
+        match &s.transport {
+            McpTransport::Stdio { command, env, .. } => {
+                if command.trim().is_empty() {
+                    return Err(McpRenderError::InvalidValue(format!(
+                        "server {:?}: empty command",
+                        s.name
+                    )));
+                }
+                for (k, _) in env {
+                    check_env_var_name(k, "env key")?;
+                }
+            }
+            McpTransport::Http {
+                url,
+                bearer_token_env_var,
+                ..
+            } => {
+                if url.trim().is_empty() {
+                    return Err(McpRenderError::InvalidValue(format!(
+                        "server {:?}: empty url",
+                        s.name
+                    )));
+                }
+                if let Some(var) = bearer_token_env_var {
+                    check_env_var_name(var, "bearer_token_env_var")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn render_mcp_config(
     kind: EngineKind,
     servers: &[McpServer],
 ) -> Result<String, McpRenderError> {
-    for s in servers {
-        check_name(&s.name)?;
-    }
+    check_servers(servers)?;
     match kind {
         EngineKind::Codex => Ok(render_codex(servers)),
         EngineKind::OpenCode => render_opencode(servers),
-        EngineKind::Agy => Ok(render_agy(servers)),
+        EngineKind::Agy => render_agy(servers),
         EngineKind::ExternalApi => Err(McpRenderError::Unsupported(
             "ExternalApi stub has no MCP config dialect".into(),
         )),
@@ -184,7 +248,7 @@ fn render_codex(servers: &[McpServer]) -> String {
                 if !env.is_empty() {
                     out.push_str(&format!("\n[mcp_servers.{}.env]\n", s.name));
                     for (k, v) in env {
-                        out.push_str(&format!("{} = {}\n", k, toml_str(v)));
+                        out.push_str(&format!("{} = {}\n", toml_str(k), toml_str(v)));
                     }
                 }
             }
@@ -251,7 +315,7 @@ fn render_opencode(servers: &[McpServer]) -> Result<String, McpRenderError> {
     ))
 }
 
-fn render_agy(servers: &[McpServer]) -> String {
+fn render_agy(servers: &[McpServer]) -> Result<String, McpRenderError> {
     // Audit: mcp_config.json root mcpServers; stdio command+args+env,
     // remote serverUrl (alias url) + headers.
     let mut entries: Vec<String> = Vec::new();
@@ -267,7 +331,19 @@ fn render_agy(servers: &[McpServer]) -> String {
                 }
                 format!("{{{}}}", parts.join(", "))
             }
-            McpTransport::Http { url, headers, .. } => {
+            McpTransport::Http {
+                url,
+                bearer_token_env_var,
+                headers,
+            } => {
+                if bearer_token_env_var.is_some() {
+                    // Dialek agy di audit hanya headers; membuang auth
+                    // diam-diam membuat server jalan tanpa autentikasi.
+                    return Err(McpRenderError::Unknown(
+                        "agy MCP bearer_token_env_var not documented in audit;                          use headers explicitly"
+                            .into(),
+                    ));
+                }
                 let mut parts = vec![format!("\"serverUrl\": {}", json_str(url))];
                 if !headers.is_empty() {
                     parts.push(format!("\"headers\": {}", json_str_map(headers)));
@@ -277,5 +353,5 @@ fn render_agy(servers: &[McpServer]) -> String {
         };
         entries.push(format!("{}: {}", json_str(&s.name), body));
     }
-    format!("{{\"mcpServers\": {{{}}}}}\n", entries.join(", "))
+    Ok(format!("{{\"mcpServers\": {{{}}}}}\n", entries.join(", ")))
 }
