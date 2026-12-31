@@ -650,6 +650,17 @@ fn acquire_home_lock(home: &Path) -> CliResult<HomeLock> {
     }
 }
 
+/// fd lock dan path lock menunjuk inode yang sama (bukan symlink,
+/// bukan inode yatim hasil unlink+recreate)?
+#[cfg(unix)]
+fn lock_inode_matches(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => !b.file_type().is_symlink() && a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 #[cfg(unix)]
 fn acquire_home_lock_unix(path: &Path) -> CliResult<HomeLock> {
     use std::io::{Seek, SeekFrom, Write};
@@ -665,6 +676,14 @@ fn acquire_home_lock_unix(path: &Path) -> CliResult<HomeLock> {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
 
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    // Inode replacement: file lock bisa di-unlink+diganti (atau
+    // symlink ditanam) selagi kita menunggu/membuka; flock pada
+    // inode yatim tidak mengecualikan pembuka inode baru di path
+    // yang sama. Sesudah flock berhasil, verifikasi dev+ino fd ==
+    // dev+ino path (symlink_metadata: symlink di path = mismatch);
+    // mismatch -> lepas, buka ulang path yang sekarang.
+    'open: loop {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -672,9 +691,20 @@ fn acquire_home_lock_unix(path: &Path) -> CliResult<HomeLock> {
         .truncate(false)
         .open(path)
         .map_err(|e| io_err(&format!("open {}", path.display()), e))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+            let same_inode = lock_inode_matches(&file, path);
+            if !same_inode {
+                if std::time::Instant::now() >= deadline {
+                    return Err(CliError::runtime(format!(
+                        "lock file {} terus diganti inode-nya; menolak lanjut tanpa eksklusi",
+                        path.display()
+                    )));
+                }
+                drop(file);
+                std::thread::sleep(Duration::from_millis(10));
+                continue 'open;
+            }
             // Record holder pid for the waiter error message / manual
             // inspection. Best-effort: the flock, not this, is the lock.
             let _ = file.set_len(0);
@@ -698,6 +728,7 @@ fn acquire_home_lock_unix(path: &Path) -> CliResult<HomeLock> {
             )));
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
     }
 }
 
@@ -1177,7 +1208,22 @@ fn atomic_write(path: &Path, contents: &str) -> CliResult<()> {
     rename_with_retry(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io_err(&format!("rename to {}", path.display()), e)
-    })
+    })?;
+    // Durability: fsync file sebelum rename tidak menjamin entri
+    // direktori hasil rename selamat dari power loss; fsync parent
+    // dir sesudah rename. Unix saja (Windows tidak punya padanan
+    // portabel lewat std); kegagalan dilaporkan, bukan disembunyikan,
+    // walau rename sudah terjadi.
+    #[cfg(unix)]
+    {
+        let parent = path.parent().filter(|d| !d.as_os_str().is_empty());
+        let dir = parent.unwrap_or_else(|| Path::new("."));
+        let f = std::fs::File::open(dir)
+            .map_err(|e| io_err(&format!("open dir {} untuk fsync", dir.display()), e))?;
+        f.sync_all()
+            .map_err(|e| io_err(&format!("fsync dir {}", dir.display()), e))?;
+    }
+    Ok(())
 }
 
 /// Locate a tool on PATH for doctor/`gh` checks. Delegates to
@@ -4829,10 +4875,13 @@ fn run(argv: &[String]) -> CliResult<()> {
         "inbox" => matches!(tail.first().map(|s| s.as_str()), Some("add" | "resolve")),
         "memory" => matches!(
             tail.first().map(|s| s.as_str()),
-            Some("add" | "restore" | "consolidate" | "delete")
+            Some("add" | "restore" | "consolidate" | "delete" | "backup")
         ),
         "state" => true,
         "agents" => tail.first().map(|s| s.as_str()) == Some("rename"),
+        // github menulis github.json + state.json; tanpa lock ia
+        // balapan dengan mutasi lain yang me-refresh state.
+        "github" => true,
         _ => false,
     };
     let _home_lock = if mutating && !tail.iter().any(|a| a == "--help" || a == "-h") {
@@ -5248,6 +5297,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_inode_matches_menolak_symlink_dan_inode_pengganti() {
+        let dir = temp_home("lock-inode");
+        let path = dir.join(".locus.lock");
+        let file = std::fs::File::create(&path).unwrap();
+        assert!(lock_inode_matches(&file, &path));
+        // Inode diganti di path yang sama: fd lama yatim.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::File::create(&path).unwrap();
+        assert!(!lock_inode_matches(&file, &path));
+        // Symlink di path lock tidak pernah cocok.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.join("target"), &path).unwrap();
+        assert!(!lock_inode_matches(&file, &path));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
