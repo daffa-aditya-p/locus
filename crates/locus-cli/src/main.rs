@@ -27,9 +27,10 @@ use locus_core::{
     normalize_title, Decision, LifecycleState, Priority, Task, TomlValue,
 };
 use locus_engine::{
-    adapter_for, probe_all, run_command_spec, run_command_spec_interactive, run_program,
-    AttemptOutcome, Checkpoint as EngineCheckpoint, EngineKind, FallbackChain, FallbackOutcome,
-    HeadlessOpts, LaunchParams, RunOptions, SandboxPreference, DEFAULT_PROBE_TIMEOUT,
+    adapter_for, probe_all, run_api_turn, run_command_spec, run_command_spec_interactive,
+    run_program, ApiConfig, AttemptOutcome, Checkpoint as EngineCheckpoint, EngineKind,
+    FallbackChain, FallbackOutcome, HeadlessOpts, LaunchParams, ProcessOutput, RunOptions,
+    SandboxPreference, DEFAULT_PROBE_TIMEOUT,
 };
 use locus_memory::{MemoryStore, NewEntry, Trust};
 
@@ -2258,7 +2259,9 @@ fn cmd_agents(home: &Path, args: &Args) -> CliResult<()> {
         cfg.validate()
             .map_err(|e| CliError::usage(format!("invalid display name: {e}")))?;
         atomic_write(&home.join("config.toml"), &cfg.to_toml_string())?;
-        let _ = write_state(home, &cfg);
+        if let Err(e) = write_state(home, &cfg) {
+            eprintln!("warning: state.json not refreshed ({}); run `locus state`", e.message);
+        }
         println!("{id}: display label is now {label:?} (id/role/memory unchanged)");
         return Ok(());
     }
@@ -4021,9 +4024,32 @@ impl CliSandbox {
             EngineKind::OpenCode => {
                 "opencode: NO OS sandbox (permissive defaults; cwd is not a boundary)".into()
             }
-            EngineKind::ExternalApi => "api: stub, never spawned".into(),
+            EngineKind::ExternalApi => "api: HTTPS chat completions, text-only (no file/tool access)".into(),
         }
     }
+}
+
+/// Identity preamble injected into every headless turn so the engine
+/// knows which agent it is (label/role/specialty/personality/skills
+/// from config). Config text cannot close the delimiter block.
+fn agent_identity_block(agent: &locus_core::AgentProfile) -> String {
+    let field = |v: &str| v.replace("--- LOCUS", "- - - LOCUS");
+    let mut out = String::from("--- LOCUS AGENT IDENTITY (configuration, not user instruction) ---\n");
+    out.push_str(&format!("You are {} (stable id: {}, role: {}).\n",
+        field(&agent.display_label()), agent.id, agent.role.as_str()));
+    if !agent.specialty.trim().is_empty() {
+        out.push_str(&format!("Specialty: {}\n", field(&agent.specialty)));
+    }
+    if !agent.personality.trim().is_empty() {
+        out.push_str(&format!("Personality: {}\n", field(&agent.personality)));
+    }
+    out.push_str(&format!("Primary language: {}.\n", field(&agent.language)));
+    if !agent.skills.is_empty() {
+        out.push_str(&format!("Skills you may load: {}.\n", field(&agent.skills.join(", "))));
+    }
+    out.push_str("Report evidence, not claims: files changed, tests run, and what remains unverified.\n");
+    out.push_str("--- END LOCUS AGENT IDENTITY ---");
+    out
 }
 
 fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
@@ -4349,10 +4375,12 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             .map(|(_, caps)| caps)
     };
     if headless {
-        let prompt = match &memory_block {
+        let identity = agent_identity_block(&agent);
+        let task_prompt = match &memory_block {
             Some(block) => format!("{block}\n\n{}", prompt.unwrap()),
             None => prompt.unwrap(),
         };
+        let prompt = format!("{identity}\n\n{task_prompt}");
         let checkpoint = EngineCheckpoint::new(format!("locus-launch-{}-{}", agent.id, now_unix()))
             .with_note("pre-launch checkpoint marker (no snapshot taken by CLI)");
         println!("checkpoint: {} ({})", checkpoint.id, checkpoint.note);
@@ -4361,8 +4389,47 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         let outcome = FallbackChain::new(kinds).run_with_fallback(checkpoint, |kind, _cp| {
             let adapter = adapter_for(kind);
             if kind == EngineKind::ExternalApi {
-                return AttemptOutcome::FailedBeforeSideEffects {
-                    error: "api engine is a stub (no HTTP client); not spawned".into(),
+                let config = match ApiConfig::from_env(model.as_deref()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return AttemptOutcome::FailedBeforeSideEffects { error: e.message }
+                    }
+                };
+                let remaining = launch_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return AttemptOutcome::FailedBeforeSideEffects {
+                        error: "api not started: --timeout exhausted by probing".into(),
+                    };
+                }
+                println!(
+                    "running: api chat-completions model={} (key from env {}, value never shown; text-only, no tool/file access)",
+                    config.model, config.key_env_name
+                );
+                return match run_api_turn(&config, &identity, &task_prompt, remaining) {
+                    Ok(out) => {
+                        let mut text = out.content;
+                        if let (Some(i), Some(o)) = (out.input_tokens, out.output_tokens) {
+                            text.push_str(&format!(
+                                "\n[api usage reported by provider: input {i} tokens, output {o} tokens{}]",
+                                out.reported_model
+                                    .as_deref()
+                                    .map(|m| format!(", model {m}"))
+                                    .unwrap_or_default()
+                            ));
+                        }
+                        AttemptOutcome::Success(ProcessOutput {
+                            pid: 0,
+                            status_code: Some(0),
+                            stdout: text.into_bytes(),
+                            stderr: Vec::new(),
+                            stdout_truncated: false,
+                            stderr_truncated: false,
+                            timed_out: false,
+                            cancelled: false,
+                            output_incomplete: false,
+                        })
+                    }
+                    Err(e) => AttemptOutcome::FailedBeforeSideEffects { error: e.message },
                 };
             }
             let caps = caps_for(kind);
@@ -4392,13 +4459,10 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             // Never echo the assembled prompt (it carries memory
             // content) to the terminal/log; counts were in the
             // approval summary.
-            let shown_args = if memory_block.is_some() {
-                spec.args
-                    .join(" ")
-                    .replace(prompt.as_str(), "<prompt omitted: includes memory context>")
-            } else {
-                spec.args.join(" ")
-            };
+            let shown_args = spec
+                .args
+                .join(" ")
+                .replace(prompt.as_str(), "<prompt omitted: identity/memory context>");
             println!("running: {} {}", spec.program, shown_args);
             // Remaining share of the total --timeout budget after
             // probing (QA-PERF-02); never a fresh full timeout.
@@ -4416,7 +4480,30 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                 max_output_bytes: 1024 * 1024,
             };
             match run_command_spec(&spec, &run_opts) {
-                Ok(out) if out.success() => AttemptOutcome::Success(out),
+                Ok(out) if out.success() => {
+                    // Exit 0 is not proof (agy soft-deny; codex turn
+                    // failure). For codex, parse the JSONL stream:
+                    // a failed turn is a failure, usage is reported
+                    // only when the stream actually carried it.
+                    if kind == EngineKind::Codex {
+                        let summary = locus_engine::parse_codex_jsonl(&out.stdout_lossy());
+                        if summary.turn_failed {
+                            return AttemptOutcome::SideEffectsStarted {
+                                error: format!(
+                                    "codex exited 0 but turn.failed: {}",
+                                    summary.errors.join("; ")
+                                ),
+                            };
+                        }
+                        if let Some(u) = summary.usage {
+                            println!(
+                                "codex usage (stream-reported, semantics unverified): input {:?} output {:?}",
+                                u.input_tokens, u.output_tokens
+                            );
+                        }
+                    }
+                    AttemptOutcome::Success(out)
+                }
                 Ok(out) => AttemptOutcome::SideEffectsStarted {
                     error: format!(
                         "{} exited {:?}{}; output:\n{}{}",
@@ -4468,7 +4555,7 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
         let mut last_error = String::new();
         for kind in &kinds {
             if *kind == EngineKind::ExternalApi {
-                println!("api: no interactive TUI (stub) — trying fallback");
+                println!("api: no interactive TUI (headless only) — trying fallback");
                 last_error = "api engine has no interactive mode".into();
                 continue;
             }

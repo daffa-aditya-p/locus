@@ -237,7 +237,7 @@ pub fn codex_run_succeeded(output: &ProcessOutput, summary: &CodexRunSummary) ->
 // the first occurrence.
 
 #[derive(Debug, Clone, PartialEq)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     /// Raw number token; converted on demand so floats/negatives in a
@@ -249,7 +249,7 @@ enum Json {
 }
 
 impl Json {
-    fn parse(text: &str) -> Option<Json> {
+    pub(crate) fn parse(text: &str) -> Option<Json> {
         let bytes = text.as_bytes();
         let mut pos = 0usize;
         let value = parse_value(bytes, &mut pos, 0)?;
@@ -261,21 +261,21 @@ impl Json {
         }
     }
 
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
             _ => None,
         }
     }
 
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             // Plain non-negative integers only; "1e3", "1.5", "-1"
             // are not token counts we will vouch for.

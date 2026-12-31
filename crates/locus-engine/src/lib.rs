@@ -1,5 +1,5 @@
 //! locus-engine: adapters for external agent CLIs (`agy`, `codex`,
-//! `opencode`) plus an honest ExternalApi stub, a no-duplicate-execution
+//! `opencode`) plus an ExternalApi chat-completions adapter (see `api`), a no-duplicate-execution
 //! fallback chain, process-group management, and MCP config rendering.
 //!
 //! Flag surface is taken ONLY from `docs/research/engine-clis-audit.md`
@@ -21,11 +21,13 @@
 //! a direct argv for the engine binary — no wrapping shell — so the caller
 //! can spawn with an inherited TTY and preserve the native terminal.
 
+pub mod api;
 pub mod codex_events;
 pub mod fallback;
 pub mod mcp;
 pub mod process;
 
+pub use api::{run_api_turn, ApiConfig, ApiError, ApiOutcome};
 pub use codex_events::{
     codex_run_succeeded, parse_codex_jsonl, summarize_codex_output, CodexRunSummary, CodexUsage,
     MAX_ERROR_MESSAGES, MAX_ERROR_MESSAGE_BYTES,
@@ -1225,10 +1227,11 @@ impl EngineAdapter for OpenCodeAdapter {
 
 // ---------------------------------------------------------------- external api
 
-/// Honest stub boundary: no binary, no HTTP client in this crate.
-/// Headless returns a spec DESCRIBING the required env configuration;
-/// its program is a non-existent placeholder and must not be spawned.
-/// A future HTTP implementation replaces this adapter behind the trait.
+/// External API adapter: no engine binary. Headless execution is a
+/// real HTTPS chat-completions turn implemented in [`crate::api`]
+/// (curl transport); it is NOT a spawnable command, so
+/// `build_headless_command` returns `None` and the CLI calls
+/// [`crate::api::run_api_turn`] directly.
 #[derive(Debug, Clone, Default)]
 pub struct ExternalApiAdapter {
     /// Test injection: override endpoint-configured detection.
@@ -1268,8 +1271,7 @@ impl ExternalApiAdapter {
             })
             .collect();
         spec.notes.push(
-            "STUB: no HTTP client implemented; program is a placeholder, do not spawn. \
-             Required env: LOCUS_EXTERNAL_API_ENDPOINT, LOCUS_EXTERNAL_API_KEY_ENV \
+            "api engine has no interactive process; do not spawn. Required env: LOCUS_EXTERNAL_API_ENDPOINT, LOCUS_EXTERNAL_API_KEY_ENV \
              (name of env var holding the key), LOCUS_EXTERNAL_API_MODEL"
                 .into(),
         );
@@ -1295,7 +1297,7 @@ impl EngineAdapter for ExternalApiAdapter {
             // Stub: capability-nya memang diketahui (belum ada).
             capabilities_known: true,
             version: None,
-            headless: false, // stub: no HTTP client yet
+            headless: configured, // chat-completions turn via curl; no tool loop
             json_output: false,
             session_resume: false,
             mcp: false,
@@ -1306,7 +1308,7 @@ impl EngineAdapter for ExternalApiAdapter {
                 } else {
                     "LOCUS_EXTERNAL_API_ENDPOINT not set".into()
                 },
-                "ExternalApi is a stub boundary; headless execution not implemented".into(),
+                "api engine: OpenAI-compatible chat completions over HTTPS via curl; text-only, no tool/file access".into(),
             ],
         }
     }
@@ -1316,9 +1318,9 @@ impl EngineAdapter for ExternalApiAdapter {
             .push("ExternalApi has no interactive TUI".into());
         spec
     }
-    fn build_headless_command(&self, _task_prompt: &str, opts: &HeadlessOpts) -> Option<CommandSpec> {
-        // Spec describing required env config only; see stub_spec notes.
-        Some(self.stub_spec(opts.cwd.clone(), &opts.model))
+    fn build_headless_command(&self, _task_prompt: &str, _opts: &HeadlessOpts) -> Option<CommandSpec> {
+        // Not a process: see crate::api::run_api_turn.
+        None
     }
 }
 

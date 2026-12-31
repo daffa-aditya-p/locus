@@ -37,7 +37,7 @@ command = ["locus", "board"]
 [[actions]]
 id = "inbox"
 title = "LOCUS: inbox"
-command = ["locus", "inbox"]
+command = ["locus", "inbox", "list"]
 
 [[actions]]
 id = "summary"
@@ -54,4 +54,4 @@ command = ["locus", "board"]
 [[panes]]
 id = "inbox"
 title = "LOCUS Inbox"
-command = ["locus", "inbox"]
+command = ["locus", "inbox", "list"]

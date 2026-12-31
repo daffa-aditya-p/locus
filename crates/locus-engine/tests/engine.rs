@@ -266,24 +266,25 @@ fn opencode_sandbox_preference_is_noted_not_faked() {
 }
 
 #[test]
-fn external_api_stub_describes_required_env_and_no_binary() {
+fn external_api_describes_required_env_and_no_binary() {
     let adapter = ExternalApiAdapter::new().with_endpoint_configured(false);
     assert_eq!(adapter.binary_name(), None);
     let caps = adapter.probe();
     assert!(!caps.installed && !caps.headless);
-    let spec = adapter
-        .build_headless_command("task", &HeadlessOpts::default())
-        .unwrap();
-    let keys: Vec<&str> = spec.env.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(
-        keys,
+        adapter.required_env_vars(),
         vec![
             "LOCUS_EXTERNAL_API_ENDPOINT",
             "LOCUS_EXTERNAL_API_KEY_ENV",
             "LOCUS_EXTERNAL_API_MODEL"
         ]
     );
-    assert!(spec.notes.iter().any(|n| n.contains("STUB")));
+    // Not a spawnable process: headless runs via api::run_api_turn.
+    assert!(adapter
+        .build_headless_command("task", &HeadlessOpts::default())
+        .is_none());
+    let configured = ExternalApiAdapter::new().with_endpoint_configured(true);
+    assert!(configured.probe().headless);
     assert!(adapter_for(EngineKind::ExternalApi).binary_name().is_none());
 }
 
@@ -550,4 +551,64 @@ fn mcp_external_unsupported_and_bad_name_rejected_and_escaping() {
     let quoted = vec![McpServer::stdio("fs", "cmd\"with\\quote", vec![])];
     let out = render_mcp_config(EngineKind::Agy, &quoted).unwrap();
     assert!(out.contains("cmd\\\"with\\\\quote"), "JSON escaped: {out}");
+}
+
+#[test]
+fn api_turn_against_loopback_server_sends_identity_and_auth() {
+    // MOCK-TESTED transport only: a local loopback HTTP server, not a
+    // real provider. Proves request shape, auth header presence, and
+    // response parsing; provider E2E still needs a real credential.
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        // Read headers, then body per Content-Length.
+        let mut header_end = None;
+        while header_end.is_none() {
+            let n = stream.read(&mut chunk).unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+            header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+        }
+        let header_end = header_end.unwrap();
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let len: usize = headers
+            .lines()
+            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+            .unwrap_or(0);
+        while buf.len() < header_end + len {
+            let n = stream.read(&mut chunk).unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = String::from_utf8_lossy(&buf[header_end..header_end + len]).to_string();
+        let resp = r#"{"model":"mock-1","choices":[{"message":{"content":"halo"}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            resp.len(),
+            resp
+        );
+        (headers, body)
+    });
+    std::env::set_var("LOCUS_TEST_API_KEY_X", "dummy-loopback-key");
+    let config = locus_engine::ApiConfig {
+        endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        model: "mock-1".into(),
+        key_env_name: "LOCUS_TEST_API_KEY_X".into(),
+    };
+    let out = locus_engine::run_api_turn(
+        &config,
+        "You are Uji — Coordinator",
+        "memory: Pixel",
+        std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(out.content, "halo");
+    assert_eq!(out.input_tokens, Some(5));
+    let (headers, body) = server.join().unwrap();
+    assert!(headers.to_ascii_lowercase().contains("authorization: bearer dummy-loopback-key"));
+    assert!(body.contains("Uji") && body.contains("Pixel"));
+    assert!(!body.contains("dummy-loopback-key"), "key must not be in body");
 }

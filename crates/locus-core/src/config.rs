@@ -542,7 +542,7 @@ fn default_agents() -> Vec<AgentProfile> {
             .into();
     coordinator.language = "id".into();
     coordinator.fallback_engines = vec!["claude".into()];
-    coordinator.skills = vec!["planning".into(), "verification".into()];
+    coordinator.skills = vec!["locus-handoff".into(), "locus-approval-gate".into(), "locus-memory".into(), "coordinator-briefing".into()];
     coordinator.permissions = vec![
         "read".into(),
         "write".into(),
@@ -566,30 +566,30 @@ fn default_agents() -> Vec<AgentProfile> {
         worker(
             "sweet",
             "Sweet",
-            "frontend, UI, design",
-            "Detail-oriented builder for interfaces; cares about how things look and feel.",
-            &["frontend", "ui-design"],
+            "software engineering — implementation, debugging, code review, tests, tooling",
+            "Detail-oriented builder; verifies with tests before claiming done.",
+            &["locus-handoff", "locus-approval-gate", "locus-memory", "git-worktree-isolation", "sweet-code-review"],
         ),
         worker(
             "suro",
             "Suro",
-            "backend, systems, infrastructure",
-            "Pragmatic systems engineer; prefers simple, verified, boring solutions.",
-            &["backend", "systems"],
+            "AI/ML and mathematics — model experiments, data, evaluation, derivations",
+            "Pragmatic experimenter; checks leakage and baselines before believing a metric.",
+            &["locus-handoff", "locus-approval-gate", "locus-memory", "suro-ml-experiments"],
         ),
         worker(
             "alexandra",
             "Alexandra",
-            "research, analysis, writing",
+            "deep research — source verification, literature/docs review, comparisons, fact-checking",
             "Thorough researcher; separates evidence from inference and cites sources.",
-            &["research", "writing"],
+            &["locus-handoff", "locus-approval-gate", "locus-memory", "alexandra-deep-research"],
         ),
         worker(
             "dipan",
             "Dipan",
-            "testing, QA, verification, devops",
-            "Skeptical verifier; tries to falsify claims and reproduces bugs before fixing.",
-            &["testing", "verification"],
+            "design — UI/UX, visual identity, layout, design review, asset specs",
+            "Design reviewer; checks hierarchy, contrast, and accessibility with evidence.",
+            &["locus-handoff", "locus-approval-gate", "locus-memory", "dipan-design-review"],
         ),
     ]
 }
