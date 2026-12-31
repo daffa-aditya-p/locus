@@ -1,0 +1,1154 @@
+//! verify — evidence gate for task completion (QA-AG-11).
+//!
+//! `locus task done --summary S` used to accept any summary: a worker
+//! could claim success with no artifacts and the task closed. This
+//! module is the verifier layer that closes that hole:
+//!
+//! * `locus verify <task-id> --claim S (--files a.rs,b.rs |
+//!   --test-cmd "CMD") [...]` checks the claim against evidence the
+//!   verifier collects itself, never against worker-reported output:
+//!   claimed files must really be changed in git (vs HEAD/index, or
+//!   untracked), and a declared test command is re-run here, with its
+//!   real exit code and output compared to the declared expectation.
+//! * Every verdict (PASS and FAIL) is appended to
+//!   `<home>/verifications.toml`, so the decision is durable and
+//!   inspectable. PASS also marks the task done with the claim as its
+//!   summary; FAIL leaves the task open and exits nonzero.
+//! * `locus task done` is gated: without a PASS verdict as the latest
+//!   verification for the task it refuses, unless `--force-unverified`
+//!   is given, which prefixes the summary with `UNVERIFIED:` and
+//!   records an `unverified` verdict so the bypass stays auditable.
+//!
+//! Honest limit: this verifies evidence *consistency* (the claimed
+//! files changed; the declared test really produces the declared
+//! result when re-run). It does not verify that the change is
+//! semantically correct — a worker can still change the wrong code
+//! and declare a weak test. Choosing meaningful files/tests remains
+//! the coordinator's job.
+//!
+//! Re-running a worker-declared command is code execution, so it is
+//! gated like `launch`: without `--approve`, verify prints exactly
+//! what would run and refuses without spawning it. The command is
+//! argv-split (quotes honoured, shell metacharacters rejected — no
+//! shell is ever involved unless the declared command itself is e.g.
+//! `sh -c ...`, which the preview shows verbatim), runs with cwd as
+//! its working directory, a minimized environment (allowlist below;
+//! API keys and other secrets are not passed through), stdin closed,
+//! and a hard timeout that kills the whole process group on Unix.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::{
+    acquire_home_lock, atomic_write, clean, ensure_home, io_err, iso8601_utc, load_config,
+    load_tasks, now_unix, one_positional, parse_args, root_tables, save_tasks, table_str,
+    toml_quote, write_state_best_effort, Checkpoint, CliError, CliResult, LifecycleState,
+    TomlValue,
+};
+
+/// Default / maximum `--timeout` for the re-run test command.
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const MAX_TIMEOUT_SECS: u64 = 3600;
+/// Captured stdout/stderr kept per stream for `--expect-output`
+/// matching (head) — beyond this the output is counted and tailed
+/// but the middle is not searched.
+const CAPTURE_CAP: usize = 4 * 1024 * 1024;
+/// Environment variables passed to the re-run test command. Anything
+/// else (API keys, tokens, LOCUS_HOME, ...) is deliberately dropped.
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SystemRoot",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+const VERIFY_HELP: &str = "\
+usage: locus verify <task-id> --claim S [--cwd DIR]
+              [--files a.rs,b.rs] [--test-cmd \"CMD\" [--approve]
+              [--expect-exit N] [--expect-output SUBSTR]
+              [--timeout SECS]]
+
+Verify a worker's completion claim against evidence collected here,
+not worker-reported output (QA-AG-11). At least one evidence source
+is required: a claim alone is rejected.
+
+  --claim S          what the worker claims was done (becomes the
+                     task summary on PASS)
+  --cwd DIR          workspace the claim is about (default: current
+                     directory; must exist)
+  --files a,b        files the claim says changed, relative to --cwd.
+                     In a git work tree each must really be changed
+                     vs HEAD/index or untracked (clean tree = FAIL).
+                     Outside git each must merely exist — weaker, and
+                     labelled WEAK in the verdict.
+  --test-cmd \"CMD\"   test command to RE-RUN here; worker-reported
+                     test output is never trusted. Argv-split, no
+                     shell: metacharacters (; & | < > ` $) outside
+                     quotes are rejected. Declare e.g. sh -c '...'
+                     explicitly if a shell is really needed.
+  --approve          required to actually re-run --test-cmd (code
+                     execution, same approval model as `launch`).
+                     Without it, verify prints what would run and
+                     refuses without spawning anything.
+  --expect-exit N    expected exit code of --test-cmd (default 0)
+  --expect-output X  substring that must appear in the re-run's real
+                     stdout+stderr (catches fabricated test reports)
+  --timeout SECS     kill the re-run after SECS (default 120,
+                     max 3600; whole process group on Unix)
+
+The re-run gets cwd as working directory, closed stdin, and a
+minimized environment (PATH/HOME/LANG/TMPDIR/CARGO_HOME/... only —
+no API keys or tokens). This is not an OS sandbox: an approved
+command runs with your user's privileges, so approve only commands
+you would run yourself.
+
+Verdict lines are printed per check. PASS records the verdict in
+<home>/verifications.toml and marks the task done with the claim as
+summary. FAIL records the verdict, leaves the task open, exits 1.
+`locus task done` refuses without a latest PASS verdict here, unless
+--force-unverified (summary is then prefixed UNVERIFIED:).
+
+Limit: this proves evidence consistency (files changed, declared
+test really passes), not that the change is correct.";
+
+// ------------------------------------------------------------ records
+
+/// One durable verdict in `<home>/verifications.toml`.
+#[derive(Debug, Clone, PartialEq)]
+struct Verification {
+    task_id: String,
+    /// "pass" | "fail" | "unverified" (forced task done).
+    verdict: String,
+    claim: String,
+    cwd: String,
+    files: Vec<String>,
+    changed_files: Vec<String>,
+    test_cmd: String,
+    exit_code: Option<i64>,
+    checks: Vec<String>,
+    verified_at: String,
+}
+
+fn verifications_path(home: &Path) -> PathBuf {
+    home.join("verifications.toml")
+}
+
+/// String-array field that, when present, must be an array of strings
+/// (same corrupt-file discipline as tasks/inbox, QA-REV-05).
+fn table_str_array(
+    t: &BTreeMap<String, TomlValue>,
+    key: &str,
+    path: &Path,
+    ctx: &str,
+) -> CliResult<Vec<String>> {
+    match t.get(key) {
+        None => Ok(Vec::new()),
+        Some(TomlValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    TomlValue::String(s) => out.push(s.clone()),
+                    other => {
+                        return Err(CliError::runtime(format!(
+                            "{}: corrupt: {ctx} field {key:?} must be an array of strings, got {} — file left untouched",
+                            path.display(),
+                            crate::toml_type_name(other)
+                        )))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(other) => Err(CliError::runtime(format!(
+            "{}: corrupt: {ctx} field {key:?} must be an array of strings, got {} — file left untouched",
+            path.display(),
+            crate::toml_type_name(other)
+        ))),
+    }
+}
+
+fn load_verifications(home: &Path) -> CliResult<Vec<Verification>> {
+    let path = verifications_path(home);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| io_err(&format!("read {}", path.display()), e))?;
+    let root = crate::parse_toml(&text)
+        .map_err(|e| CliError::runtime(format!("{}: {e}", path.display())))?;
+    let mut out = Vec::new();
+    if let Some(tables) = root_tables(&root, "verifications", &path)? {
+        for t in tables {
+            let task_id = table_str(t, "task_id", &path, "verification")?.unwrap_or_default();
+            let ctx = format!("verification for task {task_id:?}");
+            let verdict = table_str(t, "verdict", &path, &ctx)?.unwrap_or_default();
+            if !matches!(verdict.as_str(), "pass" | "fail" | "unverified") {
+                return Err(CliError::runtime(format!(
+                    "{}: corrupt: {ctx} has unknown verdict {verdict:?} — file left untouched",
+                    path.display()
+                )));
+            }
+            let exit_code = match t.get("exit_code") {
+                None => None,
+                Some(TomlValue::Integer(n)) => Some(*n),
+                Some(other) => {
+                    return Err(CliError::runtime(format!(
+                        "{}: corrupt: {ctx} field \"exit_code\" must be an integer, got {} — file left untouched",
+                        path.display(),
+                        crate::toml_type_name(other)
+                    )))
+                }
+            };
+            out.push(Verification {
+                task_id,
+                verdict,
+                claim: table_str(t, "claim", &path, &ctx)?.unwrap_or_default(),
+                cwd: table_str(t, "cwd", &path, &ctx)?.unwrap_or_default(),
+                files: table_str_array(t, "files", &path, &ctx)?,
+                changed_files: table_str_array(t, "changed_files", &path, &ctx)?,
+                test_cmd: table_str(t, "test_cmd", &path, &ctx)?.unwrap_or_default(),
+                exit_code,
+                checks: table_str_array(t, "checks", &path, &ctx)?,
+                verified_at: table_str(t, "verified_at", &path, &ctx)?.unwrap_or_default(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn save_verifications(home: &Path, records: &[Verification]) -> CliResult<()> {
+    ensure_home(home)?;
+    let mut out = String::from(
+        "# LOCUS verifications — append-only verdicts from `locus verify` (QA-AG-11).\n\
+         # verdict: pass|fail|unverified (forced `task done --force-unverified`).\n",
+    );
+    let quoted = |items: &[String]| -> String {
+        items
+            .iter()
+            .map(|s| toml_quote(s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for r in records {
+        out.push_str("\n[[verifications]]\n");
+        out.push_str(&format!("task_id = {}\n", toml_quote(&r.task_id)));
+        out.push_str(&format!("verdict = {}\n", toml_quote(&r.verdict)));
+        out.push_str(&format!("claim = {}\n", toml_quote(&r.claim)));
+        if !r.cwd.is_empty() {
+            out.push_str(&format!("cwd = {}\n", toml_quote(&r.cwd)));
+        }
+        if !r.files.is_empty() {
+            out.push_str(&format!("files = [{}]\n", quoted(&r.files)));
+        }
+        if !r.changed_files.is_empty() {
+            out.push_str(&format!("changed_files = [{}]\n", quoted(&r.changed_files)));
+        }
+        if !r.test_cmd.is_empty() {
+            out.push_str(&format!("test_cmd = {}\n", toml_quote(&r.test_cmd)));
+        }
+        if let Some(code) = r.exit_code {
+            out.push_str(&format!("exit_code = {code}\n"));
+        }
+        if !r.checks.is_empty() {
+            out.push_str(&format!("checks = [{}]\n", quoted(&r.checks)));
+        }
+        out.push_str(&format!("verified_at = {}\n", toml_quote(&r.verified_at)));
+    }
+    atomic_write(&verifications_path(home), &out)
+}
+
+/// Append one verdict. Caller must hold the home lock (or accept the
+/// best-effort race, as the forced-done audit record does — `task
+/// done` itself already runs under the lock from dispatch).
+fn append_verification(home: &Path, record: Verification) -> CliResult<()> {
+    let mut records = load_verifications(home)?;
+    records.push(record);
+    save_verifications(home, &records)
+}
+
+/// Latest verdict recorded for a task, if any. The latest governs:
+/// a PASS followed by a FAIL (claim re-checked, evidence gone) must
+/// not let `task done` through on the stale PASS.
+fn latest_verdict(home: &Path, task_id: &str) -> CliResult<Option<String>> {
+    Ok(load_verifications(home)?
+        .into_iter()
+        .rev()
+        .find(|r| r.task_id == task_id)
+        .map(|r| r.verdict))
+}
+
+// ------------------------------------------------------------ task done gate
+
+/// Gate for `locus task done` (QA-AG-11). Returns the summary to
+/// persist: unchanged when the latest verification PASSed, prefixed
+/// `UNVERIFIED:` when forced. Refuses otherwise.
+pub(crate) fn gate_task_done(
+    home: &Path,
+    task_id: &str,
+    summary: &str,
+    force_unverified: bool,
+) -> CliResult<String> {
+    if force_unverified {
+        let marked = if summary.starts_with("UNVERIFIED:") {
+            summary.to_string()
+        } else {
+            format!("UNVERIFIED: {summary}")
+        };
+        // Audit record is best-effort: the UNVERIFIED: prefix in
+        // tasks.toml is the primary marker, and a corrupt
+        // verifications.toml must not brick the repair path.
+        let record = Verification {
+            task_id: task_id.to_string(),
+            verdict: "unverified".into(),
+            claim: summary.to_string(),
+            cwd: String::new(),
+            files: Vec::new(),
+            changed_files: Vec::new(),
+            test_cmd: String::new(),
+            exit_code: None,
+            checks: vec!["UNVERIFIED forced via --force-unverified".into()],
+            verified_at: iso8601_utc(now_unix()),
+        };
+        if let Err(e) = append_verification(home, record) {
+            eprintln!(
+                "locus: warning: could not record unverified verdict: {}",
+                e.message
+            );
+        }
+        eprintln!(
+            "locus: warning: {task_id} marked done WITHOUT verification (--force-unverified); \
+             summary is prefixed UNVERIFIED:"
+        );
+        return Ok(marked);
+    }
+    match latest_verdict(home, task_id)? {
+        Some(v) if v == "pass" => Ok(summary.to_string()),
+        other => {
+            let state = match other.as_deref() {
+                Some("fail") => "its latest verification FAILED",
+                Some(_) => "its latest verification is not a PASS",
+                None => "it has no verification verdict",
+            };
+            Err(CliError::runtime(format!(
+                "refusing to mark {task_id} done: {state} (QA-AG-11). \
+                 Verify the claim against evidence first:\n  \
+                 locus verify {task_id} --cwd DIR --claim \"{}\" --files a.rs,b.rs\n  \
+                 locus verify {task_id} --cwd DIR --claim \"{}\" --test-cmd \"CMD\" --approve\n\
+                 or, if you accept the claim on trust, re-run with --force-unverified \
+                 (the summary will be marked UNVERIFIED:)",
+                clean(summary),
+                clean(summary)
+            )))
+        }
+    }
+}
+
+// ------------------------------------------------------------ checks
+
+#[derive(Debug)]
+struct Check {
+    pass: bool,
+    label: String,
+}
+impl Check {
+    fn pass(label: String) -> Self {
+        Check { pass: true, label }
+    }
+    fn fail(label: String) -> Self {
+        Check { pass: false, label }
+    }
+    fn line(&self) -> String {
+        format!("{} {}", if self.pass { "PASS" } else { "FAIL" }, self.label)
+    }
+}
+
+/// Normalize a claimed file: must be a relative path inside --cwd.
+/// Returns the `/`-joined form used for git matching and records.
+fn normalize_claimed(raw: &str) -> CliResult<String> {
+    let path = Path::new(raw);
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CliError::usage(format!(
+                    "--files entry {raw:?} must be a relative path inside --cwd (no absolute paths, no ..)"
+                )))
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(CliError::usage(format!(
+            "--files entry {raw:?} is not a file path"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Run git (argv spawn, no shell) in `cwd`. None = git not spawnable.
+fn run_git(cwd: &Path, args: &[&str]) -> Option<(i32, String)> {
+    let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    Some((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
+
+/// Parse `git status --porcelain=v1 -z` output into path -> XY code.
+/// Paths are repo-root-relative in -z mode. Renames/copies carry a
+/// second NUL-separated field (the original path); both count as
+/// changed.
+fn parse_porcelain_z(text: &str) -> BTreeMap<String, String> {
+    let mut changed = BTreeMap::new();
+    let mut fields = text.split('\0');
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (xy, path) = entry.split_at(2);
+        let path = path.strip_prefix(' ').unwrap_or(path);
+        if !path.is_empty() {
+            changed.insert(path.to_string(), xy.to_string());
+        }
+        if xy.contains('R') || xy.contains('C') {
+            if let Some(orig) = fields.next() {
+                if !orig.is_empty() {
+                    changed.insert(orig.to_string(), xy.to_string());
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// File-evidence checks. Returns (checks, changed_files_evidence).
+fn check_files(cwd: &Path, claimed: &[String]) -> (Vec<Check>, Vec<String>) {
+    let mut checks = Vec::new();
+    let git_probe = run_git(cwd, &["rev-parse", "--is-inside-work-tree"]);
+    let in_git = matches!(&git_probe, Some((0, out)) if out.trim() == "true");
+    if in_git {
+        // Prefix of cwd inside the repo ("" at the root), so claimed
+        // paths relative to --cwd map to repo-root-relative paths.
+        let prefix = run_git(cwd, &["rev-parse", "--show-prefix"])
+            .filter(|(code, _)| *code == 0)
+            .map(|(_, out)| out.trim_end_matches(['\n', '\r']).to_string())
+            .unwrap_or_default();
+        match run_git(
+            cwd,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        ) {
+            Some((0, out)) => {
+                let changed = parse_porcelain_z(&out);
+                let changed_list: Vec<String> = changed.keys().cloned().collect();
+                if changed.is_empty() {
+                    checks.push(Check::fail(
+                        "git: working tree is clean — no changes vs HEAD, but the claim \
+                         says files changed"
+                            .into(),
+                    ));
+                }
+                for file in claimed {
+                    // Accept the claim relative to --cwd (documented)
+                    // or already repo-root-relative.
+                    let root_rel = format!("{prefix}{file}");
+                    let hit = changed
+                        .get(&root_rel)
+                        .map(|xy| (root_rel.clone(), xy.clone()))
+                        .or_else(|| changed.get(file).map(|xy| (file.clone(), xy.clone())));
+                    match hit {
+                        Some((path, xy)) => checks.push(Check::pass(format!(
+                            "file {} changed in git (status {xy:?})",
+                            clean(&path)
+                        ))),
+                        None => checks.push(Check::fail(format!(
+                            "file {} is NOT changed in git (not modified/staged/untracked vs HEAD; \
+                             a committed or gitignored file is not evidence of this claim)",
+                            clean(file)
+                        ))),
+                    }
+                }
+                return (checks, changed_list);
+            }
+            other => {
+                let detail = match other {
+                    Some((code, _)) => format!("git status exited {code}"),
+                    None => "git could not be spawned".to_string(),
+                };
+                checks.push(Check::fail(format!(
+                    "git: could not collect change evidence ({detail})"
+                )));
+                return (checks, Vec::new());
+            }
+        }
+    }
+    // Non-git cwd (or no git binary): existence only, labelled weak.
+    let why = if git_probe.is_none() {
+        "git binary unavailable"
+    } else {
+        "not a git work tree"
+    };
+    for file in claimed {
+        let path = cwd.join(file);
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => checks.push(Check::pass(format!(
+                "file {} exists ({} bytes) — WEAK evidence ({why}: existence only, \
+                 no change detection)",
+                clean(file),
+                meta.len()
+            ))),
+            Ok(_) => checks.push(Check::fail(format!(
+                "file {} exists but is not a regular file — WEAK check ({why})",
+                clean(file)
+            ))),
+            Err(_) => checks.push(Check::fail(format!(
+                "file {} does not exist under --cwd — WEAK check ({why})",
+                clean(file)
+            ))),
+        }
+    }
+    (checks, Vec::new())
+}
+
+// ------------------------------------------------------------ test re-run
+
+/// Split a declared test command into argv. Quotes (single/double)
+/// group words; backslash escapes a following quote/backslash/space/
+/// metacharacter and is literal otherwise (Windows paths survive).
+/// Shell metacharacters outside quotes are rejected: no shell runs,
+/// so `a; b` or `a | b` would silently not mean what the worker
+/// declared — refuse instead of guessing.
+fn split_argv(cmd: &str) -> Result<Vec<String>, String> {
+    let mut argv: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut chars = cmd.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => match c {
+                '"' => quote = None,
+                '\\' => match chars.peek() {
+                    Some(&n @ ('"' | '\\' | '$' | '`')) => {
+                        cur.push(n);
+                        chars.next();
+                    }
+                    _ => cur.push('\\'),
+                },
+                _ => cur.push(c),
+            },
+            _ => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    started = true;
+                }
+                '\\' => match chars.peek() {
+                    Some(
+                        &n @ ('\'' | '"' | '\\' | ' ' | '\t' | ';' | '&' | '|' | '<' | '>' | '`'
+                        | '$'),
+                    ) => {
+                        cur.push(n);
+                        chars.next();
+                        started = true;
+                    }
+                    _ => {
+                        cur.push('\\');
+                        started = true;
+                    }
+                },
+                c if c.is_whitespace() => {
+                    if started {
+                        argv.push(std::mem::take(&mut cur));
+                        started = false;
+                    }
+                }
+                ';' | '&' | '|' | '<' | '>' | '`' | '$' | '\n' | '\r' => {
+                    return Err(format!(
+                        "shell metacharacter {c:?} in --test-cmd: verify runs argv directly, \
+                         no shell. Declare a single command, or explicitly declare \
+                         sh -c '...' if a shell is really needed (it will be shown in the \
+                         --approve preview)"
+                    ));
+                }
+                _ => {
+                    cur.push(c);
+                    started = true;
+                }
+            },
+        }
+    }
+    if let Some(q) = quote {
+        return Err(format!("unterminated {q} quote in --test-cmd"));
+    }
+    if started {
+        argv.push(cur);
+    }
+    if argv.is_empty() || argv[0].trim().is_empty() {
+        return Err("--test-cmd is empty".to_string());
+    }
+    Ok(argv)
+}
+
+struct CapturedStream {
+    /// Head of the stream, up to CAPTURE_CAP bytes (searched).
+    head: Vec<u8>,
+    /// Last bytes of the stream (printed as evidence tail).
+    tail: Vec<u8>,
+    total: u64,
+}
+
+fn read_stream(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<CapturedStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut head: Vec<u8> = Vec::new();
+        let mut tail: Vec<u8> = Vec::new();
+        let mut total: u64 = 0;
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    if head.len() < CAPTURE_CAP {
+                        let take = (CAPTURE_CAP - head.len()).min(n);
+                        head.extend_from_slice(&buf[..take]);
+                    }
+                    tail.extend_from_slice(&buf[..n]);
+                    if tail.len() > 8192 {
+                        let excess = tail.len() - 8192;
+                        tail.drain(..excess);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(CapturedStream { head, tail, total });
+    });
+    rx
+}
+
+struct TestRun {
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    timed_out: bool,
+    spawn_error: Option<String>,
+    stdout: CapturedStream,
+    stderr: CapturedStream,
+}
+
+fn empty_stream() -> CapturedStream {
+    CapturedStream {
+        head: Vec::new(),
+        tail: Vec::new(),
+        total: 0,
+    }
+}
+
+/// Re-run the declared command ourselves. The worker's reported
+/// output is never consulted; this run is the evidence.
+fn run_test_cmd(argv: &[String], cwd: &Path, timeout: Duration) -> TestRun {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear();
+    for key in ENV_ALLOWLIST {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+    // Own process group so a timeout kills grandchildren too (a test
+    // runner's children must not outlive the verdict).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return TestRun {
+                exit_code: None,
+                signal: None,
+                timed_out: false,
+                spawn_error: Some(format!("could not spawn {:?}: {e}", argv[0])),
+                stdout: empty_stream(),
+                stderr: empty_stream(),
+            }
+        }
+    };
+    let out_rx = child.stdout.take().map(read_stream);
+    let err_rx = child.stderr.take().map(read_stream);
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    kill_child_tree(&mut child);
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => break None,
+        }
+    };
+    // Readers finish at pipe EOF; bound the wait in case a detached
+    // grandchild keeps the pipe open (Windows has no group kill).
+    let collect = |rx: Option<std::sync::mpsc::Receiver<CapturedStream>>| match rx {
+        Some(rx) => rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| empty_stream()),
+        None => empty_stream(),
+    };
+    let stdout = collect(out_rx);
+    let stderr = collect(err_rx);
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.and_then(|s| s.signal())
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+    TestRun {
+        exit_code: status.and_then(|s| s.code()),
+        signal,
+        timed_out,
+        spawn_error: None,
+        stdout,
+        stderr,
+    }
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(2) on the process group we created for this
+        // child (pgid == child pid via process_group(0)). Negative
+        // pid targets the group. SIGKILL = 9 on Linux/macOS/BSD.
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                kill(-pid, 9);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Last lines of combined output, cleaned for the terminal.
+fn output_tail(run: &TestRun) -> String {
+    let mut text = String::from_utf8_lossy(&run.stdout.tail).into_owned();
+    text.push_str(&String::from_utf8_lossy(&run.stderr.tail));
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(15);
+    lines[start..]
+        .iter()
+        .map(|l| clean(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ------------------------------------------------------------ command
+
+pub(crate) fn cmd_verify(home: &Path, tail: &[String]) -> CliResult<()> {
+    let args = parse_args(
+        tail,
+        &[
+            "claim",
+            "cwd",
+            "files",
+            "test-cmd",
+            "expect-exit",
+            "expect-output",
+            "timeout",
+        ],
+        &["approve"],
+    )?;
+    if args.help() {
+        println!("{VERIFY_HELP}");
+        return Ok(());
+    }
+    let task_id = one_positional(&args, "verify")?;
+    let claim = args
+        .flag("claim")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CliError::usage("verify requires --claim S (what the worker claims)"))?
+        .to_string();
+    let mut claimed_files: Vec<String> = Vec::new();
+    if let Some(raw) = args.flag("files") {
+        for part in raw.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err(CliError::usage(
+                    "--files takes comma-separated relative paths, e.g. --files src/a.rs,src/b.rs",
+                ));
+            }
+            let normalized = normalize_claimed(part)?;
+            if !claimed_files.contains(&normalized) {
+                claimed_files.push(normalized);
+            }
+        }
+    }
+    let test_cmd = args
+        .flag("test-cmd")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string());
+    if claimed_files.is_empty() && test_cmd.is_none() {
+        return Err(CliError::usage(
+            "verify requires evidence: --files a.rs,b.rs and/or --test-cmd \"CMD\" \
+             (a claim alone is never accepted, QA-AG-11)",
+        ));
+    }
+    if test_cmd.is_none()
+        && (args.flag("expect-exit").is_some() || args.flag("expect-output").is_some())
+    {
+        return Err(CliError::usage(
+            "--expect-exit/--expect-output only make sense with --test-cmd",
+        ));
+    }
+    let expect_exit: i32 = match args.flag("expect-exit") {
+        Some(v) => {
+            let n: i32 = v
+                .parse()
+                .map_err(|_| CliError::usage(format!("invalid --expect-exit {v:?} (0-255)")))?;
+            if !(0..=255).contains(&n) {
+                return Err(CliError::usage(format!(
+                    "invalid --expect-exit {v:?} (0-255)"
+                )));
+            }
+            n
+        }
+        None => 0,
+    };
+    let expect_output = args.flag("expect-output").map(|s| s.to_string());
+    if let Some(x) = &expect_output {
+        if x.is_empty() {
+            return Err(CliError::usage("--expect-output must not be empty"));
+        }
+    }
+    let timeout_secs: u64 = match args.flag("timeout") {
+        Some(v) => v
+            .parse()
+            .map_err(|_| CliError::usage(format!("invalid --timeout {v:?} (seconds)")))?,
+        None => DEFAULT_TIMEOUT_SECS,
+    };
+    if timeout_secs == 0 || timeout_secs > MAX_TIMEOUT_SECS {
+        return Err(CliError::usage(format!(
+            "--timeout must be 1..={MAX_TIMEOUT_SECS} seconds"
+        )));
+    }
+    let cwd = match args.flag("cwd") {
+        Some(dir) => PathBuf::from(dir),
+        None => std::env::current_dir().map_err(|e| io_err("current directory", e))?,
+    };
+    if !cwd.is_dir() {
+        return Err(CliError::runtime(format!(
+            "--cwd {} does not exist or is not a directory",
+            cwd.display()
+        )));
+    }
+    // Record the absolute path in the verdict: "." is useless audit
+    // evidence a week later.
+    let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    // Tokenize before touching state: a malformed declared command is
+    // a usage error, not a verdict on the claim.
+    let test_argv = match &test_cmd {
+        Some(cmd) => Some(split_argv(cmd).map_err(CliError::usage)?),
+        None => None,
+    };
+
+    // The task must exist and be open before any evidence work (and
+    // certainly before re-running anything).
+    let (cfg, _) = load_config(home)?;
+    let records = load_tasks(home, &cfg)?;
+    let rec = records
+        .iter()
+        .find(|r| r.task.id == task_id)
+        .ok_or_else(|| CliError::runtime(format!("no such task: {task_id}")))?;
+    if rec.status == "done" || rec.status == "cancelled" {
+        return Err(CliError::runtime(format!(
+            "{task_id} is already {}; nothing to verify",
+            rec.status
+        )));
+    }
+
+    println!("verify {task_id}: claim {:?}", clean(&claim));
+    println!("  cwd: {}", cwd.display());
+
+    let mut checks: Vec<Check> = Vec::new();
+    let mut changed_files: Vec<String> = Vec::new();
+    if !claimed_files.is_empty() {
+        let (file_checks, changed) = check_files(&cwd, &claimed_files);
+        changed_files = changed;
+        for check in &file_checks {
+            println!("  {}", clean(&check.line()));
+        }
+        if !changed_files.is_empty() {
+            let shown: Vec<String> = changed_files.iter().take(20).map(|f| clean(f)).collect();
+            let more = if changed_files.len() > 20 {
+                format!(" (+{} more)", changed_files.len() - 20)
+            } else {
+                String::new()
+            };
+            println!(
+                "  evidence: {} changed file(s) in git: {}{more}",
+                changed_files.len(),
+                shown.join(", ")
+            );
+        }
+        checks.extend(file_checks);
+    }
+
+    let mut exit_code: Option<i64> = None;
+    if let (Some(cmd), Some(argv)) = (&test_cmd, &test_argv) {
+        if checks.iter().any(|c| !c.pass) {
+            // Already rejected on file evidence; do not execute a
+            // worker-declared command for a dead claim.
+            println!("  note: --test-cmd not re-run (file evidence already FAILED)");
+        } else if !args.has("approve") {
+            println!("  would re-run (NOT executed): argv {argv:?}");
+            println!(
+                "  in cwd {}, timeout {timeout_secs}s, minimized env ({}), stdin closed",
+                cwd.display(),
+                ENV_ALLOWLIST.join("/")
+            );
+            println!(
+                "  expected: exit {expect_exit}{}",
+                expect_output
+                    .as_ref()
+                    .map(|x| format!(", output containing {x:?}"))
+                    .unwrap_or_default()
+            );
+            return Err(CliError::runtime(format!(
+                "refusing to re-run the declared test command without --approve \
+                 (code execution, same approval model as `launch`): {cmd:?} — \
+                 no verdict recorded, {task_id} not done"
+            )));
+        } else {
+            println!("  re-running declared test command: argv {argv:?}");
+            let checks_before_test = checks.len();
+            let run = run_test_cmd(argv, &cwd, Duration::from_secs(timeout_secs));
+            exit_code = run.exit_code.map(|c| c as i64);
+            if let Some(err) = &run.spawn_error {
+                checks.push(Check::fail(format!("test command {err}")));
+            } else if run.timed_out {
+                checks.push(Check::fail(format!(
+                    "test command timed out after {timeout_secs}s and was killed \
+                     (expected exit {expect_exit})"
+                )));
+            } else {
+                match run.exit_code {
+                    Some(code) if code == expect_exit => checks.push(Check::pass(format!(
+                        "test exit code {code} == expected {expect_exit} (re-run here, \
+                         not worker-reported)"
+                    ))),
+                    Some(code) => checks.push(Check::fail(format!(
+                        "test exit code {code} != expected {expect_exit} (re-run here; \
+                         the declared test does not pass as claimed)"
+                    ))),
+                    None => checks.push(Check::fail(format!(
+                        "test command died by signal {} (expected exit {expect_exit})",
+                        run.signal
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "?".into())
+                    ))),
+                }
+            }
+            if let Some(needle) = &expect_output {
+                if run.spawn_error.is_none() {
+                    let found = contains_bytes(&run.stdout.head, needle.as_bytes())
+                        || contains_bytes(&run.stderr.head, needle.as_bytes())
+                        || contains_bytes(&run.stdout.tail, needle.as_bytes())
+                        || contains_bytes(&run.stderr.tail, needle.as_bytes());
+                    if found {
+                        checks.push(Check::pass(format!(
+                            "test output contains expected {needle:?} (real re-run output)"
+                        )));
+                    } else {
+                        checks.push(Check::fail(format!(
+                            "test output does NOT contain expected {needle:?} \
+                             ({} stdout + {} stderr bytes captured; fabricated or \
+                             stale test report?)",
+                            run.stdout.total, run.stderr.total
+                        )));
+                    }
+                }
+            }
+            let tail_text = output_tail(&run);
+            if !tail_text.trim().is_empty() {
+                println!("  --- re-run output tail ---");
+                for line in tail_text.lines() {
+                    println!("  | {line}");
+                }
+                println!("  --- end output tail ---");
+            }
+            // Print the test checks after the output they judge.
+            for check in &checks[checks_before_test..] {
+                println!("  {}", clean(&check.line()));
+            }
+        }
+    }
+
+    let passed = !checks.is_empty() && checks.iter().all(|c| c.pass);
+    let record = Verification {
+        task_id: task_id.clone(),
+        verdict: if passed { "pass" } else { "fail" }.into(),
+        claim: claim.clone(),
+        cwd: cwd.display().to_string(),
+        files: claimed_files.clone(),
+        changed_files: changed_files.clone(),
+        test_cmd: test_cmd.clone().unwrap_or_default(),
+        exit_code,
+        checks: checks.iter().map(|c| c.line()).collect(),
+        verified_at: iso8601_utc(now_unix()),
+    };
+
+    // Record + (on PASS) mark done under the home lock. The lock is
+    // taken only here, never across the test re-run, so a long test
+    // does not block other mutating commands (same reasoning as
+    // `launch` staying unlocked).
+    let _lock = acquire_home_lock(home)?;
+    append_verification(home, record)?;
+    if passed {
+        let (cfg, _) = load_config(home)?;
+        let mut records = load_tasks(home, &cfg)?;
+        let pos = records
+            .iter()
+            .position(|r| r.task.id == task_id)
+            .ok_or_else(|| CliError::runtime(format!("no such task: {task_id}")))?;
+        if records[pos].status == "done" {
+            println!(
+                "verdict: PASS (recorded in {}); {task_id} was already done",
+                verifications_path(home).display()
+            );
+            return Ok(());
+        }
+        if records[pos].status == "cancelled" {
+            return Err(CliError::runtime(format!(
+                "verdict PASS recorded, but {task_id} was cancelled meanwhile; not marking done"
+            )));
+        }
+        records[pos].task.state = LifecycleState::Dormant;
+        records[pos].task.completed = true;
+        records[pos].task.checkpoint = Some(Checkpoint::new(&claim, "verify"));
+        records[pos].status = "done".into();
+        records[pos].summary = claim.clone();
+        records[pos].updated_at = iso8601_utc(now_unix());
+        save_tasks(home, &records)?;
+        write_state_best_effort(home, &cfg, Some(&records), None);
+        println!(
+            "verdict: PASS (recorded in {}); {task_id} done",
+            verifications_path(home).display()
+        );
+        Ok(())
+    } else {
+        println!(
+            "verdict: FAIL (recorded in {}); {task_id} NOT done",
+            verifications_path(home).display()
+        );
+        Err(CliError::runtime(format!(
+            "verification FAILED for {task_id}: claim rejected, task left open \
+             (see verdict lines above and {})",
+            verifications_path(home).display()
+        )))
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+// ------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_argv_quotes_and_rejects_metachars() {
+        assert_eq!(
+            split_argv("cargo test -p locus-cli").unwrap(),
+            vec!["cargo", "test", "-p", "locus-cli"]
+        );
+        assert_eq!(
+            split_argv("sh -c 'echo a; echo b'").unwrap(),
+            vec!["sh", "-c", "echo a; echo b"]
+        );
+        assert_eq!(
+            split_argv(r#"python -c "print('hi there')""#).unwrap(),
+            vec!["python", "-c", "print('hi there')"]
+        );
+        assert_eq!(
+            split_argv(r"C:\tools\test.exe --flag").unwrap(),
+            vec![r"C:\tools\test.exe", "--flag"]
+        );
+        for bad in [
+            "cargo test; rm -rf .",
+            "cargo test && echo ok",
+            "cargo test | tee log",
+            "echo $(whoami)",
+            "echo `whoami`",
+            "cargo test > out.txt",
+            "echo 'unterminated",
+            "   ",
+        ] {
+            assert!(split_argv(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_porcelain_z_handles_rename_and_untracked() {
+        let text = " M src/a.rs\0?? new.txt\0R  src/new.rs\0src/old.rs\0A  staged.rs\0";
+        let changed = parse_porcelain_z(text);
+        assert_eq!(changed.get("src/a.rs").map(|s| s.as_str()), Some(" M"));
+        assert_eq!(changed.get("new.txt").map(|s| s.as_str()), Some("??"));
+        assert_eq!(changed.get("src/new.rs").map(|s| s.as_str()), Some("R "));
+        assert_eq!(changed.get("src/old.rs").map(|s| s.as_str()), Some("R "));
+        assert_eq!(changed.get("staged.rs").map(|s| s.as_str()), Some("A "));
+        assert_eq!(changed.len(), 5);
+        assert!(parse_porcelain_z("").is_empty());
+    }
+
+    #[test]
+    fn normalize_claimed_rejects_escape() {
+        assert_eq!(normalize_claimed("./src/a.rs").unwrap(), "src/a.rs");
+        assert!(normalize_claimed("../secret").is_err());
+        assert!(normalize_claimed("/etc/passwd").is_err());
+        assert!(normalize_claimed(".").is_err());
+    }
+}

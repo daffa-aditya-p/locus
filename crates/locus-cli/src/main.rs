@@ -33,6 +33,8 @@ use locus_engine::{
 };
 use locus_memory::{MemoryStore, NewEntry, Trust};
 
+mod verify;
+
 // ---------------------------------------------------------------- errors
 
 #[derive(Debug)]
@@ -2266,7 +2268,7 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
     match sub {
         "" | "--help" | "-h" | "help" => {
-            println!("usage:\n  locus task add <title> [--assignee ID] [--priority low|normal|high|critical] [--depends t-1,t-2]\n  locus task list\n  locus task start <id>\n  locus task done <id> --summary S\n  locus task cancel <id>\n\n--depends persists depends_on in tasks.toml; ids must already\nexist. `task start` moves todo/blocked to in_progress only when\nall dependencies are done and the worker cap has room.");
+            println!("usage:\n  locus task add <title> [--assignee ID] [--priority low|normal|high|critical] [--depends t-1,t-2]\n  locus task list\n  locus task start <id>\n  locus task done <id> --summary S [--force-unverified]\n  locus task cancel <id>\n\n`task done` is gated (QA-AG-11): it refuses unless the latest\n`locus verify` verdict for the task is PASS. --force-unverified\nbypasses the gate and marks the summary UNVERIFIED:.\n--depends persists depends_on in tasks.toml; ids must already\nexist. `task start` moves todo/blocked to in_progress only when\nall dependencies are done and the worker cap has room.");
             Ok(())
         }
         "add" => {
@@ -2452,9 +2454,9 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
             Ok(())
         }
         "done" => {
-            let args = parse_args(&rest[1..], &["summary"], &[])?;
+            let args = parse_args(&rest[1..], &["summary"], &["force-unverified"])?;
             if args.help() {
-                println!("usage: locus task done <id> --summary S");
+                println!("usage: locus task done <id> --summary S [--force-unverified]\n\nGated (QA-AG-11): refuses unless the latest `locus verify`\nverdict for the task is PASS. --force-unverified accepts the\nsummary on trust and prefixes it UNVERIFIED: (auditable).");
                 return Ok(());
             }
             let id = one_positional(&args, "task done")?;
@@ -2476,6 +2478,10 @@ fn cmd_task(home: &Path, rest: &[String]) -> CliResult<()> {
             if records[pos].status == "cancelled" {
                 return Err(CliError::runtime(format!("{id} is cancelled; cannot mark done")));
             }
+            // QA-AG-11 gate: no PASS verdict, no done (unless forced,
+            // which marks the summary UNVERIFIED:). See verify.rs.
+            let summary =
+                verify::gate_task_done(home, &id, &summary, args.has("force-unverified"))?;
             // Direct transition, no queue rebuild: done/cancel are
             // the self-repair path and must work even when the file
             // holds more in_progress tasks than the cap.
@@ -4322,6 +4328,7 @@ commands:
   agents                roster with role/engine/fallback/status
   status [--oneline]    worker/task/inbox status
   task add|list|start|done|cancel
+  verify <task-id> --claim S [--files a,b] [--test-cmd CMD --approve]
   inbox list|add|resolve
   memory add|search|export-core|backup|restore|consolidate
   board | kanban        task views grouped by state
@@ -4422,6 +4429,10 @@ fn run(argv: &[String]) -> CliResult<()> {
             &parse_args(&tail, &[], &["oneline"])?,
         ),
         "task" => cmd_task(&resolve_home(explicit_home.as_deref())?, &tail),
+        // Not in the mutating set above: verify takes the home lock
+        // itself, only around recording the verdict, never across a
+        // test re-run (see verify.rs).
+        "verify" => verify::cmd_verify(&resolve_home(explicit_home.as_deref())?, &tail),
         "inbox" => cmd_inbox(&resolve_home(explicit_home.as_deref())?, &tail),
         "memory" => cmd_memory(&resolve_home(explicit_home.as_deref())?, &tail),
         "board" => cmd_board(&resolve_home(explicit_home.as_deref())?, &parse_args(&tail, &[], &[])?, false),
