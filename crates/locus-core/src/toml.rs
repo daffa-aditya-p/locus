@@ -275,7 +275,20 @@ fn parse_header(text: &str, line: usize) -> Result<(Vec<String>, bool), ConfigEr
 }
 
 /// Parse `a.b.c` into segments. Bare keys: `[A-Za-z0-9_-]+`.
+/// Max dotted-key / section-path segments. Bounds recursion in
+/// insert_dotted/ensure_table/current_table_mut: a hostile 20k-segment
+/// key previously overflowed the stack (abort) instead of erroring.
+const MAX_KEY_DEPTH: usize = 32;
+/// Max nested-array depth, same reason (parse_value recursion).
+const MAX_ARRAY_DEPTH: usize = 64;
+
 fn parse_key_path(s: &str, line: usize) -> Result<Vec<String>, ConfigError> {
+    if s.split('.').count() > MAX_KEY_DEPTH {
+        return Err(ConfigError::at_line(
+            line,
+            format!("key path too deep (max {MAX_KEY_DEPTH} segments)"),
+        ));
+    }
     let mut parts = Vec::new();
     for seg in s.split('.') {
         let seg = seg.trim();
@@ -442,6 +455,7 @@ struct Cursor {
     chars: Vec<char>,
     pos: usize,
     line: usize,
+    depth: usize,
 }
 
 impl Cursor {
@@ -529,6 +543,18 @@ impl Cursor {
     }
 
     fn parse_array(&mut self) -> Result<SNode, ConfigError> {
+        self.depth += 1;
+        if self.depth > MAX_ARRAY_DEPTH {
+            return Err(self.err(format!(
+                "array nested too deep (max {MAX_ARRAY_DEPTH} levels)"
+            )));
+        }
+        let result = self.parse_array_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_array_inner(&mut self) -> Result<SNode, ConfigError> {
         self.next(); // [
         let mut items = Vec::new();
         loop {
@@ -588,6 +614,7 @@ fn parse_value(text: &str, line: usize) -> Result<SNode, ConfigError> {
         chars: text.chars().collect(),
         pos: 0,
         line,
+        depth: 0,
     };
     let value = cur.parse_value()?;
     cur.skip_ws();

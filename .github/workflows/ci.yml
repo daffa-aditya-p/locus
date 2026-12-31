@@ -1,4 +1,6 @@
-# LOCUS CI — test + release build on Linux, Windows, macOS.
+# LOCUS CI — test + release build on Linux, Windows, macOS, plus
+# clippy and cargo-audit gates (hardening wave 2; see
+# docs/research/hardening-wave2.md for evidence and decisions).
 #
 # Standard (free for public repos) GitHub-hosted runners only; no paid
 # or larger runners. This workflow is read-only: it never writes to the
@@ -88,3 +90,69 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           # Size is reported, not gated: no threshold is claimed until
           # real numbers exist (see docs/PACKAGING.md, scripts/measure.sh).
+
+  lint:
+    name: clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Clippy (warnings are errors)
+        # Verified clean locally on rustc/clippy 1.101.0 before this
+        # gate was added (the two derivable-impls warnings it first
+        # found were fixed with #[derive(Default)] + #[default]).
+        # Do not add lint allows without recording why here.
+        #
+        # No `cargo fmt --check` gate yet: the tree is not rustfmt-
+        # clean (129 diff hunks across 12 files at wave-2 time), and
+        # mass-reformatting other work in flight would bury real
+        # diffs. After one deliberate `cargo fmt --all` commit, add
+        # rustfmt to the components above and a fmt --check step.
+        run: cargo clippy --workspace --all-targets -j2 -- -D warnings
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # Prebuilt cargo-audit binary; compiling it from source in CI
+      # (cargo install) would take minutes per run for no benefit.
+      # Same major-tag pinning style as the rest of this file.
+      # Deliberately not rustsec/audit-check: that action reports via
+      # a GitHub check run and needs checks:write + a token; this
+      # workflow stays contents:read and fails the job directly.
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock against RustSec advisories
+        # Fails on any known vulnerability in the locked dependency
+        # set. Unmaintained/yanked warnings are printed but do not
+        # fail the job (cargo audit's default); tighten with
+        # --deny warnings only as a deliberate policy change.
+        run: cargo audit

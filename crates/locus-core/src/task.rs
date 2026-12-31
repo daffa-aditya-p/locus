@@ -17,9 +17,10 @@ use std::fmt;
 use std::str::FromStr;
 
 /// Task priority. Higher dispatches first among ready tasks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Priority {
     Low,
+    #[default]
     Normal,
     High,
     Critical,
@@ -43,12 +44,6 @@ impl Priority {
             "critical" | "urgent" => Some(Priority::Critical),
             _ => None,
         }
-    }
-}
-
-impl Default for Priority {
-    fn default() -> Self {
-        Priority::Normal
     }
 }
 
@@ -696,6 +691,23 @@ impl TaskQueue {
             .clone();
         probe.assignee = assignee;
         self.check_duplicate(&probe, Some(id))?;
+        // Reassigning an ACTIVE coordinator task to a worker must not
+        // bypass the worker cap (wave2 hardening probe: 3 active, cap 2).
+        if probe.state.is_active() && !self.is_coordinator_task(&probe) {
+            let others = self
+                .tasks
+                .iter()
+                .filter(|t| {
+                    t.id != id && t.state.is_active() && !self.is_coordinator_task(t)
+                })
+                .count();
+            if others >= self.max_concurrent_workers {
+                return Err(QueueError::ConcurrencyLimit {
+                    max: self.max_concurrent_workers,
+                    active: others,
+                });
+            }
+        }
         self.get_mut(id).unwrap().assignee = probe.assignee;
         Ok(())
     }

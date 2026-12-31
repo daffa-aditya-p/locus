@@ -525,6 +525,24 @@ impl MemoryStore {
     /// exists (same id, `created_at` preserved). Guards: see crate docs.
     pub fn add(&self, entry: &NewEntry) -> Result<AddOutcome> {
         Self::validate_new(entry)?;
+        // Serialize the read-check-upsert: without this, concurrent
+        // same-(namespace,title) adds raced and the loser could return
+        // id 0 / created=true (wave2 hardening). BEGIN IMMEDIATE takes
+        // the write lock up front; busy_timeout bounds the wait.
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match self.add_locked(entry) {
+            Ok(outcome) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(outcome)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    fn add_locked(&self, entry: &NewEntry) -> Result<AddOutcome> {
 
         let existing: Option<(i64, String)> = self
             .conn

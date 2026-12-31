@@ -30,9 +30,10 @@ use std::fmt;
 use std::str::FromStr;
 
 /// Lifecycle state of an agent run / task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LifecycleState {
     /// Not running. The resting state; zero processes, zero cost.
+    #[default]
     Dormant,
     /// Accepted and waiting for a concurrency slot / dependencies.
     Queued,
@@ -179,12 +180,6 @@ impl LifecycleState {
     /// `Dormant` (clean rest) and `Failed` (ended badly).
     pub fn is_terminal_ish(&self) -> bool {
         matches!(self, Dormant | Failed)
-    }
-}
-
-impl Default for LifecycleState {
-    fn default() -> Self {
-        Dormant
     }
 }
 
