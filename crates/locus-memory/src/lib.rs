@@ -2149,7 +2149,12 @@ impl MemoryStore {
                 .execute("VACUUM INTO ?1", params![tmp.to_string_lossy()])?;
             // Flush before publishing so the destination is never a
             // name pointing at unwritten pages after a crash.
-            std::fs::File::open(&tmp)?.sync_all()?;
+            // Write handle: FlushFileBuffers (sync_all di Windows)
+            // menolak handle read-only, fsync unix tidak.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp)?
+                .sync_all()?;
             // Hard link = atomic create-or-fail: if the destination
             // appeared meanwhile, this fails instead of overwriting.
             match std::fs::hard_link(&tmp, path) {
