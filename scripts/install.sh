@@ -175,11 +175,11 @@ fi
 
 # Where the source/assets live: repo checkout (script in scripts/)
 # or an extracted release archive (assets next to the binary).
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 if [ -f "${SCRIPT_DIR}/../Cargo.toml" ]; then
-    SRC_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
+    SRC_ROOT="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." && pwd)"
 elif [ -f "${SCRIPT_DIR}/../config/locus.example.toml" ]; then
-    SRC_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
+    SRC_ROOT="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." && pwd)"
 else
     SRC_ROOT=""
 fi
