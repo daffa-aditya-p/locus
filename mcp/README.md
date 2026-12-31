@@ -4,7 +4,13 @@ MCP servers give agents tools (files, GitHub, web fetch). In LOCUS they are
 **on-demand only**: spawned for a task, torn down after it. There are no
 permanent MCP processes, no always-on tool servers idling in the background.
 
-## Lifecycle
+## Lifecycle (wired: `locus launch --mcp`, `locus mcp list|render`)
+
+Definitions live in `<home>/mcp-servers.toml` (copy `servers.example.toml`
+there). Injection per run: codex `-c mcp_servers.*` overrides, agy
+`<cwd>/.agents/mcp_config.json`, opencode `<cwd>/.opencode/opencode.jsonc`
+(workspace files refused if they already exist, removed after the run);
+the engine spawns the stdio servers, locus never runs them permanently.
 
 1. Coordinator assigns a task; the agent's profile/config lists its MCP allowlist.
 2. At task start, LOCUS spawns only the allowlisted servers that task needs

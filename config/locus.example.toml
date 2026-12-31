@@ -55,10 +55,11 @@ require_for_permission_change = true
 require_for_spending = true
 
 [mcp]
-# NOT wired: no MCP server is spawned by locus yet (see docs/qa matrix).
-# Servers spawn per task and are torn down after; never permanent.
+# Wired via `launch --mcp`: definitions live in <home>/mcp-servers.toml
+# (copy mcp/servers.example.toml there; only enabled + allowlisted
+# servers are injected per run). on_demand/servers_file keys below
+# are documentation only, not parsed.
 on_demand = true
-# Definitions and allowlists live in mcp/servers.example.toml.
 servers_file = "mcp/servers.example.toml"
 
 # --- agents ---------------------------------------------------------------
