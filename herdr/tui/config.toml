@@ -1,8 +1,10 @@
-# UNVERIFIED against real Herdr install, API from docs audit 2026-12-31.
+# Verified 2026-12-31 against Herdr TUI 0.9.5: copied to
+# ~/.config/herdr/config.toml, `herdr server reload-config` returned
+# diagnostics [] / status applied (docs/research/herdr-wave2.md §6).
 # LOCUS fragment for the Herdr TUI stack (~/.config/herdr/config.toml).
 # This is a FRAGMENT to merge into an existing config, not a full config:
 # Herdr TUI works with no config, and `herdr --default-config` prints the
-# real defaults on the laptop. Only audit-documented keys are used.
+# real defaults on the laptop.
 # Unknowns (commented, not guessed): tab_bar_position values, theme names,
 # keybinding overrides for LOCUS actions, exact custom-token styling syntax.
 # After merging: `herdr server reload-config` reloads most UI settings.
@@ -12,8 +14,8 @@
 status_indicators = "symbols"
 # Documented: tab_bar_right entries {type=zoom|hostname|datetime|text|command};
 # a command entry shows the last line of its output (ESC stripped).
-# `locus status --oneline` is the PROPOSED LOCUS CLI surface (see README);
-# until the locus binary implements it, this entry will show nothing useful.
+# `locus status --oneline` is implemented by the locus CLI; it must be
+# on PATH or this entry shows nothing (server log: exit 127).
 tab_bar_right = [
   { type = "text", text = "locus." },
   { type = "command", command = "locus status --oneline", interval_seconds = 5 },

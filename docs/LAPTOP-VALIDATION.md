@@ -66,10 +66,19 @@ agents/config — validate the one you will actually use first.
 - [ ] Layout renders: Michie pane, worker area, roster/status visible,
       no blank/broken blocks
 - [ ] Mods load without errors (`herdr-app status` clean; no `.error`
-      files); `herdr-app check <mod folder>` result recorded
+      files); `herdr-app check` result recorded for all 8 mods — run it
+      on **copies**, it writes `jsconfig.json` + `gpui-kit.d.ts` into
+      the folder it checks (headless baseline 2026-12-31: 8/8 pass on
+      herdr-app 0.1.21, layout applies with `errors: []`; the visual
+      check is the part only this laptop can do — `herdr-app shot` is
+      unimplemented on Linux and Xvfb needs `libxkbcommon-x11.so.0`)
 - [ ] `state.json` flow works: change LOCUS state (queue a task) and
       watch the mod update; note latency and mechanism that worked
 - [ ] Unknown metrics render as "unavailable", never as invented numbers
+- [ ] State honesty: delete `~/.locus/state.json` → every panel says
+      unavailable (not empty/zero); restore with an old `updated_at` →
+      STALE banner; `schema_version: 999` → "unsupported schema_version"
+      and no data; fresh state → panels recover within ~3 s
 - [ ] Keyboard navigation: command palette, layout switch, sidebar
       toggle, pane focus (app chords from installed `keys.json`; TUI:
       `ctrl+b` prefix family) — record what actually works and any

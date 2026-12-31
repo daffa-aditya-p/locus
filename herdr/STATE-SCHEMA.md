@@ -1,8 +1,11 @@
 # LOCUS state file schema (`~/.locus/state.json`)
 
-UNVERIFIED against real Herdr install, API from docs audit 2026-12-31.
 This schema is LOCUS's own contract between the `locus` CLI (writer) and the
-Herdr mods in `app/mods/` (readers). It is not a Herdr format.
+Herdr mods in `app/mods/` (readers). It is not a Herdr format. Verified
+2026-12-31: the CLI's real `state.json` (init/task/inbox/state) matches
+these fields, and all 8 mods read them against herdr-app 0.1.21
+(`docs/research/herdr-wave2.md` §9). Mods reject any `schema_version`
+other than 1 as unsupported rather than rendering it as v1.
 
 ## Rules
 
