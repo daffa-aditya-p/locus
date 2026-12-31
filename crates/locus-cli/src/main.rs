@@ -4838,6 +4838,27 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
                     // failure). For codex, parse the JSONL stream:
                     // a failed turn is a failure, usage is reported
                     // only when the stream actually carried it.
+                    if kind == EngineKind::Agy {
+                        // stream-json NDJSON: status error di event
+                        // result = kegagalan walau exit 0.
+                        for line in out.stdout_lossy().lines() {
+                            if let Some(json) = parse_json(line) {
+                                if json.get("type").and_then(|t| t.as_str()) == Some("result") {
+                                    if let Some(err) =
+                                        json.get("error").and_then(|e| e.as_str())
+                                    {
+                                        if !err.is_empty() {
+                                            return AttemptOutcome::SideEffectsStarted {
+                                                error: format!(
+                                                    "agy result error: {err}"
+                                                ),
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if kind == EngineKind::Codex {
                         let summary = locus_engine::parse_codex_jsonl(&out.stdout_lossy());
                         if summary.turn_failed {
@@ -4948,7 +4969,14 @@ fn cmd_launch(home: &Path, args: &Args) -> CliResult<()> {
             for note in &spec.notes {
                 println!("note [{}]: {note}", kind.as_str());
             }
-            println!("command: {} {}", spec.program, spec.args.join(" "));
+            let shown = match &prompt {
+                Some(p) if !p.is_empty() => spec
+                    .args
+                    .join(" ")
+                    .replace(p.as_str(), "<initial prompt omitted>"),
+                _ => spec.args.join(" "),
+            };
+            println!("command: {} {}", spec.program, shown);
             // QA-REV-01: interactive spawn goes through the engine
             // process mechanism (setsid + PDEATHSIG + watchdog,
             // inherited stdio) — a bare Command::status() orphaned
