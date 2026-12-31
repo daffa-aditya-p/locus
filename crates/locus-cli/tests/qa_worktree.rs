@@ -652,3 +652,125 @@ fn launch_isolate_parallel_workers_use_own_worktrees() {
         "{list}"
     );
 }
+
+// ------------------------------------------------------------ QA3 fix A
+
+fn make_plain(parent: &Path) -> PathBuf {
+    let src = parent.join("plain");
+    std::fs::create_dir_all(&src).unwrap();
+    src
+}
+
+/// P1-1 varian A: source punya symlink dir -> luar (dilewati saat
+/// create); worker membuat file di bawah nama yang sama di snapshot;
+/// merge tidak boleh menulis ke luar source.
+#[cfg(unix)]
+#[test]
+fn snapshot_merge_symlinked_parent_in_source_refused() {
+    let h = TempHome::new("snap-link-parent-a");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    let outside = h.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(src.join("a.txt"), "asli\n").unwrap();
+    std::os::unix::fs::symlink(&outside, src.join("linkdir")).unwrap();
+    create_ok(&home, "t-1", &src);
+    let snap = home.join("snapshots/t-1");
+    std::fs::create_dir_all(snap.join("linkdir")).unwrap();
+    std::fs::write(snap.join("linkdir/new.txt"), "dari-worker\n").unwrap();
+
+    let out = run(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    assert!(!out.status.success(), "merge lewat symlink parent diterima");
+    assert!(
+        !outside.join("new.txt").exists(),
+        "merge menulis keluar source lewat symlink parent"
+    );
+}
+
+/// P1-1 varian B: direktori asli di source diganti symlink ke luar
+/// setelah create, isi luar == manifest asli; merge tidak boleh
+/// menimpa file luar.
+#[cfg(unix)]
+#[test]
+fn snapshot_merge_dir_replaced_by_symlink_refused() {
+    let h = TempHome::new("snap-link-parent-b");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("sub/f.txt"), "asli\n").unwrap();
+    create_ok(&home, "t-1", &src);
+    let snap = home.join("snapshots/t-1");
+    std::fs::write(snap.join("sub/f.txt"), "dari-worker\n").unwrap();
+    // Ganti sub/ di source dengan symlink ke direktori luar yang
+    // isinya persis sama dengan manifest asli.
+    let outside = h.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("f.txt"), "asli\n").unwrap();
+    std::fs::remove_dir_all(src.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&outside, src.join("sub")).unwrap();
+
+    let out = run(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    assert!(!out.status.success(), "merge lewat symlink pengganti diterima");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("f.txt")).unwrap(),
+        "asli\n",
+        "file luar tertimpa merge"
+    );
+}
+
+/// P1-1 jalur delete: file dihapus di snapshot, tapi parent di source
+/// sudah jadi symlink ke luar dengan isi == asli; merge tidak boleh
+/// menghapus file luar.
+#[cfg(unix)]
+#[test]
+fn snapshot_merge_delete_through_symlinked_parent_refused() {
+    let h = TempHome::new("snap-link-delete");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("sub/f.txt"), "asli\n").unwrap();
+    create_ok(&home, "t-1", &src);
+    let snap = home.join("snapshots/t-1");
+    std::fs::remove_file(snap.join("sub/f.txt")).unwrap();
+    let outside = h.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("f.txt"), "asli\n").unwrap();
+    std::fs::remove_dir_all(src.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&outside, src.join("sub")).unwrap();
+
+    let out = run(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    assert!(!out.status.success(), "delete lewat symlink parent diterima");
+    assert!(outside.join("f.txt").exists(), "file luar terhapus merge");
+}
+
+/// P1-1 hardlink: file source adalah hardlink ke file luar; copy-back
+/// tidak boleh mengubah inode bersama (victim di luar utuh), tapi
+/// file source sendiri tetap ter-update.
+#[cfg(unix)]
+#[test]
+fn snapshot_merge_hardlinked_source_does_not_touch_victim() {
+    let h = TempHome::new("snap-hardlink");
+    let home = h.home();
+    ok(&home, &["init"]);
+    let src = make_plain(&h.0);
+    let victim = h.0.join("victim.txt");
+    std::fs::write(&victim, "asli\n").unwrap();
+    std::fs::hard_link(&victim, src.join("a.txt")).unwrap();
+    create_ok(&home, "t-1", &src);
+    let snap = home.join("snapshots/t-1");
+    std::fs::write(snap.join("a.txt"), "dari-worker\n").unwrap();
+
+    ok(&home, &["worktree", "merge", "--task", "t-1", "--approve"]);
+    assert_eq!(
+        std::fs::read_to_string(src.join("a.txt")).unwrap(),
+        "dari-worker\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "asli\n",
+        "hardlink victim di luar ikut berubah"
+    );
+}

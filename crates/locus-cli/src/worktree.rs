@@ -492,6 +492,145 @@ fn snapshot_changed(
     changed
 }
 
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Prefix parent pertama dari `rel` di bawah `root` yang berupa
+/// symlink, bila ada. Merge tidak boleh mengikuti symlink parent di
+/// sisi mana pun: `create_dir_all` + `fs::copy` yang mengikutinya
+/// menulis/menghapus di luar source (QA3 P1-1). Komponen yang belum
+/// ada menghentikan pemeriksaan (sisanya pasti belum ada juga).
+fn symlinked_parent(root: &Path, rel: &str) -> Option<String> {
+    let mut prefix = String::new();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break; // komponen terakhir bukan parent
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        match std::fs::symlink_metadata(root.join(&prefix)) {
+            Ok(m) if m.file_type().is_symlink() => return Some(prefix),
+            Ok(m) if m.is_dir() => {}
+            // Bukan direktori / tidak ada: berhenti, klasifikasi file
+            // atau apply yang akan menolaknya dengan konteks penuh.
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Pastikan direktori parent `rel_parent` (boleh kosong) di bawah
+/// `root` ada sebagai direktori asli — dibuat satu per satu, symlink
+/// atau non-direktori ditolak — lalu kembalikan path canonical-nya
+/// yang wajib berada di dalam `root_canon`.
+fn ensure_real_parent(root: &Path, root_canon: &Path, rel_parent: &str) -> CliResult<PathBuf> {
+    let mut cur = root.to_path_buf();
+    if !rel_parent.is_empty() {
+        for part in rel_parent.split('/') {
+            cur.push(part);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(CliError::runtime(format!(
+                        "refusing to write through symlinked directory {}",
+                        cur.display()
+                    )));
+                }
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => {
+                    return Err(CliError::runtime(format!(
+                        "{} exists but is not a directory; refusing",
+                        cur.display()
+                    )));
+                }
+                Err(_) => {
+                    std::fs::create_dir(&cur)
+                        .map_err(|e| io_err(&format!("create {}", cur.display()), e))?;
+                    if is_symlink(&cur) {
+                        return Err(CliError::runtime(format!(
+                            "refusing to write through symlinked directory {}",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let canon = cur
+        .canonicalize()
+        .map_err(|e| io_err(&format!("resolve {}", cur.display()), e))?;
+    if !canon.starts_with(root_canon) {
+        return Err(CliError::runtime(format!(
+            "destination {} resolves outside {}; refusing",
+            canon.display(),
+            root_canon.display()
+        )));
+    }
+    Ok(canon)
+}
+
+/// Salin `from` ke `dest_dir/file_name` lewat file temp di direktori
+/// yang sama + rename. Rename mengganti entri direktori, jadi
+/// hardlink di tujuan tidak ikut berubah (victim di luar source
+/// utuh) dan symlink tujuan tidak diikuti. Mode file asal dibawa
+/// (tanpa bit setuid/setgid/sticky).
+fn copy_via_temp_rename(from: &Path, dest_dir: &Path, file_name: &str) -> CliResult<()> {
+    use std::io::{Read, Write};
+    static TMP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tmp = dest_dir.join(format!(
+        ".locus-merge-tmp-{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let result = (|| -> CliResult<()> {
+        let mut src = std::fs::File::open(from)
+            .map_err(|e| io_err(&format!("read {}", from.display()), e))?;
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| io_err(&format!("create {}", tmp.display()), e))?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = src
+                .read(&mut buf)
+                .map_err(|e| io_err(&format!("read {}", from.display()), e))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])
+                .map_err(|e| io_err(&format!("write {}", tmp.display()), e))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = src
+                .metadata()
+                .map_err(|e| io_err(&format!("stat {}", from.display()), e))?
+                .permissions()
+                .mode()
+                & 0o777;
+            dst.set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(|e| io_err(&format!("chmod {}", tmp.display()), e))?;
+        }
+        dst.sync_all()
+            .map_err(|e| io_err(&format!("sync {}", tmp.display()), e))?;
+        drop(dst);
+        let dest = dest_dir.join(file_name);
+        std::fs::rename(&tmp, &dest)
+            .map_err(|e| io_err(&format!("rename {} -> {}", tmp.display(), dest.display()), e))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 // ------------------------------------------------------------ create
 
 fn home_canonical(home: &Path) -> CliResult<PathBuf> {
@@ -1075,6 +1214,13 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
             record.source.display()
         )));
     }
+    if is_symlink(&record.path) || is_symlink(&record.source) {
+        return Err(CliError::runtime(format!(
+            "snapshot {} or source {} is a symlink; refusing to merge through it (restore the real directory first)",
+            record.path.display(),
+            record.source.display()
+        )));
+    }
     let orig = load_manifest(home, &record.task)?;
     let current = snapshot_hashes(&record.path)?;
     let changed = snapshot_changed(&orig, &current);
@@ -1084,6 +1230,22 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
     let mut conflicts: Vec<String> = Vec::new();
     for rel in &changed {
         let in_snapshot = current.get(rel);
+        // Symlink di parent mana pun (source maupun snapshot) =
+        // konflik: mengikuti-nya bisa menulis/menghapus di luar
+        // source. File snapshot yang diganti symlink juga konflik,
+        // bukan penghapusan.
+        if let Some(parent) = symlinked_parent(&record.source, rel) {
+            conflicts.push(format!("{rel} (source parent {parent} is a symlink)"));
+            continue;
+        }
+        if let Some(parent) = symlinked_parent(&record.path, rel) {
+            conflicts.push(format!("{rel} (snapshot parent {parent} is a symlink)"));
+            continue;
+        }
+        if in_snapshot.is_none() && is_symlink(&record.path.join(rel)) {
+            conflicts.push(format!("{rel} (snapshot path is a symlink)"));
+            continue;
+        }
         let source_path = record.source.join(rel);
         let source_meta = std::fs::symlink_metadata(&source_path).ok();
         let source_hash = match &source_meta {
@@ -1151,29 +1313,77 @@ fn merge_snapshot(home: &Path, record: &Record, approve: bool) -> CliResult<()> 
     }
     let mut applied: Vec<String> = Vec::new();
     let apply = (|| -> CliResult<()> {
+        // Pemeriksaan ulang saat apply (bukan hanya klasifikasi):
+        // tree bisa berubah di antara keduanya, dan canonical parent
+        // tujuan wajib tetap di dalam source.
+        if is_symlink(&record.path) || is_symlink(&record.source) {
+            return Err(CliError::runtime(
+                "snapshot or source became a symlink; refusing to merge through it",
+            ));
+        }
+        let source_canon = record
+            .source
+            .canonicalize()
+            .map_err(|e| io_err(&format!("resolve {}", record.source.display()), e))?;
+        let snapshot_canon = record
+            .path
+            .canonicalize()
+            .map_err(|e| io_err(&format!("resolve {}", record.path.display()), e))?;
         for rel in &copies {
-            let from = record.path.join(rel);
-            let to = record.source.join(rel);
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| io_err(&format!("create {}", parent.display()), e))?;
+            let (parent_rel, file_name) = match rel.rsplit_once('/') {
+                Some((p, f)) => (p, f),
+                None => ("", rel.as_str()),
+            };
+            if symlinked_parent(&record.path, rel).is_some()
+                || is_symlink(&record.path.join(rel))
+            {
+                return Err(CliError::runtime(format!(
+                    "{rel}: snapshot path became a symlink; refusing"
+                )));
             }
-            std::fs::copy(&from, &to)
-                .map_err(|e| io_err(&format!("copy {} -> {}", from.display(), to.display()), e))?;
+            // Parent asal wajib canonical di dalam snapshot.
+            ensure_real_parent(&record.path, &snapshot_canon, parent_rel)?;
+            let dest_dir = ensure_real_parent(&record.source, &source_canon, parent_rel)?;
+            if is_symlink(&dest_dir.join(file_name)) {
+                return Err(CliError::runtime(format!(
+                    "{rel}: source path became a symlink; refusing"
+                )));
+            }
+            copy_via_temp_rename(&record.path.join(rel), &dest_dir, file_name)?;
             applied.push(format!("copy {rel}"));
         }
         for rel in &deletes {
-            let to = record.source.join(rel);
+            let (parent_rel, file_name) = match rel.rsplit_once('/') {
+                Some((p, f)) => (p, f),
+                None => ("", rel.as_str()),
+            };
+            if symlinked_parent(&record.source, rel).is_some() {
+                return Err(CliError::runtime(format!(
+                    "{rel}: source parent became a symlink; refusing to delete through it"
+                )));
+            }
+            let dest_dir = ensure_real_parent(&record.source, &source_canon, parent_rel)?;
+            let to = dest_dir.join(file_name);
+            if is_symlink(&to) {
+                return Err(CliError::runtime(format!(
+                    "{rel}: source path became a symlink; refusing to delete it"
+                )));
+            }
             std::fs::remove_file(&to)
                 .map_err(|e| io_err(&format!("delete {}", to.display()), e))?;
             applied.push(format!("delete {rel}"));
-            // Pangkas direktori induk yang jadi kosong, berhenti di source.
-            let mut parent = to.parent().map(|p| p.to_path_buf());
-            while let Some(dir) = parent {
-                if dir == record.source || std::fs::remove_dir(&dir).is_err() {
+            // Pangkas direktori induk yang jadi kosong, berhenti di
+            // source dan tidak pernah mengikuti symlink.
+            let mut prefix = parent_rel.to_string();
+            while !prefix.is_empty() {
+                let dir = record.source.join(&prefix);
+                if is_symlink(&dir) || std::fs::remove_dir(&dir).is_err() {
                     break;
                 }
-                parent = dir.parent().map(|p| p.to_path_buf());
+                prefix = match prefix.rsplit_once('/') {
+                    Some((p, _)) => p.to_string(),
+                    None => String::new(),
+                };
             }
         }
         Ok(())
