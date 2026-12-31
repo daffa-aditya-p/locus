@@ -35,6 +35,7 @@ mod unix_process {
             env: vec![],
             cwd: None,
             notes: vec![],
+        env_clear: false,
         }
     }
 
